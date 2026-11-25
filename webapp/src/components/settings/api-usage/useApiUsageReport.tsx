@@ -11,6 +11,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { useAlertModal, useToast } from '@/components/ui'
 import { buildInventory, inventoryChanges, savedKeySummary, type LlmInventoryRow, type TrackedField } from '@/lib/apiUsage/inventory'
 import type { ApiUsageReportV1, UserActivity } from '@/lib/apiUsage/types'
+import type { CollaboratorSpends } from '@/lib/authz/ownerCredentials'
 import { formatDateTime, scanKindText } from './format'
 import { formatApiError, readApiError, toApiError, type ApiError } from '@/lib/apiError'
 import { failureText } from '../failureText'
@@ -22,6 +23,8 @@ export interface ApiUsageMeta {
   runBy: { id: string; name: string } | null
   activity: UserActivity | null
   tracked: TrackedField[]
+  /** Step 5.6: who spent your credentials on your projects (write sharing on only). */
+  collaboratorSpends?: CollaboratorSpends
 }
 
 export interface ShownReport {
@@ -133,6 +136,7 @@ export function useApiUsageReport(args: UseApiUsageReportArgs) {
   }, [url])
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- fetch in an effect: refresh() sets meta only once the read answers
     if (active && url) void refresh()
   }, [active, url, refresh])
 
@@ -155,17 +159,16 @@ export function useApiUsageReport(args: UseApiUsageReportArgs) {
     }
   }, [remoteRun, refresh])
 
-  // The run the modal was waiting on finished elsewhere: show its report.
-  useEffect(() => {
-    if (view === 'running' && !posting && meta && !meta.running) {
-      if (meta.report) {
-        setShown({ report: meta.report, saved: true })
-        setView('report')
-      } else {
-        setView('closed')
-      }
+  // The run the modal was waiting on finished elsewhere: show its report. Set while
+  // rendering, so the modal never shows a finished run as running.
+  if (view === 'running' && !posting && meta && !meta.running) {
+    if (meta.report) {
+      setShown({ report: meta.report, saved: true })
+      setView('report')
+    } else {
+      setView('closed')
     }
-  }, [view, posting, meta])
+  }
 
   const openReport = useCallback(() => {
     if (meta?.running) {

@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { forbiddenResponse, requirePermission } from '@/lib/authz/guards'
+import { projectQuotaRefusal } from '@/lib/authz/quotas'
 import { Prisma } from '@prisma/client'
 import prisma from '@/lib/prisma'
 import { getGraphSession } from '@/app/api/graph/neo4j'
 import { clearProjectGraph, restoreGraph } from '@/lib/graphRestore'
 import { REFERENCE_LINKS_BUNDLE_PATH } from '@/lib/graphReferenceLinks'
-import { requireEffectiveUser } from '@/lib/access'
 import JSZip from 'jszip'
 import { randomUUID } from 'crypto'
 import { writeFileSync, mkdirSync, existsSync } from 'fs'
@@ -15,6 +16,7 @@ import { envelopeForKind } from '@/lib/jobQueue'
 import { allErrors, validateNodeFilters } from '@/lib/nodeFilters/validate'
 import { coerceDoc } from '@/lib/nodeFilters/model'
 import { muteRulesFingerprint, parseLoadedPresetInput, parsePresetText } from '@/lib/nodeFilters/presets'
+import { canonicalJson } from '@/lib/fingerprint'
 import {
   PRESET_DESCRIPTION_MAX,
   PRESET_NAME_MAX,
@@ -28,12 +30,16 @@ import { sanitizeImportedRoeParsedJson } from '@/lib/roe/createRoe'
 import { sanitizeImportedOpenApiSettings } from '@/lib/validation/openapiSettings'
 import { importRevision, MAX_IMPORTED_REVISIONS, REVISIONS_BUNDLE_PATH } from '@/lib/roe/revisionBundle'
 import { jevImportWarnings } from '@/lib/reconSettings/jevEngine'
+import { numericBoundsRefusal } from '@/lib/reconSettings/numericBounds'
+import { validateCrossFieldRules } from '@/lib/reconSettings/crossField'
 import { PROJECT_EXPORT_EXCLUDED, isPluginArchivePath } from '@/lib/projectExport/pluginExclusion'
 import { validateSerializedScanChange } from '@/lib/reconSettings/serializedScanGate'
 import { skillToggleWarnings, trimImportedSkillToggles } from '@/lib/userSkills'
 import { declaredBodyTooLarge } from '@/lib/roe/upload'
 import { internalError } from '@/lib/routeErrors'
 import { DEFAULT_IMPORT_MAX_UPLOAD_BYTES } from './limits'
+import { SCHEMA_DEFAULT_AGENT_MODEL, isLoopModel } from '@/lib/agentInTheLoop'
+import { ownershipTokenForCreate } from '@/lib/ownershipToken'
 
 const MUTEABLE_LABELS = new Set<string>(MUTEABLE_FINDING_LABELS)
 
@@ -152,9 +158,14 @@ export async function POST(request: NextRequest) {
     // The imported project is created under the caller's EFFECTIVE user; the
     // client-supplied ?userId is ignored so a caller cannot import a project into
     // another user's account.
-    const eff = await requireEffectiveUser()
-    if (eff instanceof NextResponse) return eff
+    const auth = await requirePermission(request, 'project:import')
+    if (auth instanceof NextResponse) return auth
+    const eff = auth.effective
     const userId = eff.userId
+
+    // The importer's maxProjects quota (step 6.8): an import creates a project they own.
+    const overQuota = await projectQuotaRefusal(userId)
+    if (overQuota) return overQuota
 
     // D10: zip-bomb defense. Cap the upload size, the total DECLARED uncompressed
     // size, and the entry count BEFORE decompressing any entry, so a small crafted
@@ -261,6 +272,12 @@ export async function POST(request: NextRequest) {
     // a nested write past that relation's own import checks (node filters
     // arriving armed, a run that never goes stale). Export writes columns only.
     const projectFields = pickProjectColumns(bundleFields)
+    // Provider ids are account-scoped, even when the importing account owns one.
+    delete projectFields.jevProviderId
+    // A bundle exported before tokens were generated per project carries the
+    // placeholder every install shipped; a record published with it would
+    // verify this project too.
+    projectFields.ownershipToken = ownershipTokenForCreate(projectFields.ownershipToken)
 
     // The scope columns get the create routes' rules: groups re-derived from the
     // hosts, one targeting mode, and the hard guardrail in every mode.
@@ -287,6 +304,21 @@ export async function POST(request: NextRequest) {
     // number clamped, so an older or edited bundle still imports.
     sanitizeImportedOpenApiSettings(projectFields)
 
+    // Every other number gets the registry bound create_project applies, refused
+    // as create_project refuses it: a `nucleiRateLimit: 0` imported here ran
+    // nuclei at its built-in rate.
+    const outOfBounds = numericBoundsRefusal(projectFields)
+    if (outOfBounds) {
+      return NextResponse.json(
+        {
+          ...outOfBounds,
+          error: `${outOfBounds.error} The bundle was not imported.`,
+          code: 'setting_rejected',
+        },
+        { status: 400 }
+      )
+    }
+
     // Import is a SECOND creation path, and it has to apply the same rule
     // create_project does or it is the way around it. A bundle that claims a
     // third-party engagement without a rate ceiling and an authorization record
@@ -296,6 +328,11 @@ export async function POST(request: NextRequest) {
     const importedAuthorizations: Record<string, unknown>[] = authorizationsFile
       ? JSON.parse(await authorizationsFile.async('text'))
       : []
+    // Recording them is engagement:authorize. The project does not exist yet and the importer
+    // will own it, so the capability is the whole decision (no project level to check).
+    if (importedAuthorizations.length > 0 && !auth.capabilities.has('engagement:authorize')) {
+      return forbiddenResponse('engagement:authorize')
+    }
 
     if (projectFields.engagementKind === 'third_party') {
       // The ceiling is the number alone now. There is no second switch that
@@ -327,6 +364,31 @@ export async function POST(request: NextRequest) {
       else delete projectFields.attackSkillConfig
       skillToggleNotes.push(...skillToggleWarnings(trimmed, 'project'))
     }
+
+    // The rules over several fields every create path runs (B-25), on the row as
+    // it will be created: a bundle is untrusted, and the import is a second
+    // create_project. The toggles were trimmed just above, so they are not judged twice.
+    const crossFieldError = await validateCrossFieldRules(
+      projectFields, Object.keys(projectFields).filter(k => k !== 'attackSkillConfig'), userId,
+      { ownerUserId: userId })
+    if (crossFieldError) {
+      return NextResponse.json({ error: `${crossFieldError} The bundle was not imported.` }, { status: 400 })
+    }
+
+    // A person picks the brain: an imported project never arrives on Agent in
+    // the Loop. The importing user's default (never a loop model) or the schema
+    // default takes its place, and the answer says so.
+    const modelNotes: string[] = []
+    if (isLoopModel(projectFields.agentOpenaiModel)) {
+      const importer = await prisma.user.findUnique({ where: { id: userId }, select: { defaultAgentModel: true } })
+      const fallback = importer?.defaultAgentModel && !isLoopModel(importer.defaultAgentModel)
+        ? importer.defaultAgentModel
+        : SCHEMA_DEFAULT_AGENT_MODEL
+      modelNotes.push(`The project used Agent in the Loop; it was imported with ${fallback}. ` +
+        'Pick Agent in the Loop again in the project form if you want it.')
+      projectFields.agentOpenaiModel = fallback
+    }
+    if (isLoopModel(projectFields.aiPipelineModel)) delete projectFields.aiPipelineModel
 
     // Create new project under the specified user
     // The bundle's column values are not type-checked here (they never were);
@@ -389,16 +451,21 @@ export async function POST(request: NextRequest) {
 
     // Import conversations
     const conversationIdMap = new Map<string, string>()
+    // A chain id is its conversation's session id: the graph restore gives each
+    // imported chain the renamed one, so it follows its imported conversation.
+    const renamedChainIds = new Map<string, string>()
     const conversationsFile = zip.file('conversations/conversations.json')
     if (conversationsFile) {
       const conversations: ExportedConversation[] = JSON.parse(await conversationsFile.async('text'))
 
       for (const conv of conversations) {
+        const sessionId = `${conv.sessionId}_imported_${randomUUID().substring(0, 8)}`
+        if (typeof conv.sessionId === 'string' && conv.sessionId) renamedChainIds.set(conv.sessionId, sessionId)
         const newConv = await prisma.conversation.create({
           data: {
             projectId: newProject.id,
             userId,
-            sessionId: `${conv.sessionId}_imported_${randomUUID().substring(0, 8)}`,
+            sessionId,
             title: conv.title,
             status: 'completed',
             agentRunning: false,
@@ -446,7 +513,7 @@ export async function POST(request: NextRequest) {
         const CHUNK_SIZE = 500
         const remediationBatch = remediations.map(rem => {
           const { id: _id, projectId: _pid, createdAt: _ca, updatedAt: _ua, ...fields } = rem
-          return { ...fields, projectId: newProject.id } as any
+          return { ...fields, projectId: newProject.id } as Prisma.RemediationCreateManyInput
         })
 
         for (let i = 0; i < remediationBatch.length; i += CHUNK_SIZE) {
@@ -558,12 +625,23 @@ export async function POST(request: NextRequest) {
     // already exists by now, so one bad row must be skipped and reported rather
     // than turn the whole import into a 500. Only preset fields are stored, and
     // the bundle's own provenance is ignored - this door is the import.
+    // An export carries the owner's whole library, so a preset this user already has
+    // (same name, description and settings) is skipped, as the Mute Rules presets
+    // below are: importing exports back into one account doubled its library each time.
     const presetsFile = zip.file('presets/user_project_presets.json')
     if (presetsFile) {
       let imported = 0
       let skipped = 0
       try {
         const presets = JSON.parse(await presetsFile.async('text'))
+        const presetKey = (name: string, description: unknown, settings: unknown) =>
+          `${name}\u0000${typeof description === 'string' ? description : ''}\u0000${canonicalJson(settings)}`
+        const names = (Array.isArray(presets) ? presets : [])
+          .map(p => sanitizePresetText(p?.name, PRESET_NAME_MAX)).filter((n): n is string => Boolean(n))
+        const have = new Set((await prisma.userProjectPreset.findMany({
+          where: { userId, name: { in: [...new Set(names)] } },
+          select: { name: true, description: true, settings: true },
+        })).map(p => presetKey(p.name, p.description, p.settings)))
         for (const preset of Array.isArray(presets) ? presets : []) {
           try {
             const name = sanitizePresetText(preset?.name, PRESET_NAME_MAX)
@@ -579,11 +657,15 @@ export async function POST(request: NextRequest) {
               else delete presetSettings.attackSkillConfig
               skillToggleNotes.push(...skillToggleWarnings(trimmed, `preset "${name}"`))
             }
+            const description = sanitizePresetText(preset?.description, PRESET_DESCRIPTION_MAX, { multiline: true })
+            const k = presetKey(name, description, stored.settings)
+            if (have.has(k)) continue
+            have.add(k)
             await prisma.userProjectPreset.create({
               data: {
                 userId,
                 name,
-                description: sanitizePresetText(preset?.description, PRESET_DESCRIPTION_MAX, { multiline: true }),
+                description,
                 settings: stored.settings as never,
                 createdVia: 'import',
                 updatedVia: 'import',
@@ -805,10 +887,12 @@ export async function POST(request: NextRequest) {
 
           // Shared with Scan Timeline version activation (lib/graphRestore.ts):
           // same MERGE-vs-CREATE-by-constraint, batching and _exportId wiring.
-          // Nodes are re-owned under the importing user and the new project.
+          // Nodes are re-owned under the importing user and the new project; the
+          // agent-session nodes get new ids, so the source's chain stays its own (R-15).
           const restored = await restoreGraph(session, nodes, relationships, {
             projectId: newProject.id,
             userId,
+            renamedChainIds,
             ...(Array.isArray(referenceLinks) ? { referenceLinks } : {}),
           })
           stats.neo4jNodes = restored.nodes
@@ -856,9 +940,9 @@ export async function POST(request: NextRequest) {
     }
 
     // Kept as imported, not refused: a bundle exported from an account with a
-    // Jev token must still import elsewhere. The warning says what will fall back.
+    // Jev provider must still import elsewhere. The warning says what will fall back.
     const warnings = [
-      ...await jevImportWarnings(projectFields, userId),
+      ...jevImportWarnings(projectFields),
       // Serialized scan on without the capture proxy: warn, never block (§4.1).
       ...validateSerializedScanChange(null, projectFields),
       ...(pluginFiles.length
@@ -866,6 +950,7 @@ export async function POST(request: NextRequest) {
         : []),
       ...skillToggleNotes,
       ...scope.warnings,
+      ...modelNotes,
     ]
 
     return NextResponse.json({

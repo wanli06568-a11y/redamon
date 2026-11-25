@@ -18,6 +18,7 @@ import {
   type TriagePhase,
 } from '@/lib/cypherfix-types'
 import styles from './TriageRunBanner.module.css'
+import { useRefusal } from '@/hooks/useRefusal'
 
 /** `liveRun` from GET /api/triage/preflight. */
 export interface LiveTriageRun {
@@ -38,11 +39,9 @@ export interface LiveTriageRun {
  */
 export function useLiveTriageRun(projectId: string | null, active: boolean): LiveTriageRun | null {
   const [run, setRun] = useState<LiveTriageRun | null>(null)
+  if ((!active || !projectId) && run !== null) setRun(null)
   useEffect(() => {
-    if (!active || !projectId) {
-      setRun(null)
-      return
-    }
+    if (!active || !projectId) return
     let live = true
     fetch(`/api/triage/preflight?projectId=${encodeURIComponent(projectId)}`)
       .then(res => (res.ok ? res.json() : null))
@@ -78,6 +77,8 @@ export function TriageRunBanner({
   const run = useLiveTriageRun(projectId, true)
   const origin = runOrigin(run)
   const publishing = phase === 'publishing'
+  // Stopping is the run's own permission; a read share watches the owner's run (step 4.11).
+  const stopRefusal = useRefusal('triage:run', projectId)?.text ?? null
 
   return (
     <div className={styles.banner} role="status">
@@ -99,8 +100,8 @@ export function TriageRunBanner({
           type="button"
           className={styles.button}
           onClick={onStop}
-          disabled={publishing}
-          title={publishing ? PUBLISHING_STOP_REFUSAL : 'Stop the run; nothing is published'}
+          disabled={publishing || !!stopRefusal}
+          title={stopRefusal ?? (publishing ? PUBLISHING_STOP_REFUSAL : 'Stop the run; nothing is published')}
         >
           Stop
         </button>

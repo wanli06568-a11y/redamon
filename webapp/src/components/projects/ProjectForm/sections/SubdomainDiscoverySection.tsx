@@ -8,6 +8,7 @@ import styles from '../ProjectForm.module.css'
 import { NodeInfoTooltip } from '../NodeInfoTooltip'
 import { TimeEstimate } from '../TimeEstimate'
 import { RegistryFields } from '../RegistryFields'
+import { numericDefault } from '../formDefaults'
 import { resolveScopeGroups } from '@/lib/scopeGroups'
 
 type FormData = Omit<Project, 'id' | 'userId' | 'createdAt' | 'updatedAt' | 'user'>
@@ -354,7 +355,7 @@ export function SubdomainDiscoverySection({ data, updateField, onRun }: Subdomai
                       const current = (Array.isArray(data.amassBruteWordlists) ? data.amassBruteWordlists as string[] : ['default']).filter((w: string) => w !== 'jhaddix-all')
                       if (e.target.checked) current.push('jhaddix-all')
                       if (!current.includes('default')) current.unshift('default')
-                      updateField('amassBruteWordlists', current as any)
+                      updateField('amassBruteWordlists', current)
                     }}
                   />
                   <span>jhaddix all.txt (~2.18M entries)</span>
@@ -417,8 +418,8 @@ export function SubdomainDiscoverySection({ data, updateField, onRun }: Subdomai
                 <input
                   type="number"
                   className="textInput"
-                  value={data.dnsMaxWorkers ?? 50}
-                  onChange={(e) => updateField('dnsMaxWorkers', parseInt(e.target.value) || 50)}
+                  value={data.dnsMaxWorkers ?? numericDefault('dnsMaxWorkers')}
+                  onChange={(e) => updateField('dnsMaxWorkers', parseInt(e.target.value) || numericDefault('dnsMaxWorkers'))}
                   min={1}
                   max={200}
                 />
@@ -510,7 +511,7 @@ export function SubdomainDiscoverySection({ data, updateField, onRun }: Subdomai
               <div className={styles.toggleRowCompactInfo}>
                 <span className={styles.toggleLabelLg}>AI NS Hint</span>
                 <p className={styles.toggleDescription}>
-                  Weak signal: tag Subdomain.ai_service_hint = "ai-hosting-candidate" when NS records point at AI-friendly hosts (Vercel, Netlify, Replit, Modal, HuggingFace Spaces). Never overrides a stronger TXT hint.
+                  Weak signal: tag Subdomain.ai_service_hint = &quot;ai-hosting-candidate&quot; when NS records point at AI-friendly hosts (Vercel, Netlify, Replit, Modal, HuggingFace Spaces). Never overrides a stronger TXT hint.
                 </p>
               </div>
               <Toggle
@@ -523,7 +524,7 @@ export function SubdomainDiscoverySection({ data, updateField, onRun }: Subdomai
           )}
 
           <RegistryFields
-            keys={['amassDockerImage', 'purednsDockerImage', 'purednsSkipValidation', 'purednsWildcardBatch', 'subfinderDockerImage']}
+            keys={['purednsSkipValidation', 'purednsWildcardBatch']}
             data={data}
             updateField={updateField}
             title="Advanced"

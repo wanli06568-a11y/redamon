@@ -1,31 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { Prisma } from '@prisma/client'
 import prisma from '@/lib/prisma'
-import { getSession, isInternalRequest } from '@/lib/session'
+import { actsAsAccount, getSession, isInternalRequest, requireAccountWrite } from '@/lib/session'
 import { isReasoningEffort } from '@/lib/llmReasoning'
 import { requireUserExists, isForeignKeyViolation } from '@/lib/userScopedWrite'
-import { JEV_MODEL, JEV_PROVIDER_NAME } from '@/lib/llmProviderKinds'
+import { isJevProvider, jevPinnedConfig } from '@/lib/llmProviderKinds'
 import { internalError } from '@/lib/routeErrors'
+import { maskProvider } from '@/lib/llmProviderMask'
+import { sessionHolds } from '@/lib/authz/adminPermission'
+import { forbiddenResponse } from '@/lib/authz/guards'
+import { requireSelfPermission } from '@/lib/authz/selfService'
+import { refuseWhileActingAsOn } from '@/lib/authz/actAsRefusals'
+import { agentProviderList } from '@/lib/instanceProviders/entitlement'
 
 interface RouteParams {
   params: Promise<{ id: string }>
-}
-
-class JevAlreadySaved extends Error {}
-
-function maskSecret(value: string): string {
-  if (!value || value.length <= 4) return value ? '••••' : ''
-  return '••••••••' + value.slice(-4)
-}
-
-function maskProvider(provider: Record<string, unknown>): Record<string, unknown> {
-  return {
-    ...provider,
-    apiKey: maskSecret(provider.apiKey as string),
-    awsAccessKeyId: maskSecret(provider.awsAccessKeyId as string),
-    awsSecretKey: maskSecret(provider.awsSecretKey as string),
-    awsBearerToken: maskSecret(provider.awsBearerToken as string),
-  }
 }
 
 // GET /api/users/[id]/llm-providers
@@ -34,7 +22,7 @@ function maskProvider(provider: Record<string, unknown>): Record<string, unknown
 // are returned ONLY to trusted internal callers that present a valid
 // `X-Internal-Key` header (the agent) - never on the strength of the plaintext
 // `?internal=true` query param alone. Browser/JWT callers always receive masked
-// rows, and only for their OWN user id (or if admin), closing the cross-tenant
+// rows, and only for their OWN user id (or with users:read), closing the cross-tenant
 // IDOR where any logged-in user could read another user's cleartext keys.
 export async function GET(request: NextRequest, { params }: RouteParams) {
   try {
@@ -42,15 +30,20 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
     const internalReq = isInternalRequest(request)
     const wantUnmasked = request.nextUrl.searchParams.get('internal') === 'true'
 
-    // Browser/JWT callers must own the account (or be admin); they never get
-    // unmasked secrets even if they pass ?internal=true.
+    // The person's own list is self:llm_providers (§5.3); another account's is the read rule's alone.
+    const refused = await requireSelfPermission(request, id, 'self:llm_providers')
+    if (refused) return refused
+
+    // The read rule (requireUserAccess `read`): browser/JWT callers must own the
+    // account, act as it, or hold the user directory (users:read), and they never get
+    // unmasked secrets, even with ?internal=true.
     if (!internalReq) {
       const session = await getSession()
       if (!session) {
         return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
       }
-      if (session.userId !== id && session.role !== 'admin') {
-        return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
+      if (session.userId !== id && !(await sessionHolds(session, 'users:read')) && !(await actsAsAccount(session, id))) {
+        return forbiddenResponse('users:read')
       }
     }
 
@@ -59,9 +52,11 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
       orderBy: { createdAt: 'asc' },
     })
 
-    // Unmasked only for internal-key callers that explicitly request it.
+    // Unmasked only for internal-key callers that explicitly request it. The agent's list also
+    // carries the instance providers the account may use, as marked rows (step 6.11): every agent
+    // path reads its keys here, and the account is the project's owner on a project run (C1).
     if (internalReq && wantUnmasked) {
-      return NextResponse.json(providers)
+      return NextResponse.json(await agentProviderList(id, providers))
     }
 
     return NextResponse.json(providers.map(p => maskProvider(p as unknown as Record<string, unknown>)))
@@ -75,41 +70,41 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
   try {
     const { id } = await params
 
-    // Ownership: only the account owner (or admin) may create providers for
-    // this user id. S2/E2: the internal-key bypass is removed -- no production
-    // internal caller creates providers, and a leaked key must not be able to
-    // add a provider (and thus a harvestable secret) to an arbitrary account.
-    {
-      const session = await getSession()
-      if (!session) {
-        return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-      }
-      if (session.userId !== id && session.role !== 'admin') {
-        return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
-      }
-    }
+    // The account's write rule (HD-23): its own session, or an admin acting as a
+    // passwordless managed account; an admin cannot add a provider to another
+    // account. S2/E2: no internal-key bypass either -- no production internal
+    // caller creates providers, and a leaked key must not be able to add a
+    // provider (and thus a harvestable secret) to an arbitrary account.
+    const denied = await requireAccountWrite(id)
+    if (denied) return denied
+    const refused = await requireSelfPermission(request, id, 'self:llm_providers')
+    if (refused) return refused
+    // A new provider decides where the account's keys and prompts go: never while acting as it (§4.7).
+    const actingAs = await refuseWhileActingAsOn(id, 'change_llm_endpoint')
+    if (actingAs) return actingAs
 
-    // The admin bypass above lets a caller name any user id; a ghost id must
-    // fail as a readable 404, not as a foreign-key 500 (issue #173).
+    // An account deleted after the session check must fail as a readable 404,
+    // not as a foreign-key 500 (issue #173).
     const missing = await requireUserExists(id)
     if (missing) return missing
 
     const body = await request.json()
 
     const { providerType, name } = body
-    if (!providerType || !name) {
+    if (typeof providerType !== 'string' || !providerType || typeof name !== 'string' || !name.trim()) {
       return NextResponse.json(
         { error: 'providerType and name are required' },
         { status: 400 }
       )
     }
 
-    // A Jev token is one per user and pinned: its model, URL and headers are
-    // never the caller's to choose, so the key can only ever go to TypeSafe.
-    const isJev = providerType === 'jev'
+    // A Jev row's model, URL and headers are pinned by its backend (jevPinnedConfig),
+    // never the caller's to choose, so the key can only go to that backend's fixed
+    // origin. A user may hold several named rows; each project selects one explicitly.
+    const isJev = isJevProvider({ providerType })
     if (isJev) {
       if (typeof body.apiKey !== 'string' || !body.apiKey.trim()) {
-        return NextResponse.json({ error: 'apiKey is required for TypeSafe AI (Jev)' }, { status: 400 })
+        return NextResponse.json({ error: 'apiKey is required for Jev' }, { status: 400 })
       }
     }
 
@@ -138,10 +133,10 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
     const data = {
         userId: id,
         providerType,
-        name: isJev ? JEV_PROVIDER_NAME : name,
+        name: name.trim(),
         apiKey: isJev ? body.apiKey.trim() : body.apiKey || '',
-        baseUrl: isJev ? '' : body.baseUrl || '',
-        modelIdentifier: isJev ? JEV_MODEL : body.modelIdentifier || '',
+        baseUrl: body.baseUrl || '',
+        modelIdentifier: body.modelIdentifier || '',
         defaultHeaders: isJev ? {} : body.defaultHeaders || {},
         timeout: body.timeout ?? 120,
         temperature: body.temperature ?? 0,
@@ -153,32 +148,10 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
         awsAccessKeyId: body.awsAccessKeyId || '',
         awsSecretKey: body.awsSecretKey || '',
         awsBearerToken: body.awsBearerToken || '',
+        ...(isJev ? jevPinnedConfig(providerType as 'jev' | 'jev_openrouter') : {}),
     }
 
-    let provider
-    if (isJev) {
-      // One token per user is a rule over a COUNT, and there is no unique index to
-      // hold it (a user may have many rows of the other types). Count and create are
-      // therefore one Serializable transaction: two concurrent saves would otherwise
-      // both read 0 and both create. The loser fails with a serialization error.
-      try {
-        provider = await prisma.$transaction(async tx => {
-          const existingJev = await tx.userLlmProvider.count({ where: { userId: id, providerType: 'jev' } })
-          if (existingJev > 0) throw new JevAlreadySaved()
-          return tx.userLlmProvider.create({ data })
-        }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable })
-      } catch (e) {
-        if (e instanceof JevAlreadySaved || (e as { code?: string })?.code === 'P2034') {
-          return NextResponse.json(
-            { error: 'A TypeSafe AI (Jev) token is already saved. Edit it instead of adding another.' },
-            { status: 409 },
-          )
-        }
-        throw e
-      }
-    } else {
-      provider = await prisma.userLlmProvider.create({ data })
-    }
+    const provider = await prisma.userLlmProvider.create({ data })
 
     return NextResponse.json(
       maskProvider(provider as unknown as Record<string, unknown>),

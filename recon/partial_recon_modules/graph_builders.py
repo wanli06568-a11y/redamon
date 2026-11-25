@@ -6,8 +6,10 @@ from urllib.parse import urlencode
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from recon.helpers.ip_placeholders import is_placeholder
 from recon.partial_recon_modules.helpers import (
-    _classify_ip, allowed_hosts_for, include_root_for, org_for_root, project_scan_roots, root_for_host,
+    _classify_ip, allowed_hosts_for, include_root_for, ip_mode_recon, org_for_root, project_scan_roots,
+    is_run_ip_hostname, roe_excluded, root_for_host, run_ip_hostnames, run_ip_targets, run_is_ip_mode,
 )
 
 #: A path known only from an API specification is requested with GET or HEAD
@@ -27,11 +29,35 @@ def declared_only_unsafe(alias: str = "e") -> str:
     return DECLARED_ONLY_UNSAFE.format(a=alias)
 
 
-#: True for a RESOLVES_TO edge `r` that is forward DNS. Shodan's reverse-DNS
-#: and domain-DNS answers write the same edge with source 'shodan_rdns' /
-#: 'shodan_dns'; a partial run reading them would take a PTR record for the
-#: name's current address. An edge with no source (DNS, or older) counts.
-FORWARD_DNS = "NOT coalesce(r.source, '') STARTS WITH 'shodan_'"
+#: An Endpoint whose archived URL carried a leaked one-time link, a secret, a
+#: state-changing link with a value or a web-shell trace (recon/helpers/url_leaks.py).
+#: Never a request target, whatever the method: it has no full_url and no
+#: parameter value, and every reader that turns graph Endpoints into requests
+#: filters it.
+QUARANTINED = "coalesce({a}.quarantined, false)"
+
+
+def quarantined(alias: str = "e") -> str:
+    """Cypher, true for an Endpoint no tool may request."""
+    return QUARANTINED.format(a=alias)
+
+
+#: Cypher, true for an Endpoint only web archives reported (urlscan, GAU,
+#: ParamSpider read history, not the live site).
+ARCHIVE_ONLY = (
+    "(size([s IN coalesce(e.sources, CASE WHEN e.source IS NULL THEN [] ELSE [e.source] END) "
+    "| toLower(s)]) > 0 AND all(s IN [x IN coalesce(e.sources, CASE WHEN e.source IS NULL "
+    "THEN [] ELSE [e.source] END) | toLower(x)] WHERE s IN ['urlscan', 'gau', 'paramspider']))"
+)
+
+
+#: True for a RESOLVES_TO edge `r` that is current forward DNS. Every passive
+#: writer (Shodan's reverse DNS and domain DNS, Censys, FOFA, OTX passive DNS,
+#: ZoomEye) sets `source` when it creates the edge, and a DNS resolution of the
+#: pair REMOVEs it; an edge the one-off urlscan backfill could not vouch for
+#: carries 'legacy_unknown'. A partial run reading a passive edge as current
+#: would scan an address the name had years ago, which may be someone else's now.
+FORWARD_DNS = "r.source IS NULL"
 
 
 #: A BaseURL is a thin service-identity node: httpx writes the response data
@@ -154,6 +180,33 @@ def graph_url_fingerprints(base_urls, user_id: str, project_id: str) -> dict:
         return {}
 
 
+def graph_takeover_page_hosts(user_id: str, project_id: str) -> list:
+    """The hosts a urlscan takeover verdict kept (item 5: `takeover_page_seen`),
+    which partial Subdomain Takeover adds to its list as the full run does with
+    urlscan.takeover_hosts. The caller applies the run's scope and RoE. Never
+    raises."""
+    try:
+        from graph_db import Neo4jClient
+        with Neo4jClient() as graph_client:
+            if not graph_client.verify_connection():
+                return []
+            with graph_client.driver.session() as session:
+                result = session.run(
+                    """
+                    MATCH (v:Vulnerability {user_id: $uid, project_id: $pid,
+                                           source: 'urlscan_leak', type: 'takeover_page_seen'})
+                    WHERE v.hostname IS NOT NULL AND NOT v:Muted
+                    RETURN collect(DISTINCT toLower(v.hostname)) AS hosts
+                    """,
+                    uid=user_id, pid=project_id,
+                )
+                record = result.single()
+                return sorted(h for h in (_field(record, "hosts") or []) if isinstance(h, str) and h)
+    except Exception as e:  # noqa: BLE001
+        print(f"[!][Partial Recon] Could not read urlscan takeover hosts: {e}")
+        return []
+
+
 def graph_open_ports(ips, user_id: str, project_id: str) -> dict:
     """{ip: [open port numbers]} from the graph's Port nodes. Never raises.
 
@@ -236,6 +289,11 @@ class _GraphScope:
     Without scope groups (IP mode, whose hosts are dashed addresses under the
     synthetic root, or a caller not yet migrated) the Domain names are the
     roots, as before, and only a literal group's list narrows.
+
+    IP mode also reads the org Domains of the run's hostnames (S), and keeps a
+    target's label (the builders' rows keep it on its own address only) or a
+    name in S; any other name, an older run's PTR name under the synthetic
+    root or a name of an org Domain the policy no longer admits, is no target.
     """
 
     def __init__(self, roots: list, domain_groups, include_root_domain: bool):
@@ -243,7 +301,12 @@ class _GraphScope:
         self.apex_roots, self.allowed = _root_scope(roots, domain_groups, include_root_domain)
         self.scoped = bool(domain_groups) and all(
             isinstance(g, dict) and "scanRoot" in g for g in domain_groups)
-        if self.scoped:
+        self.ip_names = set(run_ip_hostnames()) if run_is_ip_mode() else None
+        if self.ip_names is not None:
+            orgs = sorted({org.lower() for org in run_ip_hostnames().values()} - {r.lower() for r in roots})
+            self.orgs = list(roots) + orgs
+            self.project_roots = []
+        elif self.scoped:
             self.orgs = list(dict.fromkeys(org_for_root(r, domain_groups).lower() for r in roots))
             self._selected = {r.lower(): r for r in roots}
             self.project_roots = sorted({*self._selected, *project_scan_roots()}, key=len, reverse=True)
@@ -256,6 +319,8 @@ class _GraphScope:
         a root itself even when its group leaves it out (the tools that never
         honoured Include Root)."""
         h = (host or "").strip().strip(".").lower()
+        if roe_excluded(h):
+            return None
         if not self.scoped:
             root = record_root or root_for_host(h, self.roots)
             return root if root is not None and _host_allowed(root, h, self.allowed) else None
@@ -268,6 +333,11 @@ class _GraphScope:
         return root if _host_allowed(root, h, self.allowed) else None
 
     def keeps(self, host, record_root=None) -> bool:
+        if roe_excluded(host):
+            return False
+        if self.ip_names is not None:
+            h = (host or "").strip().strip(".").lower()
+            return is_placeholder(h) or h in self.ip_names
         if not self.scoped:
             # A host under no root (IP mode's dashed names) was always kept.
             root = record_root or root_for_host(host, self.roots)
@@ -315,7 +385,7 @@ def graph_scope_subdomains(session, user_id: str, project_id: str, roots: list,
     """The run's Subdomain names for a writer's scope list: every name under
     the run's org Domains that belongs to one of its scan roots (the roots
     themselves included). Without scope groups, every Subdomain under the
-    roots, as before."""
+    roots, as before. IP mode: the target labels and the run's names (S)."""
     scope = _GraphScope(roots, domain_groups, include_root_domain=False)
     record = session.run(
         """
@@ -326,6 +396,8 @@ def graph_scope_subdomains(session, user_id: str, project_id: str, roots: list,
         domains=scope.orgs, uid=user_id, pid=project_id,
     ).single()
     subs = (record["subdomains"] if record else None) or []
+    if scope.ip_names is not None:
+        return [sub for sub in subs if scope.keeps(sub)]
     if not scope.scoped:
         return subs
     return [sub for sub in subs if scope.root_of(sub, apex=False) is not None]
@@ -381,6 +453,132 @@ def _co_hosted_vhost_hosts(session, user_id: str, project_id: str) -> frozenset:
         return frozenset()
 
 
+#: Coverage-note module of the refusals the partial graph readers make.
+_ADMISSION_MODULE = "partial_graph_targets"
+
+
+def _run_roe() -> dict:
+    """The run's RoE in settings form, for the admission gate: the builders get
+    no settings, partial_recon sets the exclusions once (set_run_roe)."""
+    from recon.partial_recon_modules import helpers
+    excluded = list(helpers._RUN_ROE_EXCLUDED)
+    return {"ROE_ENABLED": bool(excluded), "ROE_EXCLUDED_HOSTS": excluded}
+
+
+def _graph_address_gate(session, user_id: str, project_id: str):
+    """``admits(host)`` under the run's RoE IP and CIDR entries, on the addresses
+    the graph resolved each name to (forward DNS).
+
+    The rule is admit_targets', as admit_urls applies it to httpx: a tool
+    handed a URL resolves its host itself, so a name with any excluded address,
+    or with none while such entries exist, is no target. Without an IP or CIDR
+    entry it admits everything and never queries (the name entries are
+    roe_excluded's).
+    """
+    from recon.helpers.target_admission import admission_context, admit_targets
+
+    roe = _run_roe()
+    if not admission_context(roe).ip_rules:
+        return lambda host: True
+    addresses: dict = {}
+    for record in session.run(
+        """
+        MATCH (s:Subdomain {user_id: $uid, project_id: $pid})-[r:RESOLVES_TO]->(i:IP)
+        WHERE """ + FORWARD_DNS + """
+        RETURN toLower(s.name) AS host, i.address AS address
+        """,
+        uid=user_id, pid=project_id,
+    ):
+        holders = addresses.setdefault(record["host"], [])
+        if record["address"] not in holders:
+            holders.append(record["address"])
+    verdicts: dict = {}
+
+    def admits(host: str) -> bool:
+        if host not in verdicts:
+            adm = admit_targets(roe, names={host: addresses.get(host, [])},
+                                module=_ADMISSION_MODULE, resolves_names=True)
+            verdicts[host] = host in adm.names
+        return verdicts[host]
+
+    return admits
+
+
+def _ip_mode_gate():
+    """IP mode: the recon dict the admission gate reads the run's targets
+    from, or None outside IP mode."""
+    targets = run_ip_targets()
+    return None if targets is None else {"metadata": {"ip_mode": True, "expanded_ips": targets}}
+
+
+def _ip_mode_names(names: dict) -> tuple:
+    """IP mode: of ``{host: [addresses]}``, the names a tool may be handed and
+    the target addresses, as the admission gate rules (B-21): a real name only
+    when it has an address and every one is a target, a label only as its own
+    target address. Refusals are logged once. ``(None, None)`` outside IP mode.
+    """
+    gate = _ip_mode_gate()
+    if gate is None:
+        return None, None
+    from recon.helpers.target_admission import admit_targets
+    adm = admit_targets(None, gate, names=names, module=_ADMISSION_MODULE, resolves_names=True)
+    return set(adm.names), set(adm.ips)
+
+
+def _ip_mode_rows(rows, host_key: str, ip_key: str):
+    """IP mode: the Subdomain -> IP rows that stay targets.
+
+    The graph holds, under the synthetic root, each target's label (and the
+    PTR names an older full run kept), and under their org Domains the names
+    a run selected, with source-less RESOLVES_TO edges: an older run (B-01)
+    or a typed attach (B-20) may have left one on an address that is no
+    target. A label keeps only its target address; a name is kept only when
+    it is one of the run's hostnames (S, judged on live DNS at the run's
+    start) and every address the graph resolves it to is a target. Outside
+    IP mode the rows pass as they are.
+    """
+    if not run_is_ip_mode():
+        return rows
+    rows = list(rows)
+    answers: dict = {}
+    for row in rows:
+        if is_placeholder(row[host_key]) or is_run_ip_hostname(row[host_key]):
+            answers.setdefault(row[host_key], []).append(row[ip_key])
+    names, addresses = _ip_mode_names(answers)
+    return [row for row in rows
+            if row[host_key] in names or (is_placeholder(row[host_key]) and row[ip_key] in addresses)]
+
+
+def _ip_mode_kept_host(recon_data: dict, host) -> bool:
+    """IP mode: a name in the flat ``subdomains`` list stays only when its
+    forward rows survived _ip_mode_rows (it is in dns.subdomains). Always
+    True outside IP mode."""
+    if not run_is_ip_mode():
+        return True
+    return host in ((recon_data.get("dns") or {}).get("subdomains") or {})
+
+
+def _ip_mode_url_scope():
+    """IP mode: ``keeps(host)`` for a graph URL's host, or None outside IP
+    mode: a target address (T), or a name the run may scan (S, every address
+    it resolves to a target when the run started). Nothing is queried."""
+    gate = _ip_mode_gate()
+    if gate is None:
+        return None
+    import ipaddress
+    from recon.helpers.target_admission import ip_mode_targets, is_target
+    targets = ip_mode_targets(gate)
+
+    def keeps(host: str) -> bool:
+        try:
+            ipaddress.ip_address(host.strip("[]"))
+            return is_target(host, targets)
+        except ValueError:
+            return is_run_ip_hostname(host)
+
+    return keeps
+
+
 def graph_url_scope(session, user_id: str, project_id: str, domains, domain_groups,
                     include_root_domain: bool = False, apex_filter: bool = True):
     """A predicate over a graph URL's host: is it a target of this run?
@@ -392,6 +590,13 @@ def graph_url_scope(session, user_id: str, project_id: str, domains, domain_grou
     graph knows it only as a co-hosted vhost name (_co_hosted_vhost_hosts). A caller
     not yet migrated (no domain_groups) gets only the apex rule it had. With
     scope groups the decision is _GraphScope's (§4.6, longest scan root).
+    A host the scope keeps must also pass the RoE admission gate on every
+    address the graph resolved it to (_graph_address_gate).
+
+    IP mode (B-21) keeps a host only when it is a target address (T) or one of
+    the run's hostnames (S), under its org Domain or under none (a recorded
+    name the policy admits now). A host under an org Domain but outside S, a
+    third party, a co-hosted vhost name and a label are never kept.
     """
     roots = _as_roots(domains)
     scope = _GraphScope(roots, domain_groups, include_root_domain)
@@ -408,10 +613,20 @@ def graph_url_scope(session, user_id: str, project_id: str, domains, domain_grou
             co_hosted_cache["set"] = _co_hosted_vhost_hosts(session, user_id, project_id)
         return co_hosted_cache["set"]
 
+    admits = _graph_address_gate(session, user_id, project_id)
+    ip_mode_keeps = _ip_mode_url_scope()
+
     def keep(host) -> bool:
         host = (host or "").strip().lower()
-        if not host:
-            return True
+        if ip_mode_keeps is not None:
+            return not host or (not roe_excluded(host) and ip_mode_keeps(host) and admits(host))
+        # Only a host the scope keeps reaches the gate, so a refusal is noted
+        # for a target the RoE took out, never for an out-of-scope host.
+        return not host or (_in_scope(host) and admits(host))
+
+    def _in_scope(host) -> bool:
+        if roe_excluded(host):
+            return False
         if scope.scoped:
             if scope.root_of(host, apex=apex_filter) is not None:
                 return True
@@ -453,10 +668,21 @@ def graph_target_hosts(user_id: str, project_id: str, domains, domain_groups,
     plus every Subdomain under the run's roots, dropping the hosts a literal
     group never listed. With the graph unreachable, only the apexes are
     returned. A caller not yet migrated (a single string) keeps its one root.
+    IP mode: _ip_mode_target_hosts.
+
+    Every host then passes the RoE admission gate on the addresses the graph
+    resolved it to (_graph_address_gate): Gau's verifier and method probe
+    request each archived URL on these hosts, and resolve the name themselves.
+    Under RoE IP or CIDR entries those addresses are read even when the
+    graph's names are left out, and with no graph to read them from no host is
+    admitted (nothing shows it stays off the excluded ranges).
     """
     from graph_db import Neo4jClient
+    from recon.helpers.target_admission import admission_context, admit_targets
 
     roots = _as_roots(domains)
+    if run_is_ip_mode():
+        return _ip_mode_target_hosts(user_id, project_id, roots, include_graph)
     scope = _GraphScope(roots, domain_groups, include_root_domain)
     allowed = scope.allowed
     hosts = set()
@@ -469,26 +695,41 @@ def graph_target_hosts(user_id: str, project_id: str, domains, domain_groups,
             # Without scope groups a wildcard/single root keeps its apex, and a
             # literal group lists its apex only when it wrote ".".
             hosts.add(root)
-    if not include_graph or not roots:
+    address_rules = admission_context(_run_roe()).ip_rules
+    if not roots or not (include_graph or address_rules):
         return sorted(hosts)
 
     with Neo4jClient() as graph_client:
         if not graph_client.verify_connection():
             print("[!][Partial Recon] Neo4j not reachable, cannot fetch graph subdomains")
-            return sorted(hosts)
+            if not address_rules:
+                return sorted(hosts)
+            return sorted(admit_targets(_run_roe(), names=dict.fromkeys(hosts, ()),
+                                        module=_ADMISSION_MODULE, resolves_names=True).names)
         with graph_client.driver.session() as session:
-            result = session.run(
-                """
-                MATCH (d:Domain {user_id: $uid, project_id: $pid})-[:HAS_SUBDOMAIN]->(s:Subdomain)
-                WHERE toLower(d.name) IN $domains
-                RETURN d.name AS root, s.name AS sub
-                """,
-                domains=scope.orgs, uid=user_id, pid=project_id,
-            )
-            for record in result:
-                if scope.keeps(record["sub"], record["root"]):
-                    hosts.add(record["sub"])
-    return sorted(hosts)
+            if include_graph:
+                result = session.run(
+                    """
+                    MATCH (d:Domain {user_id: $uid, project_id: $pid})-[:HAS_SUBDOMAIN]->(s:Subdomain)
+                    WHERE toLower(d.name) IN $domains
+                    RETURN d.name AS root, s.name AS sub
+                    """,
+                    domains=scope.orgs, uid=user_id, pid=project_id,
+                )
+                for record in result:
+                    if scope.keeps(record["sub"], record["root"]):
+                        hosts.add(record["sub"])
+            admits = _graph_address_gate(session, user_id, project_id)
+            return sorted(h for h in hosts if admits(h.strip().lower()))
+
+
+def _ip_mode_target_hosts(user_id: str, project_id: str, roots: list, include_graph: bool) -> list:
+    """IP mode: the names an archive may be asked about (S-6): the run's
+    hostnames (S), judged on live DNS at its start. Never the synthetic root,
+    which is the project id, nor a label, which no archive knows."""
+    if not include_graph or not roots:
+        return []
+    return sorted(name for name in run_ip_hostnames() if not roe_excluded(name))
 
 
 def _recon_data_ips(recon_data: dict) -> list:
@@ -519,15 +760,24 @@ def attach_graph_ownership(recon_data: dict, user_id: str, project_id: str) -> N
             if not graph_client.verify_connection():
                 return
             with graph_client.driver.session() as session:
+                # The reasons ride along: an IP whose attribution failed is
+                # tagged "unknown", and only its reasons say so (vhost/SNI
+                # tries no recorded hostname there).
                 rows = session.run(
                     """
                     MATCH (i:IP {user_id: $uid, project_id: $pid})
                     WHERE i.address IN $ips AND i.ownership IS NOT NULL
-                    RETURN i.address AS ip, i.ownership AS ownership
+                    RETURN i.address AS ip, i.ownership AS ownership, i.ownership_reasons AS reasons
                     """,
                     ips=ips, uid=user_id, pid=project_id,
                 )
-                by_ip = {r["ip"]: {"ownership": r["ownership"]} for r in rows if r["ip"]}
+                by_ip = {}
+                for r in rows:
+                    if r["ip"]:
+                        entry = {"ownership": r["ownership"]}
+                        if r.get("reasons"):
+                            entry["ownership_reasons"] = list(r["reasons"])
+                        by_ip[r["ip"]] = entry
     except Exception as e:  # noqa: BLE001 - no tag only means the CDN fallbacks apply
         print(f"[!][Partial Recon] Could not read the IP attribution tags: {type(e).__name__}")
         return
@@ -558,7 +808,7 @@ def _build_recon_data_from_graph(domains, user_id: str, project_id: str,
     apex_roots, allowed = scope.apex_roots, scope.allowed
     primary = roots[0] if roots else ""
 
-    recon_data = {
+    recon_data = ip_mode_recon({
         "domain": primary,
         "domains": roots,
         "dns": {
@@ -566,11 +816,13 @@ def _build_recon_data_from_graph(domains, user_id: str, project_id: str,
             "subdomains": {},
         },
         "metadata": {"include_root_domain": primary in apex_roots},
-    }
+    })
     if not roots:
         return recon_data
 
     def _add_ip(ips: dict, addr: str, version) -> None:
+        if roe_excluded(addr):
+            return
         bucket = _classify_ip(addr, version)
         if addr not in ips[bucket]:
             ips[bucket].append(addr)
@@ -606,7 +858,7 @@ def _build_recon_data_from_graph(domains, user_id: str, project_id: str,
                 """,
                 domains=scope.orgs, uid=user_id, pid=project_id,
             )
-            for record in result:
+            for record in _ip_mode_rows(result, "subdomain", "address"):
                 if not scope.keeps(record["subdomain"], record["root"]):
                     continue
                 _add_ip(_dns_entry(record["subdomain"])["ips"], record["address"], record["version"])
@@ -631,6 +883,13 @@ def _build_port_scan_data_from_graph(domains, user_id: str, project_id: str,
     fills dns.domain; another root's apex is recorded as a host under
     dns.subdomains, the one place extract_targets_from_recon reads a second
     apex from. metadata.include_root_domain describes the first root.
+
+    An RoE-excluded address is in dns only, never in the port maps: the
+    admission gate reads dns (known_addresses, extract_targets_from_recon) and
+    needs it to see that a name with one excluded address is no by-name target,
+    while nmap, tlsx and the banner grab connect to what the maps hold.
+    metadata.roe carries the run's RoE, while it has exclusions, for a reader
+    that gets no settings.
     """
     from graph_db import Neo4jClient
 
@@ -639,7 +898,7 @@ def _build_port_scan_data_from_graph(domains, user_id: str, project_id: str,
     apex_roots, allowed = scope.apex_roots, scope.allowed
     primary = roots[0] if roots else ""
 
-    recon_data = {
+    recon_data = ip_mode_recon({
         "domain": primary,
         "domains": roots,
         "port_scan": {
@@ -655,25 +914,41 @@ def _build_port_scan_data_from_graph(domains, user_id: str, project_id: str,
             "subdomains": {},
         },
         "metadata": {"include_root_domain": primary in apex_roots},
-    }
+    })
+    roe = _run_roe()
+    if roe["ROE_ENABLED"]:
+        recon_data["metadata"]["roe"] = roe
 
     all_ports_set = set()
+    ip_mode = run_is_ip_mode()
 
     def _add_host(host: str, ip_addr: str, port_numbers: list, port_details: list,
                   record=None) -> None:
         """Record one host -> IP -> ports row in by_ip, by_host and ip_to_hostnames.
 
-        The IP's CDN tag rides along: a partial run writes this data back through
-        update_graph_from_port_scan, which sets IP.is_cdn from it, so an entry
-        without the tag would reset every tagged IP to false.
+        Everything a write-back through update_graph_from_port_scan could lower
+        rides along: the IP's CDN tag, and on each port detail the IP it is open
+        on and the graph's passive_only mark (null on a Port from before the
+        mark), which tells the writer the port is no active hit of this run.
+        by_host stays keyed by hostname and lists every address's ports, the
+        way the target builders (httpx) read it; the detail's `ip` keeps a
+        port of the host's second address off its first.
+
+        IP mode keys a label's row by its address, as the full run's naabu
+        does (B-21): httpx then probes ``http://<address>``, never the label,
+        and no tool is handed the label as a name.
         """
+        named = not (ip_mode and is_placeholder(host))
+        if not named:
+            host = ip_addr
         get = getattr(record, "get", None)
         is_cdn = bool(get("is_cdn")) if get else False
         cdn = (get("cdn_name") if get else None) or None
+        port_details = [{**pd, "ip": ip_addr} for pd in port_details]
         if ip_addr not in recon_data["port_scan"]["by_ip"]:
             recon_data["port_scan"]["by_ip"][ip_addr] = {
                 "ip": ip_addr,
-                "hostnames": [host],
+                "hostnames": [host] if named else [],
                 "ports": list(port_numbers),
                 "port_details": list(port_details),
                 "is_cdn": is_cdn,
@@ -681,7 +956,7 @@ def _build_port_scan_data_from_graph(domains, user_id: str, project_id: str,
             }
         else:
             existing = recon_data["port_scan"]["by_ip"][ip_addr]
-            if host not in existing["hostnames"]:
+            if named and host not in existing["hostnames"]:
                 existing["hostnames"].append(host)
             for pnum in port_numbers:
                 if pnum not in existing["ports"]:
@@ -705,9 +980,12 @@ def _build_port_scan_data_from_graph(domains, user_id: str, project_id: str,
                 if pnum not in existing["ports"]:
                     existing["ports"].append(pnum)
             for pd in port_details:
-                if not any(epd["port"] == pd["port"] for epd in existing["port_details"]):
+                if not any(epd["port"] == pd["port"] and epd.get("ip") == pd["ip"]
+                           for epd in existing["port_details"]):
                     existing["port_details"].append(pd)
 
+        if not named:
+            return
         recon_data["port_scan"]["ip_to_hostnames"].setdefault(ip_addr, [])
         if host not in recon_data["port_scan"]["ip_to_hostnames"][ip_addr]:
             recon_data["port_scan"]["ip_to_hostnames"][ip_addr].append(host)
@@ -720,7 +998,8 @@ def _build_port_scan_data_from_graph(domains, user_id: str, project_id: str,
                 pnum = int(p["number"])
                 numbers.append(pnum)
                 all_ports_set.add(pnum)
-                details.append({"port": pnum, "protocol": p["protocol"] or "tcp", "service": ""})
+                details.append({"port": pnum, "protocol": p["protocol"] or "tcp", "service": "",
+                                "passive_only": p.get("passive_only")})
         return numbers, details
 
     def _dns_entry(host: str) -> dict:
@@ -745,7 +1024,8 @@ def _build_port_scan_data_from_graph(domains, user_id: str, project_id: str,
                     "OPTIONAL MATCH (i)-[:HAS_PORT]->(p:Port)\n"
                     "RETURN {ROOT}, i.address AS ip, i.version AS version, "
                     "i.is_cdn AS is_cdn, i.cdn_name AS cdn_name, "
-                    "collect(DISTINCT {number: p.number, protocol: p.protocol}) AS ports")
+                    "collect(DISTINCT {number: p.number, protocol: p.protocol, "
+                    "passive_only: p.passive_only}) AS ports")
             for record in apex_records:
                 root = record["root"]
                 ip_addr = record["ip"]
@@ -758,6 +1038,8 @@ def _build_port_scan_data_from_graph(domains, user_id: str, project_id: str,
                     ips = _dns_entry(root)["ips"][bucket]
                     if ip_addr not in ips:
                         ips.append(ip_addr)
+                if roe_excluded(ip_addr):
+                    continue
                 port_numbers, port_details = _ports(record["ports"])
                 _add_host(root, ip_addr, port_numbers, port_details, record)
 
@@ -770,11 +1052,12 @@ def _build_port_scan_data_from_graph(domains, user_id: str, project_id: str,
                 OPTIONAL MATCH (i)-[:HAS_PORT]->(p:Port)
                 RETURN d.name AS root, s.name AS subdomain, i.address AS ip, i.version AS version,
                        i.is_cdn AS is_cdn, i.cdn_name AS cdn_name,
-                       collect(DISTINCT {number: p.number, protocol: p.protocol}) AS ports
+                       collect(DISTINCT {number: p.number, protocol: p.protocol,
+                                         passive_only: p.passive_only}) AS ports
                 """,
                 domains=scope.orgs, uid=user_id, pid=project_id,
             )
-            for record in result:
+            for record in _ip_mode_rows(result, "subdomain", "ip"):
                 subdomain = record["subdomain"]
                 if not scope.keeps(subdomain, record["root"]):
                     continue
@@ -783,6 +1066,8 @@ def _build_port_scan_data_from_graph(domains, user_id: str, project_id: str,
                 sub_ips = _dns_entry(subdomain)["ips"]
                 if ip_addr not in sub_ips[bucket]:
                     sub_ips[bucket].append(ip_addr)
+                if roe_excluded(ip_addr):
+                    continue
                 port_numbers, port_details = _ports(record["ports"])
                 _add_host(subdomain, ip_addr, port_numbers, port_details, record)
 
@@ -805,11 +1090,14 @@ def _build_http_probe_data_from_graph(domains, user_id: str, project_id: str,
       - 'subdomains': flat list for scope filtering in graph updates
       - 'metadata.include_root_domain': stamped so extract_targets_from_recon
         excludes the first root's apex when scope says so.
+      - 'metadata.roe': the run's RoE, while it has exclusions, for a reader
+        that gets no settings.
 
     `domains` is the run's roots, scoped per root like the other builders.
     BaseURLs are read project-wide and then filtered by graph_url_scope: an
-    excluded apex, a host a literal group never listed, and a host under a
-    Domain this run does not cover are all dropped.
+    excluded apex, a host a literal group never listed, a host under a
+    Domain this run does not cover, and a host the RoE admission gate refuses
+    are all dropped.
     """
     from graph_db import Neo4jClient
 
@@ -818,7 +1106,7 @@ def _build_http_probe_data_from_graph(domains, user_id: str, project_id: str,
     apex_roots, allowed = scope.apex_roots, scope.allowed
     primary = roots[0] if roots else ""
 
-    recon_data = {
+    recon_data = ip_mode_recon({
         "domain": primary,
         "domains": roots,
         "subdomains": [],
@@ -830,10 +1118,17 @@ def _build_http_probe_data_from_graph(domains, user_id: str, project_id: str,
             "by_url": {},
         },
         "metadata": {"include_root_domain": primary in apex_roots},
-    }
+    })
+    roe = _run_roe()
+    if roe["ROE_ENABLED"]:
+        recon_data["metadata"]["roe"] = roe
     if not roots:
         return recon_data
 
+    # An RoE-excluded address is kept: every reader of these addresses passes
+    # them through the admission gate (extract_targets_from_recon), which needs
+    # it to see that a name with one excluded address is no by-name target.
+    # Dropped here, the name would look wholly allowed.
     def _add_ip(ips: dict, addr: str, version) -> None:
         bucket = _classify_ip(addr, version)
         if addr not in ips[bucket]:
@@ -872,7 +1167,7 @@ def _build_http_probe_data_from_graph(domains, user_id: str, project_id: str,
                 """,
                 domains=scope.orgs, uid=user_id, pid=project_id,
             )
-            for record in result:
+            for record in _ip_mode_rows(result, "subdomain", "address"):
                 if not scope.keeps(record["subdomain"], record["root"]):
                     continue
                 _add_ip(_dns_entry(record["subdomain"])["ips"], record["address"], record["version"])
@@ -918,7 +1213,7 @@ def _build_http_probe_data_from_graph(domains, user_id: str, project_id: str,
             if record:
                 recon_data["subdomains"] = [
                     sub for sub in record["subdomains"] or []
-                    if scope.keeps(sub)
+                    if scope.keeps(sub) and _ip_mode_kept_host(recon_data, sub)
                 ]
 
     return recon_data
@@ -939,6 +1234,14 @@ def _build_vuln_scan_data_from_graph(domains, user_id: str, project_id: str,
     and BaseURLs/Endpoints filtered by graph_url_scope (a host under a Domain
     this run does not cover, or an excluded apex, is dropped). The first root's
     apex fills dns.domain; another root's apex is a dns.subdomains host.
+
+    An RoE-excluded address is in dns only, never in port_scan.by_ip or the
+    nmap services, as in the port-scan builder: every reader's admission gate
+    (partial Nuclei, takeover, security checks, vhost) reads dns and needs it
+    to see that a name with one excluded address is no by-name target, and
+    that a name whose only address is excluded is excluded rather than
+    unresolved. metadata.roe carries the run's RoE, while it has exclusions,
+    outside IP mode, whose targets the RoE already filtered.
     """
     from graph_db import Neo4jClient
 
@@ -947,7 +1250,7 @@ def _build_vuln_scan_data_from_graph(domains, user_id: str, project_id: str,
     apex_roots, allowed = scope.apex_roots, scope.allowed
     primary = roots[0] if roots else ""
 
-    recon_data = {
+    recon_data = ip_mode_recon({
         "domain": primary,
         "domains": roots,
         "subdomains": [],
@@ -966,14 +1269,17 @@ def _build_vuln_scan_data_from_graph(domains, user_id: str, project_id: str,
             "by_base_url": {},
             "discovered_urls": [],
         },
-    }
+    })
+    roe = _run_roe()
+    if roe["ROE_ENABLED"] and not run_is_ip_mode():
+        recon_data["metadata"]["roe"] = roe
     if not roots:
         return recon_data
 
     def _hydrate_ip_metadata(addr: str, is_cdn, cdn_name, asn) -> None:
         """Populate port_scan.by_ip with CDN/ASN metadata so collect_cdn_ips
         and collect_asn_cdn_ips can detect CDN IPs in partial-recon mode."""
-        if not addr:
+        if not addr or roe_excluded(addr):
             return
         entry = recon_data["port_scan"]["by_ip"].setdefault(addr, {
             "ip": addr,
@@ -991,6 +1297,8 @@ def _build_vuln_scan_data_from_graph(domains, user_id: str, project_id: str,
             entry["asn"] = asn
 
     def _add_ip(ips: dict, addr: str, version) -> None:
+        if run_is_ip_mode() and roe_excluded(addr):
+            return
         bucket = _classify_ip(addr, version)
         if addr not in ips[bucket]:
             ips[bucket].append(addr)
@@ -1032,7 +1340,7 @@ def _build_vuln_scan_data_from_graph(domains, user_id: str, project_id: str,
                 """,
                 domains=scope.orgs, uid=user_id, pid=project_id,
             )
-            for record in result:
+            for record in _ip_mode_rows(result, "subdomain", "address"):
                 if not scope.keeps(record["subdomain"], record["root"]):
                     continue
                 addr = record["address"]
@@ -1053,7 +1361,7 @@ def _build_vuln_scan_data_from_graph(domains, user_id: str, project_id: str,
             if record:
                 recon_data["subdomains"] = [
                     sub for sub in record["subdomains"] or []
-                    if scope.keeps(sub)
+                    if scope.keeps(sub) and _ip_mode_kept_host(recon_data, sub)
                 ]
 
             # 3) BaseURL nodes (for build_target_urls http_probe fallback)
@@ -1066,19 +1374,23 @@ def _build_vuln_scan_data_from_graph(domains, user_id: str, project_id: str,
                 """
                 MATCH (b:BaseURL {user_id: $uid, project_id: $pid})
                 """ + _PROBED_ENDPOINT + """
+                OPTIONAL MATCH (b)-[:HAS_CERTIFICATE]->(c:Certificate)
+                WITH b, probe, head(collect(c)) AS cert
                 RETURN b.url AS url, coalesce(b.status_code, probe.status_code) AS status_code,
                        b.host AS host, coalesce(b.content_type, probe.content_type) AS content_type,
                        coalesce(b.is_cdn, probe.is_cdn) AS is_cdn,
                        coalesce(b.cdn, probe.cdn) AS cdn, coalesce(b.asn, probe.asn) AS asn,
-                       coalesce(b.server, probe.server) AS server
+                       coalesce(b.server, probe.server) AS server,
+                       probe.title AS title, probe.final_url AS final_url, probe.cname AS cname,
+                       cert {.issuer, .issuer_cn, .issuer_dn, .subject_cn, .subject_dn, .san,
+                             .not_after, .expired, .self_signed, .mismatched, .wildcard,
+                             .tls_version, .cipher} AS cert
                 """,
                 uid=user_id, pid=project_id,
             )
             for record in result:
                 url = record["url"]
                 status_code = record["status_code"]
-                if status_code is not None and int(status_code) >= 500:
-                    continue
                 host = record["host"] or ""
                 if not keep(url_host(url, host)):
                     continue
@@ -1089,11 +1401,14 @@ def _build_vuln_scan_data_from_graph(domains, user_id: str, project_id: str,
                 sub_entry = recon_data["dns"]["subdomains"].get(host)
                 if sub_entry:
                     sub_ips = sub_entry.get("ips", {})
-                    resolved_ip = (
-                        (sub_ips.get("ipv4") or [None])[0]
-                        or (sub_ips.get("ipv6") or [None])[0]
-                    )
-                recon_data["http_probe"]["by_url"][url] = {
+                    resolved_ip = next(
+                        (a for a in (sub_ips.get("ipv4") or []) + (sub_ips.get("ipv6") or [])
+                         if not roe_excluded(a)), None)
+                # The real status (Tomcat's and Fastly's error pages are 500s,
+                # and an open console counts only at 200). An unprobed BaseURL
+                # still reads as live for the target builders, which skip >= 500
+                # themselves, and is marked so no status rule trusts the 200.
+                entry = recon_data["http_probe"]["by_url"][url] = {
                     "url": url,
                     "host": host,
                     "status_code": int(status_code) if status_code is not None else 200,
@@ -1105,6 +1420,21 @@ def _build_vuln_scan_data_from_graph(domains, user_id: str, project_id: str,
                     "server": _field(record, "server"),
                     "technologies": [],
                 }
+                # What the Page Content checks read, when httpx recorded it.
+                for key in ("title", "final_url", "cname"):
+                    if _field(record, key) is not None:
+                        entry[key] = _field(record, key)
+                if status_code is None:
+                    entry["status_unknown"] = True
+                cert = _field(record, "cert")
+                if isinstance(cert, dict) and any(cert.values()):
+                    entry["tls"] = {
+                        "version": cert.get("tls_version"), "cipher": cert.get("cipher"),
+                        "certificate": {k: cert.get(k) for k in (
+                            "issuer", "issuer_cn", "issuer_dn", "subject_cn", "subject_dn",
+                            "not_after", "expired", "self_signed", "mismatched", "wildcard")}
+                        | {"san": cert.get("san") or []},
+                    }
                 # If the URL is CDN-flagged AND the cdn name is a reliable
                 # edge provider (not generic "aws"/"azure"), also stamp
                 # is_cdn on every IP the host resolves to so port_scan.by_ip
@@ -1115,6 +1445,8 @@ def _build_vuln_scan_data_from_graph(domains, user_id: str, project_id: str,
                     if is_reliable_edge_cdn_name(record["cdn"]):
                         sub_ips = sub_entry.get("ips", {})
                         for ip_addr in (sub_ips.get("ipv4") or []) + (sub_ips.get("ipv6") or []):
+                            if roe_excluded(ip_addr):
+                                continue
                             entry = recon_data["port_scan"]["by_ip"].setdefault(ip_addr, {
                                 "ip": ip_addr, "hostnames": [], "ports": [],
                                 "is_cdn": False, "cdn": None, "asn": None,
@@ -1136,6 +1468,7 @@ def _build_vuln_scan_data_from_graph(domains, user_id: str, project_id: str,
                 addr
                 for entry in [recon_data["dns"]["domain"], *recon_data["dns"]["subdomains"].values()]
                 for addr in (entry["ips"]["ipv4"] + entry["ips"]["ipv6"])
+                if not roe_excluded(addr)
             })
             services = _graph_nmap_services(session, user_id, project_id, scoped_ips)
             if services:
@@ -1152,26 +1485,31 @@ def _build_vuln_scan_data_from_graph(domains, user_id: str, project_id: str,
                       -[:HAS_ENDPOINT]->(e:Endpoint)
                       -[:HAS_PARAMETER]->(p:Parameter)
                 WHERE p.position = 'query' AND p.name IS NOT NULL AND e.path IS NOT NULL
-                  AND NOT """ + declared_only_unsafe("e") + """
+                  AND NOT """ + declared_only_unsafe("e") + """ AND NOT """ + quarantined("e") + """
                 WITH b, e, p ORDER BY p.name
-                RETURN b.url AS baseurl, e.path AS path,
+                RETURN b.url AS baseurl, e.path AS path, """ + ARCHIVE_ONLY + """ AS archive_only,
                        collect(DISTINCT [p.name, coalesce(head(p.sample_values), '1')]) AS params
                 """,
                 uid=user_id, pid=project_id,
             )
             discovered_urls = []
+            archived_urls = []
             for record in result:
                 base = record["baseurl"]
                 params = [(name, str(value)) for name, value in (record["params"] or []) if name]
                 if base and params and keep(url_host(base)):
-                    discovered_urls.append(f"{base}{record['path']}?{urlencode(params)}")
+                    url = f"{base}{record['path']}?{urlencode(params)}"
+                    discovered_urls.append(url)
+                    if record.get("archive_only"):
+                        archived_urls.append(url)
             # URLs other writers store whole (JS Recon, urlscan) still count.
             result = session.run(
                 """
                 MATCH (b:BaseURL {user_id: $uid, project_id: $pid})
                       -[:HAS_ENDPOINT]->(e:Endpoint)
-                WHERE e.full_url IS NOT NULL
-                RETURN e.full_url AS url, e.baseurl AS baseurl
+                WHERE e.full_url IS NOT NULL AND NOT """ + quarantined("e") + """
+                  AND NOT """ + declared_only_unsafe("e") + """
+                RETURN e.full_url AS url, e.baseurl AS baseurl, """ + ARCHIVE_ONLY + """ AS archive_only
                 """,
                 uid=user_id, pid=project_id,
             )
@@ -1179,7 +1517,12 @@ def _build_vuln_scan_data_from_graph(domains, user_id: str, project_id: str,
                 url = record["url"]
                 if url and keep(url_host(record["baseurl"] or url)):
                     discovered_urls.append(url)
+                    if record.get("archive_only"):
+                        archived_urls.append(url)
             recon_data["resource_enum"]["discovered_urls"] = list(dict.fromkeys(discovered_urls))
+            # The full run's marker for URLs only web archives reported: the
+            # rate-limit check never requests them.
+            recon_data["resource_enum"]["archived_urls"] = list(dict.fromkeys(archived_urls))
 
     return recon_data
 
@@ -1212,7 +1555,7 @@ def _build_graphql_data_from_graph(domains, user_id: str, project_id: str,
         from recon.project_settings import get_settings
         settings = get_settings()
     roots = _as_roots(domains)
-    recon_data = {
+    recon_data = ip_mode_recon({
         "domain": roots[0] if roots else "",
         "domains": roots,
         "http_probe": {"by_url": {}},
@@ -1224,7 +1567,7 @@ def _build_graphql_data_from_graph(domains, user_id: str, project_id: str,
                 "ROE_EXCLUDED_HOSTS": settings.get("ROE_EXCLUDED_HOSTS", []) or [],
             }
         },
-    }
+    }, settings)
 
     with Neo4jClient() as graph_client:
         if not graph_client.verify_connection():
@@ -1265,7 +1608,7 @@ def _build_graphql_data_from_graph(domains, user_id: str, project_id: str,
                 """
                 MATCH (b:BaseURL {user_id: $uid, project_id: $pid})
                       -[:HAS_ENDPOINT]->(e:Endpoint)
-                WHERE e.path IS NOT NULL AND NOT """ + declared_only_unsafe("e") + """
+                WHERE e.path IS NOT NULL AND NOT """ + declared_only_unsafe("e") + """ AND NOT """ + quarantined("e") + """
                 OPTIONAL MATCH (e)-[:HAS_PARAMETER]->(p:Parameter)
                 RETURN b.url AS base_url, e.path AS path,
                        coalesce(e.method, 'GET') AS method,
@@ -1297,6 +1640,7 @@ def _build_graphql_data_from_graph(domains, user_id: str, project_id: str,
                 MATCH (b:BaseURL {user_id: $uid, project_id: $pid})
                       -[:HAS_ENDPOINT]->(e:Endpoint)
                 WHERE e.endpoint_type IN ['graphql', 'graphql_introspection']
+                  AND NOT """ + quarantined("e") + """
                 RETURN b.url AS base_url, e.path AS path, e.endpoint_type AS type,
                        coalesce(e.full_url, '') AS full_url
                 """,
@@ -1343,7 +1687,7 @@ def _build_serialized_data_from_graph(domains, user_id: str, project_id: str,
         settings = get_settings()
     roots = _as_roots(domains)
     include_root_domain = _should_include_root_domain(settings)
-    recon_data = {
+    recon_data = ip_mode_recon({
         "domain": roots[0] if roots else "",
         "domains": roots,
         "http_probe": {"by_url": {}},
@@ -1355,7 +1699,7 @@ def _build_serialized_data_from_graph(domains, user_id: str, project_id: str,
                 "ROE_EXCLUDED_HOSTS": settings.get("ROE_EXCLUDED_HOSTS", []) or [],
             }
         },
-    }
+    }, settings)
     if not roots:
         return recon_data
 
@@ -1426,7 +1770,7 @@ def _build_serialized_data_from_graph(domains, user_id: str, project_id: str,
             result = session.run(
                 """
                 MATCH (b:BaseURL {user_id: $uid, project_id: $pid})-[:HAS_ENDPOINT]->(e:Endpoint)
-                WHERE e.path IS NOT NULL AND NOT """ + declared_only_unsafe("e") + """
+                WHERE e.path IS NOT NULL AND NOT """ + declared_only_unsafe("e") + """ AND NOT """ + quarantined("e") + """
                 OPTIONAL MATCH (e)-[:HAS_PARAMETER]->(p:Parameter)
                 WHERE p.name IS NOT NULL
                 RETURN b.url AS base, b.host AS host, e.path AS path,
@@ -1497,7 +1841,7 @@ def _build_route_exposure_data_from_graph(domains, user_id: str, project_id: str
         settings = get_settings()
     roots = _as_roots(domains)
     include_root_domain = _should_include_root_domain(settings)
-    recon_data = {
+    recon_data = ip_mode_recon({
         "domain": roots[0] if roots else "",
         "domains": roots,
         "subdomains": [],
@@ -1505,13 +1849,15 @@ def _build_route_exposure_data_from_graph(domains, user_id: str, project_id: str
         "resource_enum": {"by_base_url": {}},
         "metadata": {
             "include_root_domain": include_root_domain,
-            "expanded_ips": list(settings.get("TARGET_IPS") or []) if settings.get("IP_MODE") else [],
+            # ip_mode_recon fills it in IP mode, with the expanded targets,
+            # never the raw CIDRs (B-23).
+            "expanded_ips": [],
             "roe": {
                 "ROE_ENABLED": settings.get("ROE_ENABLED", False),
                 "ROE_EXCLUDED_HOSTS": settings.get("ROE_EXCLUDED_HOSTS", []) or [],
             },
         },
-    }
+    }, settings)
     if not roots:
         return recon_data
 
@@ -1555,21 +1901,33 @@ def _build_route_exposure_data_from_graph(domains, user_id: str, project_id: str
             result = session.run(
                 """
                 MATCH (b:BaseURL {user_id: $uid, project_id: $pid})-[:HAS_ENDPOINT]->(e:Endpoint)
-                WHERE e.path IS NOT NULL AND NOT """ + declared_only_unsafe("e") + """
+                WHERE e.path IS NOT NULL AND NOT """ + declared_only_unsafe("e") + """ AND NOT """ + quarantined("e") + """
                 RETURN b.url AS base, b.host AS host, e.path AS path,
                        coalesce(e.method, 'GET') AS method, e.category AS category,
                        coalesce(e.sources, CASE WHEN e.source IS NULL THEN [] ELSE [e.source] END) AS sources,
                        e.source AS creator,
                        e.openapi_security AS openapi_security, e.openapi_tags AS openapi_tags,
-                       e.openapi_declared_only AS declared_only, e.status_code AS discovery_status
+                       e.openapi_declared_only AS declared_only, e.status_code AS discovery_status,
+                       e.urlscan_file_kind AS urlscan_file_kind,
+                       e.ffuf_category AS ffuf_category, e.js_recon_category AS js_recon_category
                 """,
                 uid=user_id, pid=project_id,
             )
+            urlscan_files = []
             for record in result:
                 base = record["base"]
                 if not base or not keep(url_host(base, record["host"] or "")):
                     continue
                 sources = [s for s in (record["sources"] or []) if isinstance(s, str)]
+                # A sensitive file urlscan saw is handed over the way the full
+                # run does it (harvest._read_urlscan), so a heap dump stays HEAD
+                # and a dump is read as a backup, never fetched with a plain GET.
+                file_kind = _field(record, "urlscan_file_kind")
+                if file_kind:
+                    urlscan_files.append({"type": "sensitive_file_seen", "kind": file_kind,
+                                          "host": url_host(base, record["host"] or ""),
+                                          "path": record["path"],
+                                          "url": base.rstrip("/") + record["path"]})
                 # A route the scan itself generated and wrote is not recon's input: a
                 # full run never reads it. Read back, it became a found route, lost its
                 # generated_by and variant_of (an old API version stopped being
@@ -1582,10 +1940,14 @@ def _build_route_exposure_data_from_graph(domains, user_id: str, project_id: str
                     continue
                 endpoints = by_base.setdefault(base, {"endpoints": {}})["endpoints"]
                 entry = endpoints.setdefault(record["path"], {
-                    "methods": [], "category": record["category"] or "other",
+                    "methods": [],
+                    # JS Recon's own word ranks the route, as in a full run.
+                    "category": _field(record, "js_recon_category") or record["category"] or "other",
                     "sources": sources,
                     "declared_only": record["declared_only"] is True,
                 })
+                if _field(record, "ffuf_category"):
+                    entry["ffuf_category"] = _field(record, "ffuf_category")
                 method = str(record["method"] or "GET").upper()
                 if method not in entry["methods"]:
                     entry["methods"].append(method)
@@ -1608,9 +1970,10 @@ def _build_route_exposure_data_from_graph(domains, user_id: str, project_id: str
                 MATCH (f:JsReconFinding {user_id: $uid, project_id: $pid, finding_type: 'js_file'})
                       -[:HAS_ENDPOINT]->(e:Endpoint)
                 WHERE NOT f:Muted AND e.path IS NOT NULL AND e.endpoint_type IS NOT NULL
+                  AND NOT """ + quarantined("e") + """
                 RETURN f.source_url AS source_js, e.baseurl AS base, e.path AS path,
                        coalesce(e.method, 'GET') AS method, e.endpoint_type AS kind,
-                       e.category AS category, e.path_template AS template
+                       coalesce(e.js_recon_category, e.category) AS category, e.path_template AS template
                 """,
                 uid=user_id, pid=project_id,
             )
@@ -1626,5 +1989,8 @@ def _build_route_exposure_data_from_graph(domains, user_id: str, project_id: str
                     "source_js": record["source_js"] or "",
                     "parameterized": record["template"] is not None,
                 })
+
+            if urlscan_files:
+                recon_data["urlscan"] = {"findings": urlscan_files}
 
     return recon_data

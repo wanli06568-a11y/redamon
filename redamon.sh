@@ -15,18 +15,19 @@ KBASE_DISABLED_FLAG_FILE="$SCRIPT_DIR/.kbase-disabled"
 LEGACY_SKIPKBASE_FLAG_FILE="$SCRIPT_DIR/.skipkbase"
 
 # Service lists
-CORE_SERVICES="postgres neo4j docker-broker recon-orchestrator kali-sandbox agent webapp"
+CORE_SERVICES="postgres neo4j docker-broker recon-orchestrator agent webapp"
 # Build-only images run on demand (NOT long-running services). All live under the
 # compose `tools` profile and the redamon-* tag namespace. ai-attack-surface is the
 # AI Attack Surface scanner (garak/pyrit/giskard/promptfoo). wcvs is the Web Cache
 # Vulnerability Scanner, run docker-in-docker by the recon container for the web
-# cache poisoning module.
-TOOL_IMAGES="redamon-recon:latest redamon-vuln-scanner:latest redamon-github-hunter:latest redamon-trufflehog:latest redamon-baddns:latest redamon-ai-attack-surface:latest redamon-codefix-sandbox:latest redamon-wcvs:latest redamon-supply-chain-analyzer:latest redamon-supply-chain:latest"
+# cache poisoning module. redamon-kali-sandbox is the image the orchestrator starts
+# each person's Kali sandbox from.
+TOOL_IMAGES="redamon-recon:latest redamon-vuln-scanner:latest redamon-github-hunter:latest redamon-trufflehog:latest redamon-baddns:latest redamon-ai-attack-surface:latest redamon-codefix-sandbox:latest redamon-wcvs:latest redamon-supply-chain-analyzer:latest redamon-supply-chain:latest redamon-kali-sandbox:latest"
 # Core services whose images are BUILT from this repo (postgres/neo4j are pulled,
 # so they are absent here). Used to verify `up` has something to start; the tags
 # are resolved through `docker compose config` so a renamed compose project or a
 # clone directory other than "redamon" still matches.
-CORE_BUILD_SERVICES="docker-broker recon-orchestrator kali-sandbox agent webapp"
+CORE_BUILD_SERVICES="docker-broker recon-orchestrator agent webapp"
 DEV_COMPOSE="-f docker-compose.yml -f docker-compose.dev.yml"
 
 # Free disk (GB) required before a Docker build starts. A full build has to fit
@@ -69,6 +70,10 @@ UPDATE_PENDING_FILE="$SCRIPT_DIR/.update-pending"
 #   - AI Attack Surface scan containers:  redamon-ai-attack-<proj>-<run>
 #   - On-demand local LLM (Ollama) judge/attacker:  redamon-local-llm
 #   - CodeFix build sandboxes (T6/E10):  redamon-codefix-<job>
+#   - Per-user Kali sandboxes and their nuclei templates refresher: selected by
+#     the label redamon.sandbox=1 and this stack's owner label
+#     (remove_spawned_containers), never by name, so other plans' containers and
+#     another stack's sandboxes are never caught.
 # Orchestrator-spawned, NON-compose-managed containers (repeated name filters are
 # OR'd by docker ps). Includes the capture proxy + ingest pair: they are spawned by
 # the orchestrator with restart:unless-stopped and live in the "capture" profile, so
@@ -340,10 +345,13 @@ preflight_ram_gate() {
     local required_mb baseline_mb headroom_mb
     if [[ -n "${REDAMON_MIN_RAM_MB:-}" ]]; then
         required_mb="${REDAMON_MIN_RAM_MB//[^0-9]/}"
-    elif [[ -n "${SERVICE_BASELINE_MEM:-}" || -n "${OS_HEADROOM_MEM:-}" ]]; then
-        # An operator pinned the budget: honour it verbatim.
-        baseline_mb="$(_size_to_mb "${SERVICE_BASELINE_MEM:-6g}")"; [[ -z "$baseline_mb" ]] && baseline_mb=6144
-        headroom_mb="$(_size_to_mb "${OS_HEADROOM_MEM:-2g}")";      [[ -z "$headroom_mb" ]] && headroom_mb=2048
+    elif _mem_pinned SERVICE_BASELINE_MEM || _mem_pinned OS_HEADROOM_MEM; then
+        # An operator pinned the budget: honour it verbatim. Not a bare test of the
+        # variables: the dispatch exports both before any command reaches this gate,
+        # and reading that as a pin left the allocator's refusals below unreachable.
+        # _env_knob, because a pin in .env is not in this shell.
+        baseline_mb="$(_size_to_mb "$(_env_knob SERVICE_BASELINE_MEM)")"; [[ -z "$baseline_mb" ]] && baseline_mb=6144
+        headroom_mb="$(_size_to_mb "$(_env_knob OS_HEADROOM_MEM)")";      [[ -z "$headroom_mb" ]] && headroom_mb=2048
         required_mb=$(( baseline_mb + headroom_mb ))
     else
         # Ask the ALLOCATOR whether this host can actually satisfy the software
@@ -492,7 +500,14 @@ preflight_disk_gate() {
 # busy service can use the headroom the others are not touching. A third tier
 # `t` (transient) is for one-shot containers that exit before the stack is in
 # use and whose ceiling covers reclaimable page cache rather than an anonymous
-# allocation: those sit outside the over-commit accounting entirely.
+# allocation: those sit outside the over-commit accounting entirely. A fourth
+# tier `p` (pool) is a share that is not a container: KALI, the per-user Kali
+# sandboxes, which the orchestrator admits from the scan pool like scans, one
+# envelope each (recon_orchestrator/sandbox_contract.py). Its fair share is
+# computed exactly as a service's, then moved from `services` to `scan_pool`; it
+# exports no *_MEM (an operator's KALI_MEM is ignored), takes no part in the
+# burst clamp or the services floors, and its floor (one sandbox envelope) is a
+# floor on the scan pool after the move.
 #
 # FLOORS are the only absolute numbers, and they are a property of the SOFTWARE
 # (a JVM cannot boot in 128 MB), not of the host. They never bind at >= 8 GB; on
@@ -505,8 +520,8 @@ preflight_disk_gate() {
 # docs/readmes/README.MEMORY_GOVERNOR.md.
 # =============================================================================
 
-# name:weight(per-mille of the services pool):floor(MB):tier(r=reserved,b=burst,t=transient)
-_MEM_SPECS_BASE="NEO4J:320:1024:r POSTGRES:80:256:r AGENT:180:768:b WEBAPP:180:512:b KALI:100:512:b RECON_ORCHESTRATOR:60:256:b CAPTURE_PROXY:40:128:b DOCKER_BROKER:20:96:b TRAFFIC_INGEST:20:96:b"
+# name:weight(per-mille of the services pool):floor(MB):tier(r=reserved,b=burst,t=transient,p=pool)
+_MEM_SPECS_BASE="NEO4J:320:1024:r POSTGRES:80:256:r AGENT:180:768:b WEBAPP:180:512:b KALI:100:1024:p RECON_ORCHESTRATOR:60:256:b CAPTURE_PROXY:40:128:b DOCKER_BROKER:20:96:b TRAFFIC_INGEST:20:96:b"
 # Optional profiles ADD weight; the sum is renormalised, so enabling one shrinks
 # everybody else proportionally instead of over-committing the host.
 #
@@ -687,6 +702,31 @@ _mem_self_exported() {
     return 1
 }
 
+# cmd_update re-execs the script it just pulled, and that process inherits every
+# variable the old script's dispatch exported (KALI_MEM too, from releases that
+# sized a shared Kali container). _MEM_SELF_EXPORTED starts empty here, so each
+# would read as an operator pin: this run would keep the old split, call KALI_MEM
+# ignored, and write an empty managed block. The old dispatch wrote the same values
+# into the block just before the exec, so a value equal to the block's is the
+# parent's and is dropped. A pin is never in the block (the block omits what is
+# pinned), so a shell value the block does not hold, and any pin in .env, stay.
+_mem_forget_parent_exports() {
+    [[ -n "${REDAMON_UPDATE_FROM:-}" ]] || return 0
+    local env_file="$SCRIPT_DIR/.env" key val
+    [[ -r "$env_file" ]] || return 0
+    while IFS='=' read -r key val; do
+        [[ "$key" =~ ^[A-Z_][A-Z0-9_]*$ ]] || continue
+        if [[ -n "${!key:-}" && "${!key}" == "$val" ]]; then
+            unset "$key"
+        fi
+    done < <(awk -v b="$_MEM_BLOCK_BEGIN" -v e="$_MEM_BLOCK_END" '
+        $0 == b { inblk = 1; next }
+        $0 == e { inblk = 0; next }
+        inblk && /^[A-Za-z_][A-Za-z0-9_]*=/ { print }
+    ' "$env_file")
+    return 0
+}
+
 # Compute the allocation. Exports every *_MEM / NEO4J_* var that is not pinned.
 # Returns 1 when the host cannot even satisfy the software floors, having still
 # exported the floor values so callers that ignore the status get a sane stack.
@@ -719,6 +759,7 @@ allocate_memory() {
     # Parse the specs ONCE into parallel arrays; the passes below then need no
     # re-parsing (and no subshells) per service.
     local spec name weight floor tier w_override wsum=0 floorsum=0
+    local pool_names="" pool_weight=0 pool_floor=0
     _ALLOC_FLOORS=(); _ALLOC_TIERS=(); _ALLOC_WEIGHTS=()
     for spec in $(_mem_specs); do
         IFS=':' read -r name weight floor tier <<< "$spec"
@@ -728,6 +769,12 @@ allocate_memory() {
         [[ "$w_override" =~ ^[0-9]+$ ]] && weight="$w_override"
         [[ "$weight" =~ ^[0-9]+$ ]] || weight=0
         wsum=$(( wsum + weight ))
+        if [[ "$tier" == "p" ]]; then
+            pool_names="$pool_names $name"
+            pool_weight=$(( pool_weight + weight ))
+            pool_floor=$(( pool_floor + floor ))
+            continue
+        fi
         floorsum=$(( floorsum + floor ))
         _ALLOC_NAMES+=("$name")
         _ALLOC_WEIGHTS+=("$weight")
@@ -735,6 +782,15 @@ allocate_memory() {
         _ALLOC_TIERS+=("$tier")
     done
     [[ "$wsum" -le 0 ]] && wsum=1
+
+    # Pool-tier shares are taken from the FULL services figure, so every other
+    # service keeps the share it had, and move to the scan pool.
+    local services_full_mb="$services_mb" pool_mb pool_short=0
+    pool_mb=$(( services_full_mb * pool_weight / wsum ))
+    services_mb=$(( services_mb - pool_mb ))
+    scan_mb=$(( scan_mb + pool_mb ))
+    [[ "$scan_mb" -lt "$pool_floor" ]] && pool_short=$(( pool_floor - scan_mb ))
+    _mem_note_ignored_pool_pins "$pool_names"
 
     local i n=${#_ALLOC_NAMES[@]}
 
@@ -744,7 +800,7 @@ allocate_memory() {
     # it -- preflight_ram_gate turns this into the refusal.
     if [[ "$floorsum" -gt "$services_mb" ]]; then
         _ALLOC_FEASIBLE=0
-        _ALLOC_SHORTFALL_MB=$(( floorsum - services_mb ))
+        _ALLOC_SHORTFALL_MB=$(( floorsum - services_mb + pool_short ))
         for (( i = 0; i < n; i++ )); do _ALLOC_MB[$i]="${_ALLOC_FLOORS[$i]}"; done
         _ALLOC_OS_MB="$os_mb"; _ALLOC_SERVICES_MB="$services_mb"
         _ALLOC_SCAN_MB="$scan_mb"; _ALLOC_TOTAL_MB="$total"
@@ -755,7 +811,7 @@ allocate_memory() {
     # --- fair shares, then raise anyone under its floor and reclaim the deficit
     # --- proportionally from those still above theirs. Iterate to a fixpoint.
     for (( i = 0; i < n; i++ )); do
-        _ALLOC_MB[$i]=$(( services_mb * ${_ALLOC_WEIGHTS[$i]} / wsum ))
+        _ALLOC_MB[$i]=$(( services_full_mb * ${_ALLOC_WEIGHTS[$i]} / wsum ))
     done
 
     local pass deficit above cur
@@ -834,8 +890,32 @@ allocate_memory() {
     _ALLOC_SCAN_MB="$scan_mb"
     _ALLOC_TOTAL_MB="$total"
 
+    # The services fit but the scan pool cannot hold one Kali sandbox: the same
+    # refusal as a services shortfall, by the same path (preflight_ram_gate).
+    if [[ "$pool_short" -gt 0 ]]; then
+        _ALLOC_FEASIBLE=0
+        _ALLOC_SHORTFALL_MB="$pool_short"
+    fi
+
     _mem_export_all
     [[ "$_ALLOC_FEASIBLE" -eq 1 ]]
+}
+
+# Pool-tier specs export no <NAME>_MEM, so an operator's pin of one (in the shell,
+# or in .env outside the managed block) changes nothing; say so once per run
+# rather than leave a dead knob looking live.
+_MEM_POOL_PIN_NOTED=""
+_mem_note_ignored_pool_pins() {
+    local name var
+    for name in $1; do
+        var="${name}_MEM"
+        case " $_MEM_POOL_PIN_NOTED " in *" $var "*) continue ;; esac
+        if [[ -n "${!var:-}" ]] || _env_pin_outside_block "$var"; then
+            info "${var} is set but ignored: each person's Kali sandbox is admitted from the scan pool with its own fixed limits."
+            _MEM_POOL_PIN_NOTED="${_MEM_POOL_PIN_NOTED} ${var}"
+        fi
+    done
+    return 0
 }
 
 # Export the computed values, skipping anything the operator pinned. Neo4j is
@@ -912,7 +992,7 @@ _export_cpu_cap() {
 }
 
 # #163: docker-compose.yml carries generous `cpus:` defaults sized for a
-# workstation (neo4j 8, kali 10, agent 8). The Docker daemon REJECTS any cpus
+# workstation (neo4j 8, agent 8). The Docker daemon REJECTS any cpus
 # value above the host core count -- "range of CPUs is from 0.01 to 4.00, as
 # there are only 4 CPUs available" -- so on a 4-vCPU VM every `docker compose
 # up` died before the stack came up. Clamp each cap to the detected core count.
@@ -923,7 +1003,6 @@ export_cpu_caps() {
     [[ -z "${BUILD_NCPU:-}" ]] && detect_build_resources
     _export_cpu_cap POSTGRES_CPUS 4
     _export_cpu_cap NEO4J_CPUS 8
-    _export_cpu_cap KALI_CPUS 10
     _export_cpu_cap RECON_ORCHESTRATOR_CPUS 4
     _export_cpu_cap AGENT_CPUS 8
     _export_cpu_cap WEBAPP_CPUS 4
@@ -932,10 +1011,11 @@ export_cpu_caps() {
 }
 
 # The Docker host's LAN IP, exported so the agent can SUGGEST it as the reverse-
-# shell LHOST (issue #180). The tools run inside kali-sandbox on a private 172.x
-# bridge that a real target cannot reach; the reachable address is the host's own
-# LAN IP, and port 4444 is forwarded host->container. A container cannot discover
-# this itself, so it is detected here on the host and passed in via env.
+# shell LHOST (issue #180). The tools run inside each person's Kali sandbox on a
+# private bridge that a real target cannot reach; the reachable address is the
+# host's own LAN IP, with the sandbox's KALI_SANDBOX_PORT_POOL port forwarded to it.
+# A container cannot discover this itself, so it is detected here on the host and
+# passed in via env.
 #
 # IPv4 only: the webapp validates agentLhost against an IPv4 regex, so a v6/zoned
 # value would produce a suggestion the form then refuses to save. Best-effort:
@@ -981,6 +1061,8 @@ _mem_managed_vars() {
     local spec name
     for spec in $(_mem_specs); do
         name="${spec%%:*}"
+        # A pool-tier share has no container, hence no var (see allocate_memory).
+        [[ "${spec##*:}" == "p" ]] && continue
         if [[ "$name" == "NEO4J" ]]; then
             printf 'NEO4J_MEM\nNEO4J_HEAP\nNEO4J_PAGECACHE\n'
         else
@@ -1024,6 +1106,25 @@ _env_strip_var() {
     local env_file="$1" var="$2" tmp
     tmp="$(mktemp "${env_file}.XXXXXX")" || return 0
     grep -vE "^[[:space:]]*${var}=" "$env_file" > "$tmp" 2>/dev/null || true
+    chmod 600 "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "$env_file"
+}
+
+# Write KEY=VALUE where KEY's last assignment in .env stands, so the comment above it
+# stays with it; earlier assignments are dead under compose's last-wins rule and are
+# dropped. With no assignment, the line is appended.
+_env_set_in_place() {
+    local env_file="$1" key="$2" value="$3" last tmp
+    last="$(grep -nE "^[[:space:]]*(export[[:space:]]+)?${key}=" "$env_file" 2>/dev/null | tail -1 | cut -d: -f1 || true)"
+    if [[ -z "$last" ]]; then
+        echo "${key}=${value}" >> "$env_file"
+        return 0
+    fi
+    tmp="$(mktemp "${env_file}.XXXXXX")" || return 0
+    awk -v k="$key" -v v="$value" -v last="$last" '
+        NR == last { print k "=" v; next }
+        { line = $0; sub(/^[ \t]+/, "", line); sub(/^export[ \t]+/, "", line) }
+        index(line, k "=") != 1' "$env_file" > "$tmp"
     chmod 600 "$tmp" 2>/dev/null || true
     mv -f "$tmp" "$env_file"
 }
@@ -1217,7 +1318,7 @@ _compose_build_targets() {
 # args that would follow `docker compose`, e.g.:
 #   compose_build --profile tools build
 #   compose_build --profile tools build recon vuln-scanner
-#   compose_build build recon-orchestrator kali-sandbox agent webapp docker-broker
+#   compose_build build recon-orchestrator agent webapp docker-broker
 compose_build() {
     detect_build_resources
     local parallel; parallel="$(pick_parallelism)"
@@ -1345,12 +1446,18 @@ _capture_start_post() {
         -o /dev/null 2>/dev/null
 }
 
-# True (0) if the HTTP Traffic Capture master switch is on for any user. The proxy
-# is a global singleton, so one enabled operator means it should run.
+# True (0) if the HTTP Traffic Capture master switch is on for any user, or in the
+# instance settings row, where it lives with RBAC_IDENTITY_ENABLED on (step 2.4). The
+# proxy is a global singleton, so one enabled operator means it should run. Before the
+# webapp's first boot on this version the table does not exist: psql fails, nothing is
+# printed, and the user rows decide alone. stdin stays with the caller.
 _capture_master_switch_on() {
     local v
     v="$(docker compose exec -T postgres psql -U redamon -d redamon -tAc \
-        "SELECT bool_or(capture_proxy_enabled) FROM user_settings;" 2>/dev/null | tr -d '[:space:]')"
+        "SELECT bool_or(capture_proxy_enabled) FROM user_settings;" </dev/null 2>/dev/null | tr -d '[:space:]')"
+    [ "$v" = "t" ] && return 0
+    v="$(docker compose exec -T postgres psql -U redamon -d redamon -tAc \
+        "SELECT capture_proxy_enabled FROM instance_settings WHERE id = 'instance';" </dev/null 2>/dev/null | tr -d '[:space:]')"
     [ "$v" = "t" ]
 }
 
@@ -1617,8 +1724,37 @@ _upstream_ref() {
 
 # Tracked files modified in the working tree (never untracked ones - a user's
 # stray notes.txt must not read as "you have edits blocking the update").
+# The wiki submodule is left out: ensure_wiki_checkout moves it, and a checkout at
+# another commit than the one recorded is never the user's edit to protect.
 _dirty_tracked_files() {
-    git -C "$SCRIPT_DIR" status --porcelain --untracked-files=no 2>/dev/null
+    git -C "$SCRIPT_DIR" status --porcelain --untracked-files=no --ignore-submodules=all 2>/dev/null
+}
+
+# AI Navigator's docs route reads ./redamon.wiki, a submodule mounted read-only into
+# the agent. A clone without --recurse-submodules leaves it empty and `update` never
+# moved it, so install and update fetch it here (the wiki is public: no credentials).
+# A wiki someone works in is never moved: only an uninitialised submodule, or one on a
+# detached HEAD with a clean tree, is updated. A failed fetch warns and goes on; the
+# docs answers degrade and nothing else needs the wiki.
+ensure_wiki_checkout() {
+    local dir="$SCRIPT_DIR/redamon.wiki"
+    [[ -f "$SCRIPT_DIR/.gitmodules" ]] && grep -q 'redamon.wiki' "$SCRIPT_DIR/.gitmodules" || return 0
+    git -C "$SCRIPT_DIR" rev-parse --git-dir >/dev/null 2>&1 || return 0
+    if [[ -e "$dir/.git" ]]; then
+        if git -C "$dir" symbolic-ref -q HEAD >/dev/null 2>&1 \
+            || [[ -n "$(git -C "$dir" status --porcelain 2>/dev/null)" ]]; then
+            info "redamon.wiki has local work; left as it is"
+            return 0
+        fi
+    fi
+    git -C "$SCRIPT_DIR" submodule sync --quiet redamon.wiki >/dev/null 2>&1 || true
+    if git -C "$SCRIPT_DIR" submodule update --init --depth 1 redamon.wiki >/dev/null 2>&1; then
+        success "AI Navigator documentation in place (redamon.wiki)"
+    else
+        warn "Could not fetch the documentation (redamon.wiki); AI Navigator answers without it."
+        warn "  Fetch it later with: git submodule update --init redamon.wiki"
+    fi
+    return 0
 }
 
 # True when this checkout has commits the upstream does not, which is the ONE
@@ -1940,9 +2076,12 @@ ensure_auth_secrets() {
         echo "ORCHESTRATOR_API_KEY=$(openssl rand -hex 32)" >> "$env_file"
         info "Generated ORCHESTRATOR_API_KEY"
     fi
-    # Shared bearer token the agent presents to the Kali MCP servers and the
-    # servers validate on every inbound SSE request (STRIDE S10 defense-in-depth).
-    # Stateless (not baked into any volume), so append-if-absent is safe.
+    # No service uses it: each person's Kali sandbox gets its own random MCP and
+    # tunnel tokens from the orchestrator, and docker-compose.yml blanks both in the
+    # agent's environment (its env_file is this .env). Still written (with
+    # TUNNEL_AUTH_TOKEN below) because the single-host deploy's secrets gate refuses
+    # a .env without them, and that module ships from the operator's own checkout,
+    # which can be older than the server's. Stateless, so append-if-absent is safe.
     if ! grep -q '^MCP_AUTH_TOKEN=' "$env_file" 2>/dev/null; then
         echo "MCP_AUTH_TOKEN=$(openssl rand -hex 32)" >> "$env_file"
         info "Generated MCP_AUTH_TOKEN"
@@ -1954,13 +2093,19 @@ ensure_auth_secrets() {
         echo "AGENT_WS_TICKET_SECRET=$(openssl rand -hex 32)" >> "$env_file"
         info "Generated AGENT_WS_TICKET_SECRET"
     fi
-    # Inbound token the tunnel-manager (:8015) validates on config pushes, and the
-    # webapp presents when pushing tunnel config (STRIDE I19/S14). Inbound-validation
-    # only (same category as MCP_AUTH_TOKEN), so the worker holding it does not
-    # violate the "worker holds no secrets" rule. Stateless.
+    # Unused too, kept for the deploy's secrets gate (see above).
     if ! grep -q '^TUNNEL_AUTH_TOKEN=' "$env_file" 2>/dev/null; then
         echo "TUNNEL_AUTH_TOKEN=$(openssl rand -hex 32)" >> "$env_file"
         info "Generated TUNNEL_AUTH_TOKEN"
+    fi
+    # The key the recon container HMACs a secret seen in a URL with (urlscan's
+    # Secret.value_hmac), so the same secret is recognised across scans without
+    # storing anything reversible. Kept outside the data and never rotated: a
+    # new key turns every such Secret into a new node at the next scan. Only
+    # created when missing, on install and on every update.
+    if ! grep -q '^REDAMON_SECRET_HMAC_KEY=' "$env_file" 2>/dev/null; then
+        echo "REDAMON_SECRET_HMAC_KEY=$(openssl rand -hex 32)" >> "$env_file"
+        info "Generated REDAMON_SECRET_HMAC_KEY"
     fi
     # Scoped INSERT-only DSN for the HTTP-traffic-capture ingest worker. This is the
     # SINGLE SOURCE OF TRUTH for the traffic_ingest password: the webapp entrypoint
@@ -1975,14 +2120,66 @@ ensure_auth_secrets() {
         echo "TRAFFIC_INGEST_DATABASE_URL=postgresql://traffic_ingest:$(openssl rand -hex 32)@postgres:5432/${_ti_db}" >> "$env_file"
         info "Generated TRAFFIC_INGEST_DATABASE_URL (capture ingest role)"
     fi
-    # Inbound MCP server. Written EXPLICITLY as false rather than left unset, so
-    # the operator can see the switch exists and where to flip it. The webapp has
-    # NO env_file, so this is also listed in its compose `environment` block - a
-    # value set only here would otherwise be silently inert.
-    if ! grep -q '^MCP_SERVER_ENABLED=' "$env_file" 2>/dev/null; then
-        echo "MCP_SERVER_ENABLED=false" >> "$env_file"
-        info "Initialized MCP_SERVER_ENABLED=false (inbound MCP server off by default)"
-    fi
+    # Inbound MCP server and Agent in the Loop: ON by default, and written
+    # EXPLICITLY so the operator can see each switch and where to flip it. Neither
+    # does anything until a person mints a token. The webapp has NO env_file, so
+    # both are also listed in its compose `environment` block (the loop switch in
+    # the agent's too) - a value set only here would otherwise be silently inert.
+    #
+    # Earlier releases wrote MCP_SERVER_ENABLED=false, so an existing .env is
+    # switched on ONCE and the marker key below records it: a false written after
+    # it is the operator's own choice and is kept. A KEY=value line, not a comment:
+    # every line this function writes is one (redamon_plugins_lifecycle_test.sh).
+    #
+    # A single-host deploy faces the internet and sets MCP_SERVER_ENABLED itself,
+    # default off and refused over plain http: its MCP switch is never turned on
+    # here, even by a hand-run update, and the operator is told why.
+    local switched_on_once='MCP_AND_LOOP_DEFAULT_ON_APPLIED=1'
+    # REDAMON_SINGLE_HOST_DEPLOY is deploy.sh's own mark; MCP_ALLOWED_ORIGIN (seeded
+    # since 2026-09) and the prod overlay deploy.sh keeps in ~/.redamon-deploy
+    # (since 2026-08) also cover servers deployed before the mark existed.
+    local deployed="" switch value default
+    [[ "$(_env_get REDAMON_SINGLE_HOST_DEPLOY "$env_file")" == "true" \
+       || -n "$(_env_get MCP_ALLOWED_ORIGIN "$env_file")" \
+       || -f "${HOME:-/nonexistent}/.redamon-deploy/docker-compose.prod.yml" ]] && deployed=1
+    for switch in MCP_SERVER_ENABLED AGENT_IN_THE_LOOP_ENABLED; do
+        default=true
+        [[ -n "$deployed" && "$switch" == MCP_SERVER_ENABLED ]] && default=false
+        value="$(_env_get "$switch" "$env_file")"
+        if ! grep -q "^${switch}=" "$env_file" 2>/dev/null; then
+            echo "${switch}=${default}" >> "$env_file"
+            info "Initialized ${switch}=${default}"
+        elif [[ "$default" == "true" && "$value" == "false" ]] && ! grep -qxF "$switched_on_once" "$env_file" 2>/dev/null; then
+            _env_strip_var "$env_file" "$switch"
+            echo "${switch}=true" >> "$env_file"
+            info "Turned ${switch} on (now on by default; set it to false in .env to keep it off)"
+        elif [[ -n "$deployed" && "$switch" == "MCP_SERVER_ENABLED" && "$value" == "false" ]] \
+             && ! grep -qxF "$switched_on_once" "$env_file" 2>/dev/null; then
+            info "MCP_SERVER_ENABLED stays false: this is a single-host deploy (REDAMON_SINGLE_HOST_DEPLOY or MCP_ALLOWED_ORIGIN in .env, or ~/.redamon-deploy). On a local install, set MCP_SERVER_ENABLED=true yourself."
+        fi
+    done
+    grep -qxF "$switched_on_once" "$env_file" 2>/dev/null || echo "$switched_on_once" >> "$env_file"
+    # The five RBAC switches are ON by default, written EXPLICITLY so the operator
+    # sees them in .env and turns one off by changing one word. A switch with no
+    # line, or only a blank value (the bare `KEY=` placeholder older .env.example
+    # files carried), is written true; any other value is the operator's and is
+    # never changed, so a `false` set by hand survives every update. Read from
+    # .env alone (the subshell's `unset`): a value exported in this shell is gone
+    # at the next update. Listed in requirement order (flags.ts REQUIRES), so a
+    # fresh .env reads top-down the way the chain does.
+    #
+    # On an existing install this runs before the update restarts the webapp, and
+    # `update` then confirms Root (_confirm_root); turning permissions on lapses
+    # the legacy grants nobody decided (CHANGELOG 7.8.0, Upgrade). The sharing
+    # switches share nothing by themselves: Root's sharing policy
+    # (instance_settings.sharing_policy) stays off until Root turns it on.
+    for switch in RBAC_IDENTITY_ENABLED RBAC_PERMISSIONS_ENABLED \
+                  RBAC_SHARING_ENABLED RBAC_SHARING_WRITE_ENABLED RBAC_GOVERNANCE_ENABLED; do
+        value="$(unset "$switch"; _env_compose_value "$switch" "$env_file")"
+        [[ -n "${value//[[:space:]]/}" ]] && continue
+        _env_set_in_place "$env_file" "$switch" true
+        info "Set ${switch}=true in .env (on by default; set it to false to turn it off)"
+    done
     # The plugin platform always runs, so a PLUGINS_ENABLED line left by an older
     # release only misleads whoever reads .env. Nothing reads it.
     if grep -qE '^[[:space:]]*(export[[:space:]]+)?PLUGINS_ENABLED=' "$env_file" 2>/dev/null; then
@@ -2019,11 +2216,10 @@ mcp_server_preflight() {
 
     internal="$(_env_get INTERNAL_API_KEY "$env_file")"
     if [[ -z "$internal" || "$internal" == "changeme" ]]; then
-        error "MCP_SERVER_ENABLED=true but INTERNAL_API_KEY is unset or 'changeme'."
+        error "MCP_SERVER_ENABLED=true but INTERNAL_API_KEY is unset or 'changeme' (delete the line; the next ./redamon.sh up generates it)."
         error "The agent's auth fails OPEN in that state, and its port is published"
         error "on 0.0.0.0 in docker-compose.yml. Refusing to enable the inbound MCP"
-        error "server. Run './redamon.sh install' to generate the secrets, or set"
-        error "MCP_SERVER_ENABLED=false in .env."
+        error "server. Or set MCP_SERVER_ENABLED=false in .env."
         return 1
     fi
     return 0
@@ -2611,11 +2807,17 @@ reconcile_gvm_admin_password() {
     return 0
 }
 
-# S11: minimum admin-password length enforced at creation and reset.
+# S11: minimum admin-password length enforced at creation and reset, plus bcrypt's
+# byte bound: create-admin.mjs and reset-password.mjs refuse a longer password, and
+# checking it here asks again instead of ending the install at ensure_admin.
 MIN_ADMIN_PASSWORD_LEN=12
+MAX_ADMIN_PASSWORD_BYTES=72
 _password_strong_enough() {
     local pw="$1"
     [[ ${#pw} -ge $MIN_ADMIN_PASSWORD_LEN ]]
+}
+_password_fits_bcrypt() {
+    [[ $(printf '%s' "$1" | LC_ALL=C wc -c) -le $MAX_ADMIN_PASSWORD_BYTES ]]
 }
 
 # Poll the webapp health endpoint until it answers. Returns 0 once healthy, 1 if
@@ -2643,8 +2845,10 @@ _admin_exists() {
 # Collect the admin details and upsert via create-admin.mjs. Non-interactive when
 # ADMIN_NAME/ADMIN_EMAIL/ADMIN_PASSWORD are all present in the environment (mirrors
 # the single-host deploy path); otherwise prompts on the controlling terminal.
-# create-admin.mjs upserts on email: a matching email RESETS that admin's
-# password, a new email adds another admin — so re-running is safe.
+# create-admin.mjs: a new email adds an admin; an existing admin's email resets
+# its password and revokes its MCP tokens (the unchanged password changes
+# nothing), so re-running is safe; a member's email is refused (exit 3) unless
+# FORCE_PROMOTE=1 is set, which is passed through to promote it on purpose.
 _prompt_and_create_admin() {
     local a_name="${ADMIN_NAME:-}" a_email="${ADMIN_EMAIL:-}" a_pass="${ADMIN_PASSWORD:-}" a_pass2=""
     if [[ -n "$a_name" && -n "$a_email" && -n "$a_pass" ]]; then
@@ -2652,6 +2856,10 @@ _prompt_and_create_admin() {
         # S11: enforce the minimum password length here too.
         if ! _password_strong_enough "$a_pass"; then
             error "ADMIN_PASSWORD too short (minimum ${MIN_ADMIN_PASSWORD_LEN} characters)."
+            exit 1
+        fi
+        if ! _password_fits_bcrypt "$a_pass"; then
+            error "ADMIN_PASSWORD too long (maximum ${MAX_ADMIN_PASSWORD_BYTES} bytes)."
             exit 1
         fi
     else
@@ -2675,14 +2883,30 @@ _prompt_and_create_admin() {
                 warn "Password too short (minimum ${MIN_ADMIN_PASSWORD_LEN} characters). Try again."
                 continue
             fi
+            if ! _password_fits_bcrypt "$a_pass"; then
+                warn "Password too long (maximum ${MAX_ADMIN_PASSWORD_BYTES} bytes). Try again."
+                continue
+            fi
             break
         done
     fi
-    docker compose exec -T \
-        -e "ADMIN_NAME=$a_name" \
-        -e "ADMIN_EMAIL=$a_email" \
-        -e "ADMIN_PASSWORD=$a_pass" \
-        webapp node scripts/create-admin.mjs
+    local -a exec_env=(-e "ADMIN_NAME=$a_name" -e "ADMIN_EMAIL=$a_email" -e "ADMIN_PASSWORD=$a_pass")
+    if [[ -n "${FORCE_PROMOTE:-}" ]]; then
+        exec_env+=(-e "FORCE_PROMOTE=$FORCE_PROMOTE")
+    fi
+    # Captured, not left to `set -e`: ensure_admin runs this inside install/update/up,
+    # and a refused promotion must not end them.
+    local rc=0
+    docker compose exec -T "${exec_env[@]}" webapp node scripts/create-admin.mjs || rc=$?
+    if [[ $rc -eq 3 ]]; then
+        warn "No admin was created: ${a_email} belongs to an existing member account."
+        warn "To make that member an admin, re-run: FORCE_PROMOTE=1 ./redamon.sh create-admin"
+        echo ""
+        return 0
+    elif [[ $rc -ne 0 ]]; then
+        error "create-admin.mjs failed (exit $rc)."
+        exit "$rc"
+    fi
     success "Admin user ready."
     echo ""
 }
@@ -2705,9 +2929,135 @@ ensure_admin() {
     fi
 }
 
+# The identity switch read as the webapp reads it (webapp/src/lib/authz/flags.ts):
+# true, 1 or yes, in any case, is on; anything else is off. From the app .env, where
+# the operator sets it (deploy.sh forwards no RBAC_* key). Read as compose reads it,
+# not with _env_get: the LAST line wins and an inline " # comment" is dropped. Since
+# ensure_auth_secrets writes the key as false, an operator who appends a =true line
+# below it runs the webapp with identity on, and the Root check must agree.
+_rbac_identity_on() {
+    local v="" env_file="$SCRIPT_DIR/.env"
+    [[ -f "$env_file" ]] && v="$(grep -E '^RBAC_IDENTITY_ENABLED=' "$env_file" 2>/dev/null | tail -1 | cut -d= -f2-)"
+    v="$(printf '%s' "$v" | sed -E 's/[[:space:]]+#.*$//' | tr -d "[:space:]\"'" | tr '[:upper:]' '[:lower:]')"
+    [[ "$v" == true || "$v" == 1 || "$v" == yes ]]
+}
+
+# set-root.mjs confirms the account when it is already Root, else moves Root to it.
+# Never fatal: the update is done by the time this runs.
+_set_root_from_update() {
+    local rc=0
+    docker compose exec -T -e "ROOT_EMAIL=$1" webapp node scripts/set-root.mjs </dev/null || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        warn "Root was not changed (set-root.mjs exit $rc). Retry with: ./redamon.sh set-root $1"
+    fi
+}
+
+# After ensure_admin in `update`: confirm the Root the webapp chose at boot (the
+# oldest admin with a password), which has Root's protections but none of its powers
+# until the host confirms it. The only admin with a password is confirmed; with
+# several, a terminal lists them to confirm or choose; a deploy or CI run uses
+# ADMIN_EMAIL (the environment first, as _prompt_and_create_admin reads it: deploy.sh
+# exports deploy.env and never writes it to the app .env; then .env) when it names one
+# of them, else keeps the choice and says how to change it. With no Root chosen yet
+# nothing is assigned without an explicit choice. Never fatal, never reads stdin
+# outside a terminal (the single-host deploy pipes its remote script into the shell).
+_confirm_root() {
+    if ! _rbac_identity_on; then
+        info "Root: not checked by this update (RBAC_IDENTITY_ENABLED is off in .env)."
+        return 0
+    fi
+    local out rc=0
+    out="$(docker compose exec -T webapp node scripts/check-root.mjs --lines </dev/null 2>/dev/null)" || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        warn "Root check did not run (exit $rc); the update itself does not depend on it."
+        return 0
+    fi
+    local kind a b root="" state="" proposal="" pick="" cand
+    local -a cands=()
+    while IFS=$'\t' read -r kind a b _; do
+        case "$kind" in
+            root) root="$a"; state="$b" ;;
+            candidate) cands+=("$a") ;;
+        esac
+    done <<<"$out"
+
+    if [[ -n "$root" && "$state" == confirmed ]]; then
+        info "Root: $root (confirmed)."
+        return 0
+    fi
+    if [[ ${#cands[@]} -eq 0 ]]; then
+        warn "This instance has no Root: no admin has a password. Create one with: ./redamon.sh create-admin"
+        return 0
+    fi
+    for cand in "${cands[@]}"; do
+        [[ "$cand" == "$root" ]] && proposal="$root"
+    done
+    if [[ -n "$proposal" && ${#cands[@]} -eq 1 ]]; then
+        info "Root: $proposal, the only admin with a password; confirming it."
+        _set_root_from_update "$proposal"
+        return 0
+    fi
+
+    if [[ -n "$proposal" ]]; then
+        info "Root: $proposal was chosen automatically and is not confirmed yet."
+    elif [[ -n "$root" ]]; then
+        warn "Root: $root is not an admin with a password any more."
+    else
+        info "No Root is chosen yet."
+    fi
+    if [[ -t 0 && -t 1 ]]; then
+        local i answer ask
+        echo "  Admins who can be Root (oldest first):"
+        for i in "${!cands[@]}"; do
+            if [[ "${cands[$i]}" == "$proposal" ]]; then
+                echo "    $((i + 1))) ${cands[$i]}  (chosen automatically, not confirmed)"
+            else
+                echo "    $((i + 1))) ${cands[$i]}"
+            fi
+        done
+        info "Choosing another admin signs it and the current Root out and revokes its MCP tokens."
+        if [[ -n "$proposal" ]]; then
+            ask="  Enter = confirm $proposal, a number = choose that admin, n = decide later: "
+        else
+            ask="  A number = choose that admin, n = decide later: "
+        fi
+        while true; do
+            read -erp "$ask" answer || answer=n
+            if [[ -z "$answer" && -n "$proposal" ]]; then
+                pick="$proposal"; break
+            elif [[ "$answer" =~ ^[Nn] ]]; then
+                break
+            elif [[ "$answer" =~ ^[0-9]+$ ]] && (( 10#$answer >= 1 && 10#$answer <= ${#cands[@]} )); then
+                pick="${cands[$((10#$answer - 1))]}"; break
+            fi
+            warn "Type a number from 1 to ${#cands[@]}${proposal:+, Enter to confirm} or n."
+        done
+    else
+        local want want_lc
+        want="${ADMIN_EMAIL:-$(_env_get ADMIN_EMAIL)}"
+        want_lc="$(printf '%s' "$want" | tr '[:upper:]' '[:lower:]')"
+        for cand in "${cands[@]}"; do
+            if [[ -n "$want" && "$(printf '%s' "$cand" | tr '[:upper:]' '[:lower:]')" == "$want_lc" ]]; then
+                pick="$cand"
+            fi
+        done
+        if [[ -n "$pick" ]]; then
+            info "Root: ADMIN_EMAIL names $pick."
+        elif [[ -n "$want" ]]; then
+            warn "ADMIN_EMAIL ($want) is not an admin with a password; Root is left as it is."
+        fi
+    fi
+    if [[ -z "$pick" ]]; then
+        info "To confirm or choose Root: ./redamon.sh set-root <email> (a non-interactive update uses ADMIN_EMAIL when it names an admin)."
+        return 0
+    fi
+    _set_root_from_update "$pick"
+}
+
 # Standalone admin (re)creation — the reliable path when the automatic prompt was
-# skipped (slow first boot) or the admin password was lost. Safe to re-run: it
-# upserts on email (matching email resets the password; new email adds an admin).
+# skipped (slow first boot) or the admin password was lost. Safe to re-run: an
+# admin's email resets its password, a new email adds an admin, and a member's
+# email is refused unless FORCE_PROMOTE=1.
 cmd_create_admin() {
     print_banner
     check_prerequisites
@@ -2718,12 +3068,37 @@ cmd_create_admin() {
     fi
     if _admin_exists; then
         warn "An admin user already exists."
-        warn "Continuing will ADD a new admin, or RESET the password if you reuse an existing admin's email."
+        warn "Continuing will ADD a new admin, or RESET the password (and revoke the MCP tokens) if you reuse an existing admin's email."
     else
         info "No admin user found yet — let's create one."
     fi
+    info "A member's email is refused; to promote that member on purpose, run: FORCE_PROMOTE=1 ./redamon.sh create-admin"
     echo ""
     _prompt_and_create_admin
+}
+
+# Break-glass: make an account the instance's confirmed Root (set-root.mjs). Works
+# with the identity switch off too, so the choice is ready when it is turned on.
+cmd_set_root() {
+    local email="${1:-}"
+    if [[ -z "$email" ]]; then
+        error "Usage: ./redamon.sh set-root <email>"
+        exit 1
+    fi
+    print_banner
+    check_prerequisites
+    if ! _wait_for_webapp 150; then
+        error "Webapp is not responding at http://localhost:3000/api/health."
+        error "Start the stack first ('./redamon.sh up'), then re-run './redamon.sh set-root $email'."
+        exit 1
+    fi
+    if ! _rbac_identity_on; then
+        info "RBAC_IDENTITY_ENABLED is off in .env: Root is recorded now and takes effect once it is on."
+    fi
+    info "Moving Root to $email signs it and the previous Root out and revokes its MCP tokens; confirming the current Root changes nothing else."
+    local rc=0
+    docker compose exec -T -e "ROOT_EMAIL=$email" webapp node scripts/set-root.mjs </dev/null || rc=$?
+    [[ $rc -eq 0 ]] || exit "$rc"
 }
 
 cmd_reset_password() {
@@ -2744,6 +3119,10 @@ cmd_reset_password() {
         error "Password too short (minimum ${MIN_ADMIN_PASSWORD_LEN} characters)."
         exit 1
     fi
+    if ! _password_fits_bcrypt "$NEW_PASS"; then
+        error "Password too long (maximum ${MAX_ADMIN_PASSWORD_BYTES} bytes)."
+        exit 1
+    fi
 
     docker compose exec -T \
         -e "RESET_EMAIL=$EMAIL" \
@@ -2757,13 +3136,85 @@ cmd_reset_password() {
 # scan containers + the on-demand local LLM). Safe to call anytime — a no-op when
 # none are present. Must run BEFORE `compose down --volumes` so the local-llm
 # container releases the models volume and it can actually be removed.
+# With --stop-sandboxes (down, clean) the per-user Kali sandboxes are stopped, not
+# removed: the orchestrator's next start adopts nothing that exited and removes it,
+# holding its reverse-shell pool port for its person (KALI_SANDBOX_PORT_HOLD_HOURS),
+# so a late callback never reaches whoever starts next. purge removes them.
 remove_spawned_containers() {
-    local ids
+    local ids sandboxes keep_sandboxes=0
+    [[ "${1:-}" == "--stop-sandboxes" ]] && keep_sandboxes=1
     ids=$(docker ps -aq "${SPAWNED_CONTAINER_NAME_FILTERS[@]}" 2>/dev/null || true)
+    # A separate call: docker ps ANDs a label filter with the name filters.
+    sandboxes=$(docker ps -aq "${_SANDBOX_LABEL_FILTERS[@]}" --filter "$(_sandbox_owner_filter)" 2>/dev/null || true)
     if [[ -n "$ids" ]]; then
         info "Removing orchestrator-spawned AI containers (scan + local LLM)..."
         # shellcheck disable=SC2086
         docker rm -f $ids >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$sandboxes" && $keep_sandboxes -eq 1 ]]; then
+        info "Stopping per-user Kali sandboxes..."
+        # shellcheck disable=SC2086
+        docker stop -t 10 $sandboxes >/dev/null 2>&1 || true
+    elif [[ -n "$sandboxes" ]]; then
+        info "Removing per-user Kali sandboxes..."
+        # shellcheck disable=SC2086
+        docker rm -f $sandboxes >/dev/null 2>&1 || true
+    fi
+}
+
+# Asks the running orchestrator to stop every sandbox (reason "operator"): it holds
+# each one's pool port for its person and removes the sandbox networks. Best effort,
+# bounded; what it leaves (no key, the orchestrator down or slow) is stopped by
+# remove_spawned_containers --stop-sandboxes and held at the next adoption.
+_sandbox_stop_all_post() {
+    local env_file="$SCRIPT_DIR/.env" okey="" port=""
+    okey="$(_env_get ORCHESTRATOR_API_KEY "$env_file")"
+    port="$(_env_get RECON_ORCH_PORT "$env_file")"
+    port="${port:-8010}"
+    [ -z "$okey" ] && return 1
+    docker ps -q "${_SANDBOX_LABEL_FILTERS[@]}" --filter "$(_sandbox_owner_filter)" 2>/dev/null | grep -q . || return 0
+    info "Stopping per-user Kali sandboxes through the orchestrator..."
+    curl -fsS --max-time 60 -X POST "http://127.0.0.1:${port}/sandboxes/stop-all" \
+        -H "X-Orchestrator-Key: ${okey}" -H 'Content-Type: application/json' \
+        -d '{"reason":"operator"}' -o /dev/null 2>/dev/null
+}
+
+# Per-user Kali sandboxes and their networks carry the label redamon.sandbox=1
+# and the owner label redamon.sandbox.owner=<compose project> the orchestrator
+# writes (recon_orchestrator/sandbox_manager.py, LABEL_OWNER): another RedAmon
+# stack on the same daemon (a test stack) keeps its own.
+_SANDBOX_LABEL_FILTERS=(--filter label=redamon.sandbox=1)
+_sandbox_owner_filter() {
+    printf 'label=redamon.sandbox.owner=%s' "$(compose_project_name)"
+}
+
+# Per-user Kali sandbox networks (one per person and view) and the nuclei
+# templates volume they mount, all made at runtime by the orchestrator, so
+# `compose down` never removes them; the volume's name has no <project>_ prefix,
+# so purge's volume sweep misses it. Run after the sandboxes are gone; an
+# endpoint still attached (a lab an operator connected) is disconnected first.
+_purge_kali_sandbox_resources() {
+    local net ep
+    for net in $(docker network ls -q "${_SANDBOX_LABEL_FILTERS[@]}" --filter "$(_sandbox_owner_filter)" 2>/dev/null || true); do
+        for ep in $(docker network inspect -f '{{range $id, $c := .Containers}}{{$id}} {{end}}' "$net" 2>/dev/null || true); do
+            docker network disconnect -f "$net" "$ep" >/dev/null 2>&1 || true
+        done
+        docker network rm "$net" >/dev/null 2>&1 || true
+    done
+    docker volume rm redamon-kali-nuclei-templates >/dev/null 2>&1 || true
+}
+
+# What the sandboxes left in mcp/output: every person's output folder (their Kali
+# tools' output, possibly target data), the per-view custom templates copies and the
+# reverse-shell port holds, which would keep pool ports from new people for a day
+# after a reinstall. The orchestrator made them as root, so a plain rm may fail.
+_purge_kali_sandbox_output() {
+    local out="$SCRIPT_DIR/mcp/output"
+    local paths=("$out/users" "$out/templates" "$out/.sandbox-port-holds.json" "$out/.sandbox-port-holds.json.prev")
+    if ! rm -rf -- "${paths[@]}" 2>/dev/null; then
+        warn "Root-owned Kali sandbox output detected, elevating with sudo..."
+        sudo rm -rf -- "${paths[@]}" \
+            || warn "Could not remove the Kali sandbox output; remove it manually: sudo rm -rf ${paths[*]}"
     fi
 }
 
@@ -3299,6 +3750,8 @@ cmd_install() {
     if ! preflight_ram_gate; then exit 1; fi
     if ! preflight_disk_gate "$DISK_FULL_BUILD_GB" "install"; then exit 1; fi
 
+    ensure_wiki_checkout
+
     local version
     version="$(get_version)"
     info "Installing RedAmon v${version}..."
@@ -3400,6 +3853,8 @@ cmd_install() {
 
     # Start services (force-recreate ensures compose changes like command: are applied)
     info "Starting services..."
+    _retire_shared_kali
+    _ensure_pentest_net
     if [[ "$gvm_mode" == "true" ]]; then
         gvm_up_or_diagnose --force-recreate
     else
@@ -3476,8 +3931,10 @@ cmd_install() {
 # run the one map.
 _map_core_changes() {
     local changed_files="$1"
-    # webapp: always needs rebuild (no volume mount in production)
-    if echo "$changed_files" | grep -q "^webapp/"; then
+    # webapp: always needs rebuild (no volume mount in production). VERSION too:
+    # it becomes the REDAMON_VERSION build argument the image bakes as the
+    # version it reports (MCP serverInfo, agent onboarding).
+    if echo "$changed_files" | grep -qE "^(webapp/|VERSION$)"; then
         rebuild_core+=(webapp)
     fi
 
@@ -3486,15 +3943,6 @@ _map_core_changes() {
         rebuild_core+=(recon-orchestrator)
     elif echo "$changed_files" | grep -q "^recon_orchestrator/"; then
         restart_only+=(recon-orchestrator)
-    fi
-
-    # kali-sandbox: its image bakes everything under mcp/kali-sandbox/ (pip
-    # constraints, the adkc helpers, the motd) and mcp/requirements.txt; any other
-    # mcp/ path is mounted over the baked copy, so a restart picks it up.
-    if echo "$changed_files" | grep -qE "^(mcp/kali-sandbox/|mcp/requirements\.txt$)"; then
-        rebuild_core+=(kali-sandbox)
-    elif echo "$changed_files" | grep -q "^mcp/"; then
-        restart_only+=(kali-sandbox)
     fi
 
     # agent: always rebuild when agentic/ changes — source code is baked into
@@ -3522,10 +3970,14 @@ _map_core_changes() {
             || restart_only+=(recon-orchestrator)
     fi
 
-    # The orchestrator imports graph_db (its Neo4jClient) and, for /defaults,
-    # recon/project_settings.py and recon/settings_registry.py from its read-only
-    # mounts. Python keeps them cached until the process restarts.
-    if echo "$changed_files" | grep -qE "^(graph_db/|recon/(project_settings|settings_registry)\.py$)"; then
+    # The orchestrator imports graph_db (its Neo4jClient), for /defaults
+    # recon/project_settings.py and recon/settings_registry.py, and the TruffleHog
+    # source registry (trufflehog_scan.{sources,findings}, through
+    # trufflehog_registry.py) from its read-only mounts. Python keeps them cached
+    # until the process restarts, so a registry change would otherwise be gated
+    # and redacted with the old rules while the rebuilt scanner runs the new ones.
+    # tests/redamon_update_map_test.sh derives this list from the imports.
+    if echo "$changed_files" | grep -qE "^(graph_db/|recon/(project_settings|settings_registry)\.py$|scanners/trufflehog_scan/[^/]+\.py$)"; then
         [[ " ${rebuild_core[*]-} ${restart_only[*]-} " == *" recon-orchestrator "* ]] \
             || restart_only+=(recon-orchestrator)
     fi
@@ -3580,8 +4032,9 @@ _map_tool_changes() {
     # ai-attack-surface: heavy build-only image (Node + promptfoo + per-tool venvs).
     # The adapter .py files are volume-mounted into the scan container at spawn
     # (hot-reload, no rebuild); ONLY the baked-in toolchain — the Dockerfile or any
-    # requirements file — needs a rebuild.
-    if echo "$changed_files" | grep -qE "^scanners/ai_attack_surface_scan/(Dockerfile|.*requirements)"; then
+    # requirements file — needs a rebuild. It also COPYs recon_settings/ (the IP-mode
+    # hostname rule its target loader admits names with), which nothing mounts there.
+    if echo "$changed_files" | grep -qE "^(scanners/ai_attack_surface_scan/(Dockerfile|.*requirements)|recon_settings/)"; then
         rebuild_tools+=(ai-attack-surface)
     fi
     # codefix-sandbox: the isolated CodeFix build sandbox (T6/E10). Build-only
@@ -3603,6 +4056,16 @@ _map_tool_changes() {
     if echo "$changed_files" | grep -q "^scanners/supply_chain_analyzer/"; then
         rebuild_tools+=(supply-chain-analyzer)
     fi
+    # kali-sandbox: the image each person's sandbox starts from bakes everything
+    # under mcp/kali-sandbox/ (pip constraints, the adkc helpers, the motd) and
+    # mcp/requirements.txt. Nothing to restart: the orchestrator drains every
+    # sandbox started on an older image or older mcp/servers code onto a new one
+    # (TD-28), so a change elsewhere in mcp/ needs neither a build nor a restart.
+    # mcp/.dockerignore decides what COPY servers/ bakes in (it keeps old scan output
+    # out of the image), so a change to it rebuilds the image too.
+    if echo "$changed_files" | grep -qE "^(mcp/kali-sandbox/|mcp/requirements\.txt$|mcp/\.dockerignore$)"; then
+        rebuild_tools+=(kali-sandbox)
+    fi
     _map_baked_graph_db "$changed_files"
     # capture-proxy / traffic-ingest (HTTP Traffic Capture): both share the
     # redamon-capture-proxy:latest image, built from scanners/capture_proxy/. It is in the
@@ -3623,6 +4086,10 @@ _map_tool_changes() {
     if echo "$changed_files" | grep -qE "^recon_orchestrator/(hard_guardrail|ip_denylist)\.py$"; then
         rebuild_capture=true
     fi
+    # No rule for scanners/supply_chain_common/, which traffic-ingest imports from
+    # a bind mount: cmd_update recreates a running capture pair on every update
+    # (its last _reconcile_capture_if_running), and the update-map test fails if
+    # that call ever becomes conditional.
     # The plugin runner image: rebuilt when its sources or a compose file it depends on
     # changed (cmd_update also builds it when missing). Never in rebuild_core or
     # restart_only: plugins_converge alone starts the runner and the gateway, and
@@ -3651,16 +4118,94 @@ _map_plugin_consumers() {
     [[ " ${rebuild_core[*]-} ${restart_only[*]-} " == *" webapp "* ]] || restart_only+=(webapp)
 }
 
+# Bring every RUNNING core service onto the current .env and images. compose
+# recreates a service only when its configuration drifted, so an unchanged one
+# keeps running (and keeps its chats); a stopped one stays stopped, because an
+# update never starts what someone took down. Runs in update's own environment:
+# the GPU and plugins overlays and the caps computed for this host, which a bare
+# `docker compose` call from outside redamon.sh would not reproduce.
+_converge_running_core() {
+    local svc running=()
+    for svc in $CORE_SERVICES; do
+        _service_running "$svc" && running+=("$svc")
+    done
+    [[ ${#running[@]} -eq 0 ]] && return 0
+    docker compose up -d --no-deps "${running[@]}"
+}
+
+# An update with nothing to pull still applies a changed .env: an edit by hand,
+# or a single-host deploy's seeds (a switch such as AGENT_IN_THE_LOOP_ENABLED or
+# WORKSPACE_URL_IMPORT_ENABLED), would otherwise reach a container only at the
+# next release that rebuilds it. Secrets first, so nothing comes up with one empty.
+_update_apply_env() {
+    local svc any=false
+    for svc in $CORE_SERVICES; do
+        _service_running "$svc" && { any=true; break; }
+    done
+    [[ "$any" == true ]] || return 0
+    ensure_auth_secrets
+    mcp_server_preflight || exit 1
+    _plugins_prepare || exit 1
+    export_resource_caps
+    info "Applying the current .env to the running services..."
+    _converge_running_core
+    if _service_running webapp; then
+        plugins_converge || exit 1
+    fi
+}
+
+# The read-only report of what the new release changes for the accounts of this install
+# (webapp/scripts/rbac-upgrade-preview.mjs), run from the webapp image this update just
+# built against the live database. `run --no-deps` starts a one-off container: the running
+# webapp, its port and its startup scripts are untouched. -T and </dev/null because the
+# single-host deploy pipes its remote script into this shell's stdin, so nothing here may
+# read it. Only an update that rebuilt the webapp changes what the report covers.
+#   $1 true for --preview (print, never ask)   $2 true when the webapp image was rebuilt
+# Returns 0 to go on, 1 when the operator answered no, 2 when --preview got no report.
+_update_preview() {
+    local preview_only="$1" webapp_rebuilt="$2" rc=0 answer=""
+    if [[ "$webapp_rebuilt" != true ]]; then
+        if [[ "$preview_only" == true ]]; then
+            info "This update does not change the webapp: there is nothing to preview."
+        fi
+        return 0
+    fi
+    if ! _service_running postgres; then
+        warn "Upgrade preview skipped: the database is not running."
+        [[ "$preview_only" == true ]] && return 2
+        return 0
+    fi
+    info "Upgrade preview (read-only) from the new webapp image:"
+    docker compose run --rm --no-deps -T --entrypoint node webapp scripts/rbac-upgrade-preview.mjs </dev/null || rc=$?
+    # The script's exit status: 0 nothing changes for anyone (no question, as a
+    # single-operator install expects), 10 (REVIEW_EXIT) changes to read, else no report.
+    case "$rc" in
+        0) return 0 ;;
+        10) ;;
+        *)
+            warn "The upgrade preview did not run (exit $rc); the update itself does not depend on it."
+            [[ "$preview_only" == true ]] && return 2
+            return 0 ;;
+    esac
+    [[ "$preview_only" == true ]] && return 0
+    # A deploy, a CI job or `update | tee` is not someone at a terminal: print and go on.
+    [[ -t 0 && -t 1 ]] || return 0
+    read -erp "Continue? [Y/n] " answer || return 1
+    [[ "$answer" =~ ^[Nn] ]] && return 1
+    return 0
+}
+
 cmd_update() {
     # --gpu / --cpu are accepted here too, so switching the PyTorch variant does
     # not require a full `install`. Unlike install, omitting them PRESERVES the
     # existing sticky choice (same contract as the GVM/KB flags: an update must
     # never silently flip a decision the user made at install time).
-    local gpu_mode="" update_args=()
+    local gpu_mode="" preview_only=false update_args=()
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --gpu) gpu_mode="on";  update_args+=("$1") ;;
             --cpu) gpu_mode="off"; update_args+=("$1") ;;
+            --preview) preview_only=true; update_args+=("$1") ;;
             *) error "Unknown flag: $1"; exit 1 ;;
         esac
         shift
@@ -3709,6 +4254,7 @@ cmd_update() {
         # logic from the freshly-pulled (newer) script.
         old_head="$REDAMON_UPDATE_FROM"
         new_head="$(git -C "$SCRIPT_DIR" rev-parse HEAD)"
+        ensure_wiki_checkout
     else
         old_head="$(git -C "$SCRIPT_DIR" rev-parse HEAD)"
 
@@ -3719,6 +4265,7 @@ cmd_update() {
         # Pull latest (upstream tracking branch, then origin/master), diagnosing
         # and self-healing the failure modes users actually hit.
         _update_pull
+        ensure_wiki_checkout
 
         # A heal moved HEAD by reset, not by fast-forward. Diff from the real
         # pre-divergence base so the rebuild map, the up-to-date check and the
@@ -3740,7 +4287,29 @@ cmd_update() {
         fi
 
         if [[ "$old_head" == "$new_head" ]]; then
+            # The shared container outlives only a checkout that no update finished: a
+            # manual `git pull`, or an earlier update whose Kali build failed. Its images
+            # then predate the code, and converging the services here would recreate
+            # them from those images against the new compose file.
+            if _shared_kali_present; then
+                error "Nothing to pull, but the images predate this checkout: the shared Kali container redamon-kali"
+                error "  is still here, so the code came from a manual git pull (or an earlier update whose Kali build failed)."
+                error "  Rebuild the agent and webapp images and the Kali image, then start the stack (it removes redamon-kali):"
+                error "    docker compose build agent webapp"
+                error "    docker compose --profile tools build kali-sandbox"
+                error "    ./redamon.sh up"
+                exit 1
+            fi
             success "Already up to date (v$(get_version))."
+            if [[ "$preview_only" == true ]]; then
+                info "Nothing to preview: there is no new version to apply."
+            else
+                _ensure_pentest_net
+                _update_apply_env
+                # A completed update, so the daily Metasploit refresh too: sandboxes
+                # run with Metasploit's own auto-update off.
+                _kali_msf_refresh
+            fi
             return
         fi
 
@@ -3776,7 +4345,7 @@ cmd_update() {
 
     if [[ "$rebuild_all" == "true" ]]; then
         info "docker-compose.yml changed -- rebuilding core service images"
-        rebuild_core=(recon-orchestrator kali-sandbox agent webapp docker-broker)
+        rebuild_core=(recon-orchestrator agent webapp docker-broker)
     else
         _map_core_changes "$changed_files"
     fi
@@ -3785,6 +4354,11 @@ cmd_update() {
     _map_tool_changes "$changed_files"
     if [[ "$rebuild_plugins" != "true" ]] && ! docker image inspect "$PLUGINS_RUNNER_IMAGE" >/dev/null 2>&1; then
         rebuild_plugins=true
+    fi
+    # Without it no person's sandbox can start (sandbox_image_missing).
+    if [[ " ${rebuild_tools[*]-} " != *" kali-sandbox "* ]] \
+        && ! docker image inspect redamon-kali-sandbox:latest >/dev/null 2>&1; then
+        rebuild_tools+=(kali-sandbox)
     fi
 
     # Remember whether the stack was serving BEFORE anything is touched. `update`
@@ -3835,11 +4409,22 @@ cmd_update() {
     # Rebuild tool-profile images. A tool image is build-only (not a running core
     # service), so a failure here must NOT abort the rest of the update (core
     # services, broker, auth key). Warn and continue; the existing tool image keeps
-    # working until its build is fixed.
+    # working until its build is fixed. The Kali image is the exception at the end:
+    # every person's sandbox starts from it and speaks the new release's protocol,
+    # so the update still finishes but fails, and the shared container stays.
+    local kali_build_failed=false
     if [[ ${#rebuild_tools[@]} -gt 0 ]]; then
         info "Rebuilding tool images: ${rebuild_tools[*]}"
         if ! compose_build --profile tools build "${rebuild_tools[@]}"; then
             warn "One or more tool images failed to build (${rebuild_tools[*]}); continuing with the core update. Re-run the build later: docker compose --profile tools build ${rebuild_tools[*]}"
+            # The status does not name the image that failed, and a failed batch skips
+            # the batches after it: building the Kali image alone settles it, a cache
+            # hit when it did build. No prune: it would drop the partial cache of the
+            # image that failed, which its retry resumes from.
+            if [[ " ${rebuild_tools[*]} " == *" kali-sandbox "* ]] \
+                && ! REDAMON_NO_AUTO_PRUNE=1 compose_build --profile tools build kali-sandbox; then
+                kali_build_failed=true
+            fi
         fi
     fi
 
@@ -3849,14 +4434,16 @@ cmd_update() {
     ensure_osv_db
     ensure_sca_intel
 
-    # Rebuild the capture-proxy image if its source changed, then refresh a running
-    # proxy onto it. Build-only + best-effort: a failure must not abort the update.
+    # Rebuild the capture-proxy image if its source changed; the running proxy is
+    # refreshed onto it after the preview below. Build-only + best-effort: a failure
+    # must not abort the update.
+    local capture_rebuilt=false
     if [[ "$rebuild_capture" == "true" ]]; then
         info "Rebuilding capture proxy image (redamon-capture-proxy:latest)..."
         if ! compose_build --profile capture build capture-proxy; then
             warn "capture-proxy image failed to build; the existing image keeps working. Re-run later: docker compose --profile capture build capture-proxy"
         else
-            _reconcile_capture_if_running
+            capture_rebuilt=true
         fi
     fi
 
@@ -3870,6 +4457,29 @@ cmd_update() {
         exit 1
     fi
 
+    # Everything is built and nothing has restarted yet: the last point where the
+    # operator can still say no. Stopping here keeps the pre-pull commit in
+    # UPDATE_PENDING_FILE, so the next `update` finishes this one.
+    local webapp_rebuilt=false preview_rc=0
+    [[ " ${rebuild_core[*]-} " == *" webapp "* ]] && webapp_rebuilt=true
+    _update_preview "$preview_only" "$webapp_rebuilt" || preview_rc=$?
+    if [[ "$preview_only" == true ]]; then
+        info "Preview only: the images are built and nothing was restarted. ./redamon.sh update applies v${new_version}."
+        [[ $preview_rc -eq 0 ]] || exit 1
+        return 0
+    fi
+    if [[ $preview_rc -eq 1 ]]; then
+        warn "Update stopped before any service restarted: v${old_version} keeps running on the old images."
+        warn "  Run ./redamon.sh update to finish it; it shows the preview again."
+        exit 1
+    fi
+
+    # It restarts the proxy, so it waits for the answer above; the old orchestrator still
+    # serves it here, and the second reconcile at the end applies the new spawn spec.
+    if [[ "$capture_rebuilt" == true ]]; then
+        _reconcile_capture_if_running
+    fi
+
     # Before any service is recreated: it loads the plugins overlay into COMPOSE_FILE.
     _plugins_prepare || exit 1
     _map_plugin_consumers "$changed_files"
@@ -3878,6 +4488,12 @@ cmd_update() {
     if [[ ${#rebuild_core[@]} -gt 0 || ${#rebuild_tools[@]} -gt 0 ]]; then
         docker image prune -f >/dev/null 2>&1 || true
     fi
+
+    # Only now: the images are built and the operator has not said no, so an update
+    # that stops earlier leaves the shared container (and its sessions) running. So
+    # does one whose Kali image did not build: no sandbox could start from it yet.
+    [[ "$kali_build_failed" == true ]] || _retire_shared_kali
+    _ensure_pentest_net
 
     # Restart rebuilt core services (tool images are build-only, not running).
     # When docker-compose.yml changed (rebuild_all), recreate ALL core services so
@@ -3895,6 +4511,11 @@ cmd_update() {
         for svc in "${rebuild_core[@]}"; do
             docker compose up -d --no-deps "$svc"
         done
+    fi
+    # The services this release did not rebuild still pick up a changed .env.
+    if [[ "$rebuild_all" != "true" ]]; then
+        export_resource_caps
+        _converge_running_core
     fi
 
     # Converge the GVM stack onto the current compose config + .env.
@@ -3986,8 +4607,10 @@ cmd_update() {
     if _service_running webapp; then
         plugins_converge || exit 1
     fi
-    # Everything the release changed is built and applied; what remains is a health check.
-    rm -f "$UPDATE_PENDING_FILE"
+    # Everything the release changed is built and applied; what remains is a health
+    # check. Not the Kali image when it failed: the marker stays, so the next `update`
+    # builds it and finishes this one.
+    [[ "$kali_build_failed" == true ]] || rm -f "$UPDATE_PENDING_FILE"
 
     # An update that leaves the stack down must not report success. This is the
     # exact gap the v6.1.1 -> v6.4.1 field report hit: the update finished, said
@@ -4000,10 +4623,17 @@ cmd_update() {
         exit 1
     fi
 
+    [[ "$kali_build_failed" == true ]] || _kali_msf_refresh   # not a third build of what just failed twice
+
     echo ""
-    success "Updated to v${new_version}!"
+    if [[ "$kali_build_failed" != true ]]; then
+        success "Updated to v${new_version}!"
+    else
+        warn "Updated to v${new_version}, all but the Kali sandbox image (see the end of this output)."
+    fi
     if [[ ${#rebuild_core[@]} -gt 0 || ${#rebuild_tools[@]} -gt 0 ]]; then
         local rebuilt_list="${rebuild_core[*]:+${rebuild_core[*]} }${rebuild_tools[*]}"
+        [[ "$kali_build_failed" == true ]] && rebuilt_list="${rebuilt_list/kali-sandbox/kali-sandbox (failed)}"
         echo -e "  ${CYAN}Rebuilt:${NC}  ${rebuilt_list}"
     fi
     if [[ ${#restart_only[@]} -gt 0 ]]; then
@@ -4020,22 +4650,60 @@ cmd_update() {
 
     # Ensure an admin user exists (prompts if none found)
     ensure_admin
+    _confirm_root
+
+    _urlscan_backfill_once
+    _old_page_cache_volume_remove_once
 
     # HTTP Traffic Capture. Order matters, and it is the reverse of what it looks
     # like: the capture pair is spawned BY THE ORCHESTRATOR, so it must be
     # reconciled AFTER the orchestrator has been recreated onto the new code, not
     # only after its own image was rebuilt.
     #
-    # The early _reconcile_capture_if_running (next to the image build above)
+    # The early _reconcile_capture_if_running (after the image build above)
     # refreshes the pair onto the new IMAGE, but it necessarily runs while the
     # OLD orchestrator is still serving, so the pair comes back with the old
     # SPAWN SPEC - old mounts, old env. Anything this release adds to that spec
     # (e.g. the supply-chain incident catalog mount) would be missing, silently,
     # until someone toggled capture off and on. Reconciling again here, after the
     # restarts, is what actually applies it. Idempotent and best-effort.
+    # Keep it unconditional: it is also what reloads the supply_chain_common
+    # modules the ingest worker imports from its bind mount, which no map rule
+    # restarts (tests/redamon_update_map_test.sh checks both).
     _reconcile_capture_if_running
     # ...and start it if it was down (a stack recreate leaves the pair stopped).
     ensure_capture_proxy_running
+
+    # Last, so the deploy (and anyone scripting this) cannot read the update as done.
+    if [[ "$kali_build_failed" == true ]]; then
+        echo ""
+        error "The Kali sandbox image did not build: each person's sandbox starts from the previous image (none starts"
+        error "  where there was none), and the shared Kali container redamon-kali, if this host still has it, was kept."
+        error "  The build's own output says why: docker compose --profile tools build kali-sandbox"
+        error "  Once it builds, run ./redamon.sh update again: it builds the image and finishes this update."
+        exit 1
+    fi
+}
+
+# Per-user sandboxes start with Metasploit's auto-update off and take its modules
+# from the Kali image, so an update refreshes them at most once a day: when the
+# image's redamon.msf_refresh label is not today's UTC date, only the image's last
+# layers are rebuilt with today's stamp (mcp/kali-sandbox/Dockerfile). The stamp is
+# made here, exported for that one build and written nowhere; an MSF_REFRESH_STAMP
+# in .env or the environment is never used, and the label is only compared with it.
+# Outside rebuild_tools, so it never raises the update's full-build disk gate, and
+# best-effort like the capture rebuild: a failed build keeps the image it had.
+_kali_msf_refresh() {
+    local stamp label
+    stamp="$(date -u +%Y%m%d)"
+    label="$(docker image inspect -f '{{ index .Config.Labels "redamon.msf_refresh" }}' \
+        redamon-kali-sandbox:latest 2>/dev/null)" || return 0
+    [[ "$label" == "$stamp" ]] && return 0
+    info "Refreshing the Metasploit modules of the Kali sandbox image (once a day)..."
+    if ! MSF_REFRESH_STAMP="$stamp" compose_build --profile tools build kali-sandbox; then
+        warn "The Metasploit refresh of the Kali sandbox image failed; sandboxes keep the current image. The next update retries it."
+    fi
+    return 0
 }
 
 # Populate the offline OSV database volume (supply-chain feature). Lazy and
@@ -4194,6 +4862,51 @@ ensure_core_images() {
 }
 
 # True when compose reports at least one RUNNING container for <service>.
+# One-off: mask the urlscan tokens earlier releases stored in clear, in the graph
+# and in every recon JSON file (tooling/scripts/urlscan_backfill.py). It runs in
+# the recon image, which carries the quarantine rules; markers make it once only.
+# Best-effort: a failure never fails the update, and the script can be run by hand.
+_urlscan_backfill_once() {
+    local out="$SCRIPT_DIR/recon/output"
+    [[ -f "$out/.urlscan_backfill_v1" && -f "$out/.urlscan_backfill_graph_v1" ]] && return 0
+    if ! _service_running neo4j || ! docker image inspect redamon-recon >/dev/null 2>&1; then
+        warn "urlscan backfill skipped: Neo4j or the recon image is not available."
+        warn "  Run it later: see tooling/scripts/urlscan_backfill.py"
+        return 0
+    fi
+    mkdir -p "$out"
+    info "Masking urlscan values stored by earlier releases (one-off)..."
+    NEO4J_PASSWORD="$(_env_get NEO4J_PASSWORD)" docker run --rm --network host \
+        -v "$SCRIPT_DIR:/repo:ro" -v "$out:/data/recon-output" -w /repo \
+        -e PYTHONPATH=/repo:/repo/recon -e HOME=/tmp \
+        -e NEO4J_URI="bolt://localhost:$(_env_get NEO4J_BOLT_PORT | grep -E '^[0-9]+$' || echo 7687)" \
+        -e NEO4J_USER="$(_env_get NEO4J_USER | grep . || echo neo4j)" -e NEO4J_PASSWORD \
+        --entrypoint python redamon-recon tooling/scripts/urlscan_backfill.py --apply \
+        || warn "urlscan backfill did not finish; run it again by hand (tooling/scripts/urlscan_backfill.py)"
+}
+
+# One-off: Tradecraft 1.x kept a page cache in the volume named below; 2.0 keeps its
+# pages in Postgres and the agent no longer mounts it (T9.4). Called after the agent was
+# recreated without the mount, so nothing holds the volume. A volume still in use (an agent
+# container left from the old release) is a warning, never a failure: the marker is then not
+# written and the next update tries again. Never touches .env (R-001). The volume held only pages
+# 1.x had downloaded and could download again (§7 item 12): an operator who wants it kept anyway
+# creates the marker first (touch .tradecraft-cache-removed), and this never runs.
+OLD_PAGE_CACHE_VOLUME="redamon_tradecraft_cache"
+OLD_PAGE_CACHE_MARKER="$SCRIPT_DIR/.tradecraft-cache-removed"
+_old_page_cache_volume_remove_once() {
+    [[ -f "$OLD_PAGE_CACHE_MARKER" ]] && return 0
+    if docker volume inspect "$OLD_PAGE_CACHE_VOLUME" >/dev/null 2>&1; then
+        if ! docker volume rm "$OLD_PAGE_CACHE_VOLUME" >/dev/null 2>&1; then
+            warn "The old Tradecraft page cache (volume $OLD_PAGE_CACHE_VOLUME) is still in use; it is removed at the next update."
+            warn "  Or remove it by hand once no container uses it: docker volume rm $OLD_PAGE_CACHE_VOLUME"
+            return 0
+        fi
+        info "Removed the old Tradecraft page cache (volume $OLD_PAGE_CACHE_VOLUME)."
+    fi
+    touch "$OLD_PAGE_CACHE_MARKER" 2>/dev/null || true
+}
+
 _service_running() {
     local svc="$1" ids id state
     ids="$(docker compose ps -q "$svc" 2>/dev/null)" || return 1
@@ -4257,6 +4970,8 @@ cmd_up_dev() {
     ensure_db_secrets
 
     info "Starting RedAmon in DEV mode (GVM: ${gvm_flag})..."
+    _retire_shared_kali
+    _ensure_pentest_net
 
     if [[ "$gvm_flag" == "true" ]]; then
         pull_gvm_images
@@ -4371,6 +5086,8 @@ cmd_up() {
         pull_gvm_images
     fi
 
+    _retire_shared_kali
+    _ensure_pentest_net
     if [[ "$gvm_mode" == "true" ]]; then
         gvm_up_or_diagnose
     else
@@ -4425,9 +5142,13 @@ cmd_down() {
     # The on-demand LLM + any in-flight AI scan containers are orchestrator-spawned
     # (not compose-managed), so stop them too — otherwise the local LLM keeps
     # holding RAM after `down`.
-    remove_spawned_containers
+    _sandbox_stop_all_post || true
+    remove_spawned_containers --stop-sandboxes
+    _retire_shared_kali
     # --profile plugins: older Compose leaves profile containers running otherwise.
     docker compose --profile plugins down
+    # Again: a sandbox the orchestrator started while compose was stopping it.
+    remove_spawned_containers --stop-sandboxes
     success "All services stopped. Volumes and images preserved."
 }
 
@@ -4442,13 +5163,22 @@ cmd_clean() {
     fi
 
     info "Stopping containers..."
-    remove_spawned_containers
+    _sandbox_stop_all_post || true
+    remove_spawned_containers --stop-sandboxes
     docker compose --profile tools --profile plugins down
+    # Again: a sandbox the orchestrator started while compose was stopping it.
+    remove_spawned_containers --stop-sandboxes
 
     info "Removing RedAmon images..."
     remove_redamon_images
     docker image prune -f >/dev/null 2>&1 || true
 
+    local kept
+    kept=$(docker ps -aq "${_SANDBOX_LABEL_FILTERS[@]}" --filter "$(_sandbox_owner_filter)" 2>/dev/null | wc -l | tr -d ' ')
+    if [[ "${kept:-0}" -gt 0 ]]; then
+        info "${kept} stopped Kali sandbox(es) are kept, with the Kali image they use, so their reverse-shell"
+        info "ports stay held for their people; the next start removes them, and ./redamon.sh purge does now."
+    fi
     success "All RedAmon containers and images removed. Volumes preserved."
     echo ""
     info "To reinstall: ./redamon.sh install"
@@ -4459,6 +5189,7 @@ cmd_purge() {
     warn "This will PERMANENTLY DELETE:"
     warn "  - All RedAmon containers and images"
     warn "  - ALL DATA: PostgreSQL, Neo4j, GVM feeds, reports, scan results"
+    warn "  - Every person's Kali sandbox output (mcp/output/users) and reverse-shell port holds"
     warn "  - Host-side KB index state (FAISS index, manifest, last-ingest marker)"
     warn "  - KB dedup state (.manifest.json, .file_hashes.json)"
     warn "  - Downloaded source files under services/knowledge_base/data/cache are PRESERVED"
@@ -4477,6 +5208,8 @@ cmd_purge() {
     # is gone.
     remove_spawned_containers
     docker compose --profile tools --profile plugins down --volumes --remove-orphans
+    # Again: a sandbox the orchestrator started while compose was stopping it.
+    remove_spawned_containers
     # `compose down --volumes` only removes volumes attached to the services it
     # actually loaded, so several always survive and a "purge" silently keeps
     # data: capture_* (the proxy/ingest are orchestrator-spawned, not compose
@@ -4495,9 +5228,16 @@ cmd_purge() {
     # attached to them), so `compose down` never removes them.
     docker network rm redamon-codefix-net >/dev/null 2>&1 || true
     docker network rm "${TRUFFLEHOG_NETWORK:-redamon-trufflehog-net}" >/dev/null 2>&1 || true
+    _purge_kali_sandbox_resources
+    _purge_kali_sandbox_output
+    # No profile of the down above has a service on it (_ensure_pentest_net).
+    docker network rm "${_proj}_pentest-net" >/dev/null 2>&1 || true
     # Per-run TruffleHog scratch dirs (job file + findings before publication).
     # One per project+source, so bounded — but `purge` claims to leave nothing.
     rm -rf /tmp/redamon/trufflehog_* >/dev/null 2>&1 || true
+    # JS Recon's TruffleHog stage dirs: copies of a target's JavaScript, which a
+    # run removes itself unless its container was killed or crashed.
+    rm -rf /tmp/redamon/js_recon_th_* >/dev/null 2>&1 || true
 
     info "Removing RedAmon images..."
     remove_redamon_images
@@ -4627,7 +5367,7 @@ _status_expected_mb() {
     local svc="$1" i n=${#_ALLOC_NAMES[@]} key
     case "$svc" in
         webapp) key=WEBAPP ;; agent) key=AGENT ;; neo4j) key=NEO4J ;;
-        postgres) key=POSTGRES ;; kali) key=KALI ;;
+        postgres) key=POSTGRES ;;
         recon-orchestrator) key=RECON_ORCHESTRATOR ;; docker-broker) key=DOCKER_BROKER ;;
         capture-proxy) key=CAPTURE_PROXY ;; traffic-ingest) key=TRAFFIC_INGEST ;;
         plugin-runner) key=PLUGIN_RUNNER ;;
@@ -4755,6 +5495,20 @@ cmd_status() {
         echo ""
         echo -e "  ${CYAN}AI Attack Surface (on-demand, orchestrator-spawned):${NC}"
         echo "$spawned"
+    fi
+
+    _status_kali_sandboxes
+}
+
+# Names and status only: a sandbox's environment holds its tokens.
+_status_kali_sandboxes() {
+    local sandboxes
+    sandboxes=$(docker ps -a "${_SANDBOX_LABEL_FILTERS[@]}" --filter "$(_sandbox_owner_filter)" \
+                --format '    {{.Names}}  ({{.Status}})' 2>/dev/null || true)
+    if [[ -n "$sandboxes" ]]; then
+        echo ""
+        echo -e "  ${CYAN}Kali sandboxes (one per person, orchestrator-spawned):${NC}"
+        echo "$sandboxes"
     fi
 }
 
@@ -4884,7 +5638,7 @@ cmd_kb_help() {
     echo -e "${BOLD}Profiles:${NC}"
     echo "  lite      tool_docs + metasploit + gtfobins + lolbas + owasp + exploitdb + NVD (90 days)"
     echo "  standard  same sources as lite + NVD (2 years)"
-    echo "  full      standard + Nuclei (requires redamon-kali container running)"
+    echo "  full      standard + Nuclei templates (downloaded from GitHub)"
     echo ""
     echo -e "${BOLD}Examples:${NC}"
     echo "  ./redamon.sh kb build             # Build lite KB (default)"
@@ -4908,7 +5662,10 @@ cmd_help() {
     echo -e "  ${GREEN}install --kbase${NC}      Build with Knowledge Base (~4.4 GB heavier, local KB enabled)"
     echo -e "  ${GREEN}install --gpu${NC}        Build the KB on CUDA PyTorch (~2.5 GB heavier; needs nvidia-container-toolkit)"
     echo -e "  ${GREEN}install --cpu${NC}        Force CPU-only PyTorch (default; auto-detected when neither flag is given)"
-    echo -e "  ${GREEN}update${NC}           Pull latest version and smart-rebuild changed services"
+    echo -e "  ${GREEN}update${NC}           Pull latest version and smart-rebuild changed services; before the restart"
+    echo -e "                   it previews what changes for existing accounts and, in a terminal, asks to continue"
+    echo -e "  ${GREEN}update --preview${NC} Same pull and build, then print the preview and stop: nothing restarts,"
+    echo -e "                   but the checkout IS pulled (a later 'update' applies it)"
     echo -e "  ${GREEN}up${NC}               Start services"
     echo -e "  ${GREEN}up dev${NC}           Start in dev mode (hot-reload, auto-detects GVM mode)"
     echo -e "  ${GREEN}down${NC}             Stop services (preserves data)"
@@ -4918,6 +5675,8 @@ cmd_help() {
     echo -e "  ${GREEN}migrate-layout${NC}   Move data left at pre-6.9 paths (runs automatically on update/up)"
     echo -e "  ${GREEN}create-admin${NC}     Create the admin login (or reset it); use if no prompt appeared at install"
     echo -e "  ${GREEN}reset-password${NC}   Reset an existing user's password"
+    echo -e "  ${GREEN}set-root <email>${NC} Make that account the instance's Root (break-glass; signs it and the"
+    echo -e "                   previous Root out), or confirm the Root chosen at upgrade"
     echo -e "  ${GREEN}kb <command>${NC}     Knowledge Base management (build/update/rebuild/stats)"
     echo -e "  ${GREEN}supply-chain-sync [ecos]${NC}  Populate the offline OSV DB (default: npm; e.g. 'npm PyPI Go')"
     echo -e "  ${GREEN}sca-intel-sync [--force|--seed-only]${NC}  Populate the supply-chain incident intel (supplychainattack.org; --seed-only installs the bundled offline copy, no network)"
@@ -4931,10 +5690,12 @@ cmd_help() {
     echo "  ./redamon.sh install --gvm --kbase # First-time setup with everything"
     echo "  ./redamon.sh install --kbase --gpu  # Knowledge Base on the GPU (CUDA PyTorch)"
     echo "  ./redamon.sh update           # Update to latest version"
+    echo "  ./redamon.sh update --preview # See what an update changes for accounts; pulls and builds, restarts nothing"
     echo "  ./redamon.sh up               # Start after reboot"
     echo "  ./redamon.sh up dev           # Dev mode with hot-reload (auto-detects GVM)"
     echo "  ./redamon.sh create-admin     # Create the admin login (or reset it)"
     echo "  ./redamon.sh reset-password   # Reset a user's password"
+    echo "  ./redamon.sh set-root a@b.c   # Make a@b.c the instance's Root"
     echo "  ./redamon.sh kb build lite    # Build Knowledge Base"
     echo "  ./redamon.sh kb update        # Refresh all KB sources"
     echo "  ./redamon.sh kb stats         # Show KB chunk counts"
@@ -4983,7 +5744,8 @@ for _f in ${_ROOT_RECON_TESTS//,/ }; do _ROOT_RECON_PATHS="$_ROOT_RECON_PATHS te
 # red one: it reports that a control holds when nothing checked it.
 #
 # `REDAMON_TEST_ALLOW_MISSING` is the deliberate, named opt-out for a working
-# copy that genuinely lacks an input (comma-separated section names, or `all`).
+# copy that genuinely lacks an input (comma-separated section names, shell suite
+# names, or `all`).
 # It prints a line containing the word SKIPPED so the hole is visible in any log
 # rather than being inferable only from a count.
 _test_section_may_skip() {
@@ -5110,21 +5872,34 @@ cmd_test() {
 # redamon.sh itself (sourcing it — the BASH_SOURCE guard at the bottom stops the
 # dispatch from firing), so they need no image and run on the host.
 #
-# Every suite here MUST be hermetic or self-skip: any that needs a live stack
-# (e.g. scan_timeline_db_test.sh without postgres) exits 0 with a SKIP line.
+# A suite that cannot run on this host, because a tool every gate host has
+# (python3 with PyYAML, git, docker compose) or a tracked file it reads is
+# missing, exits _TEST_SHELL_CANNOT_RUN after a line saying what is missing. That
+# is a missing input like an unbuilt image: it fails the gate unless
+# REDAMON_TEST_ALLOW_MISSING names `shell` or the suite (with or without .sh).
+# Exit 0 means the suite checked what it claims. Only a check that needs a
+# running stack (e.g. scan_timeline_db_test.sh without postgres) or a platform
+# feature (unshare, GNU grep -P) may print SKIP and exit 0: the shell form of the
+# live tier, which the gate does not promise.
 # Files named *_smoke.sh / *_live.sh are deliberately NOT matched by the glob.
+# 77 is the automake/meson "skipped" code, so no suite returns it by accident.
+_TEST_SHELL_CANNOT_RUN=77
 _test_run_shell() {
+    local tier="${1:-unit}"
     local files=("$SCRIPT_DIR"/tests/*_test.sh)
     if [[ ! -e "${files[0]}" ]]; then
         _test_missing_input "shell" "no tests/*_test.sh were found" \
-            "check out the tests/ directory" "${1:-unit}"
+            "check out the tests/ directory" "$tier"
         return $?
     fi
     info "=== section: shell (bash) ==="
-    local f name rc shell_failed=0 passed=0
+    local f name rc reason allow_as log shell_failed=0 passed=0 skipped=0
+    # A file, not a pipe: a suite that leaves a background child holding its
+    # stdout would hang a command substitution until that child exits.
+    log="$(mktemp)"
     for f in "${files[@]}"; do
         name="$(basename "$f")"
-        if bash "$f" >/dev/null 2>&1; then
+        if bash "$f" >"$log" 2>&1; then
             rc=0
         else
             rc=$?
@@ -5132,12 +5907,30 @@ _test_run_shell() {
         if [[ $rc -eq 0 ]]; then
             passed=$(( passed + 1 ))
             echo -e "  ${GREEN}ok${NC}    $name"
+        elif [[ $rc -eq $_TEST_SHELL_CANNOT_RUN ]]; then
+            reason="$(grep -v '^[[:space:]]*$' "$log" | tail -n 1 \
+                | sed -E 's/^[[:space:]]*(CANNOT RUN|SKIP:?)[[:space:]]*//')" || reason=""
+            allow_as="$name"
+            if _test_section_may_skip shell; then
+                allow_as=shell
+            elif _test_section_may_skip "${name%.sh}"; then
+                allow_as="${name%.sh}"
+            fi
+            if _test_missing_input "$allow_as" "shell suite $name exited 77: ${reason:-it printed no reason}" \
+                "provide what it names, then: bash tests/$name" "$tier"; then
+                skipped=$(( skipped + 1 ))
+            else
+                shell_failed=1
+            fi
         else
             shell_failed=1
             echo -e "  ${RED}FAIL${NC}  $name (exit $rc) — re-run: bash tests/$name"
         fi
     done
-    if [[ $shell_failed -eq 0 ]]; then
+    rm -f "$log"
+    if [[ $shell_failed -eq 0 && $skipped -gt 0 ]]; then
+        success "shell suites: ${passed} file(s) green, ${skipped} SKIPPED"
+    elif [[ $shell_failed -eq 0 ]]; then
         success "shell suites: ${passed} file(s) green"
     else
         error "shell suites: failures above"
@@ -5169,6 +5962,101 @@ _test_run_webapp() {
 #   every repeat `up` and left gvmd crash-looping (issue #174).
 _REMOVED_CONTAINERS=(redamon-gvm-postgres-init)
 
+# The shared Kali container of earlier releases (TD-29). Its service is build-only
+# now, so compose neither starts nor stops it: `up` would leave it running beside
+# the per-user sandboxes, and `down` (no tools profile) would too. Not one of the
+# _REMOVED_CONTAINERS: the dispatch prunes those before update's builds and its
+# --preview, and this one must outlive both (the sessions still open in it end
+# when it goes). The exact name only, never a per-user sandbox.
+_retire_shared_kali() {
+    _shared_kali_present || return 0
+    info "Removing the shared Kali container redamon-kali: each person now gets their own sandbox (sessions still open in it end now)"
+    docker rm -f redamon-kali >/dev/null 2>&1 \
+        || warn "Could not remove redamon-kali; remove it by hand: docker rm -f redamon-kali"
+    return 0
+}
+
+# Only this checkout's: a container name is daemon-wide, so another stack's (a test
+# stack, a second clone) is never taken for it.
+_shared_kali_present() {
+    command -v docker >/dev/null 2>&1 || return 1
+    [[ "$(docker container inspect -f '{{.Name}} {{index .Config.Labels "com.docker.compose.project"}}' \
+        redamon-kali 2>/dev/null)" == "/redamon-kali $(compose_project_name)" ]]
+}
+
+# The orchestrator starts the capture proxy on the pentest network and the labs name
+# it external, but compose creates a network only for the services it starts, and
+# the shared Kali container was the only one of the default model on it (the capture
+# proxy's profile is never `up`). Created here as compose would, with its subnet and
+# its project and network labels, so a later `--profile capture up` adopts it.
+_ensure_pentest_net() {
+    command -v docker >/dev/null 2>&1 || return 0
+    local proj net subnet have want n holder=""
+    proj="$(compose_project_name)"; net="${proj}_pentest-net"
+    # `|| true`: callers run under `set -e`, and a missing file is "no subnet known".
+    subnet="$(awk '/^networks:/ { n = 1 } n && /^  pentest-net:/ { p = 1; next }
+                   p && /^  [^ ]/ { exit } p && /subnet:/ { print $NF; exit }' \
+               "$SCRIPT_DIR/docker-compose.yml" 2>/dev/null || true)"
+    if have="$(docker network inspect -f '{{index .Labels "com.docker.compose.project"}}|{{index .Labels "com.docker.compose.network"}}|{{range .IPAM.Config}}{{.Subnet}}{{end}}' "$net" 2>/dev/null)"; then
+        want="${proj}|pentest-net|${subnet}"
+        [[ -n "$subnet" ]] || { have="${have%|*}|"; want="${proj}|pentest-net|"; }
+        [[ "$have" == "$want" ]] && return 0
+        warn "The ${net} network is not the one docker-compose.yml describes (project|network|subnet: ${have}, expected ${want}): compose refuses one with other labels, and the capture proxy and the labs land on a wrong one. Once nothing uses it: docker network rm ${net}, then ./redamon.sh up"
+        return 0
+    fi
+    if docker network create --driver bridge ${subnet:+--subnet "$subnet"} \
+        --label "com.docker.compose.project=${proj}" --label com.docker.compose.network=pentest-net \
+        --label "com.docker.compose.version=$(docker compose version --short 2>/dev/null)" \
+        "$net" >/dev/null 2>&1; then
+        info "Created the ${net} network (the capture proxy and the labs use it)"
+        return 0
+    fi
+    # Usually the subnet is taken: name the network that holds it.
+    if [[ -n "$subnet" ]]; then
+        for n in $(docker network ls --format '{{.Name}}' 2>/dev/null); do
+            [[ "$n" == "$net" ]] && continue
+            if [[ " $(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}' "$n" 2>/dev/null) " == *" ${subnet} "* ]]; then
+                holder="$n"; break
+            fi
+        done
+    fi
+    if [[ "$holder" == mcp_pentest-net ]]; then
+        warn "Could not create ${net}: its subnet ${subnet} is held by mcp_pentest-net, the network of an older standalone mcp/docker-compose.yml. Stop that container (docker compose -f mcp/docker-compose.yml down) or remove the network (docker network rm mcp_pentest-net), then ./redamon.sh up"
+    elif [[ -n "$holder" ]]; then
+        warn "Could not create ${net}: its subnet ${subnet} is held by the network ${holder}. Free it (docker network rm ${holder}, once nothing uses it), then ./redamon.sh up"
+    else
+        warn "Could not create ${net}; the capture proxy and the labs need it. Check the Docker daemon, then ./redamon.sh up"
+    fi
+    return 0
+}
+
+# Knobs of the shared Kali container that nothing reads any more. An operator's
+# line stays where it is (a roll-back needs it, and --preview writes nothing) and is
+# named once per run; KALI_MEM is the allocator's to name (_mem_note_ignored_pool_pins).
+# The *_HOST_PORT and MCP_*_PORT keys moved the host side of that container's
+# published ports; the other three reached its environment, and a sandbox's
+# environment is fixed (sandbox_contract.py CONTAINER_ENV_FIXED).
+_RETIRED_KALI_KEYS=(KALI_SANDBOX_MODE KALI_PIDS KALI_CPUS MSF_PROGRESS_HOST_PORT HYDRA_PROGRESS_HOST_PORT NGROK_API_HOST_PORT
+    MCP_NETWORK_RECON_PORT MCP_NUCLEI_PORT MCP_METASPLOIT_PORT MCP_NMAP_PORT MCP_PLAYWRIGHT_PORT
+    MSF_AUTO_UPDATE NUCLEI_AUTO_UPDATE MSF_PROJECT_LEASE_IDLE_S)
+_RETIRED_KALI_NOTED=""
+_env_note_retired_kali_keys() {
+    local env_file="$SCRIPT_DIR/.env" key why
+    [[ -f "$env_file" && -z "$_RETIRED_KALI_NOTED" ]] || return 0
+    _RETIRED_KALI_NOTED=1
+    for key in "${_RETIRED_KALI_KEYS[@]}"; do
+        grep -qE "^[[:space:]]*(export[[:space:]]+)?${key}=[[:space:]]*[^[:space:]]" "$env_file" 2>/dev/null || continue
+        case "$key" in
+            *_HOST_PORT|MCP_*_PORT) why="it moved a port of the shared Kali container, and no person's sandbox publishes that port" ;;
+            MSF_AUTO_UPDATE|NUCLEI_AUTO_UPDATE) why="a sandbox never updates itself: update refreshes the Kali image's Metasploit daily and the orchestrator the shared nuclei templates" ;;
+            MSF_PROJECT_LEASE_IDLE_S) why="each person's Kali sandbox has a fixed environment, with the default handover time" ;;
+            *) why="each person's Kali sandbox has fixed limits and no mode switch" ;;
+        esac
+        info "${key} in .env is ignored: ${why}"
+    done
+    return 0
+}
+
 prune_removed_containers() {
     command -v docker >/dev/null 2>&1 || return 0
     local existing c
@@ -5179,6 +6067,24 @@ prune_removed_containers() {
                 && info "Removed obsolete container $c (its service no longer exists)"
         fi
     done
+    return 0
+}
+
+# The Kali image has a fixed tag, redamon-kali-sandbox:latest: the orchestrator
+# starts each person's sandbox from it (docker-compose.yml `image:`). A checkout
+# whose compose project is not `redamon` built it as <project>-kali-sandbox:latest;
+# without this tag `up` rebuilds every tool image (ensure_tool_images) and `update`
+# the Kali image. Touches no container, so --preview is safe.
+_kali_image_tag_once() {
+    command -v docker >/dev/null 2>&1 || return 0
+    local want="redamon-kali-sandbox:latest" old
+    docker image inspect "$want" >/dev/null 2>&1 && return 0
+    old="$(compose_project_name)-kali-sandbox:latest"
+    [[ "$old" == "$want" ]] && return 0
+    docker image inspect "$old" >/dev/null 2>&1 || return 0
+    if docker tag "$old" "$want" >/dev/null 2>&1; then
+        info "Tagged the Kali sandbox image $old as $want"
+    fi
     return 0
 }
 
@@ -5193,6 +6099,11 @@ prune_removed_containers() {
 # tested in isolation.
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
 cd "$SCRIPT_DIR"
+
+# The Kali image's Metasploit refresh stamp is _kali_msf_refresh's alone. Set empty
+# here, it outranks a value in .env or the caller's environment for every other
+# build compose runs (the build argument is "${MSF_REFRESH_STAMP:-}").
+export MSF_REFRESH_STAMP=""
 
 # #163: clamp the per-service `cpus:` caps to the host's core count for EVERY
 # command that can touch Docker. Done here rather than inside each command
@@ -5218,7 +6129,7 @@ esac
 # Running it here also means the .env block is written BEFORE any `docker compose
 # up` in those commands reads it.
 case "${1:-help}" in
-    install|update|up) export_resource_caps; prune_removed_containers ;;
+    install|update|up) _env_note_retired_kali_keys; _mem_forget_parent_exports; export_resource_caps; prune_removed_containers; _kali_image_tag_once ;;
 esac
 
 case "${1:-help}" in
@@ -5260,6 +6171,7 @@ case "${1:-help}" in
         ;;
     reset-password) cmd_reset_password ;;
     create-admin)   cmd_create_admin ;;
+    set-root)       shift; cmd_set_root "$@" ;;
     supply-chain-sync) shift; cmd_supply_chain_sync "$@" ;;
     sca-intel-sync) shift; cmd_sca_intel_sync "$@" ;;
     test)           shift; cmd_test "${1:-unit}" ;;

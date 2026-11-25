@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { rowCap } from '../rowCap'
-import { guardProject } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
 import { getGraphSession } from '@/app/api/graph/neo4j'
+import type { Record as Neo4jRecord } from 'neo4j-driver'
 import { internalError } from '@/lib/routeErrors'
+import { currentDns } from '@/lib/graph/forwardDns'
 
 function toNum(val: unknown): number {
   if (val && typeof val === 'object' && 'low' in val) return (val as { low: number }).low
@@ -11,8 +13,8 @@ function toNum(val: unknown): number {
 
 export async function GET(request: NextRequest) {
   const projectId = request.nextUrl.searchParams.get('projectId')
-  const __denied = await guardProject(projectId || '')
-  if (__denied) return __denied
+  const auth = await requirePermission(request, 'graph:read', { projectId })
+  if (auth instanceof NextResponse) return auth
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
   }
@@ -70,7 +72,7 @@ export async function GET(request: NextRequest) {
       `MATCH (ip:IP {project_id: $pid})
        OPTIONAL MATCH (ip)-[:APPEARS_IN_PULSE]->(pulse:ThreatPulse)
        OPTIONAL MATCH (ip)-[:ASSOCIATED_WITH_MALWARE]->(m:Malware)
-       OPTIONAL MATCH (sd:Subdomain)-[:RESOLVES_TO]->(ip)
+       OPTIONAL MATCH (sd:Subdomain)-[dnsr:RESOLVES_TO]->(ip) WHERE ${currentDns('dnsr')}
        WITH ip,
             collect(DISTINCT sd.name)                 AS subdomains,
             collect(DISTINCT pulse.name)              AS pulseNames,
@@ -123,7 +125,7 @@ export async function GET(request: NextRequest) {
       { pid: projectId }
     )
 
-    const mapDomainRow = (r: any) => ({
+    const mapDomainRow = (r: Neo4jRecord) => ({
       nodeId: (r.get('nodeId') as string | null) ?? null,
       assetType: r.get('assetType') as string,
       asset: (r.get('asset') as string) || '',
@@ -160,7 +162,7 @@ export async function GET(request: NextRequest) {
       updatedAt: (r.get('updatedAt') ?? null) as unknown,
     })
 
-    const mapIpRow = (r: any) => ({
+    const mapIpRow = (r: Neo4jRecord) => ({
       nodeId: (r.get('nodeId') as string | null) ?? null,
       assetType: r.get('assetType') as string,
       asset: (r.get('asset') as string) || '',
@@ -227,7 +229,7 @@ export async function GET(request: NextRequest) {
     // Same row shape as the other two arms with the VT/OTX/CriminalIP columns
     // null, so the table renders one uniform grid and the per-column filter
     // engine sees every key.
-    const mapContactRow = (r: any) => ({
+    const mapContactRow = (r: Neo4jRecord) => ({
       nodeId: (r.get('nodeId') as string | null) ?? null,
       assetType: r.get('assetType') as string,
       asset: (r.get('asset') as string) || '',

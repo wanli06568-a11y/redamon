@@ -62,11 +62,12 @@ Use \`Full Pipeline - Maximum\` if you want supply-chain findings as one signal 
     jsReconIncludeArchivedJs: true,
     jsReconRegexPatterns: false,      // not a secret hunt
     jsReconValidateKeys: false,
+    jsReconTrufflehogEnabled: false,  // not a secret hunt, like the regex rules
+    jsReconTrufflehogResults: ['verified', 'unknown', 'unverified'],
     jsReconExtractEndpoints: false,
     jsReconDomSinks: false,
     jsReconDevComments: false,
     jsReconMinConfidence: 'low',
-    jsReconStandaloneCrawlDepth: 3,
 
     // -- Crawling: reach the JS bundles that carry the dependency evidence --
     katanaEnabled: true,

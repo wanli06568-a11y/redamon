@@ -64,6 +64,14 @@ import {
   WORKFLOWS,
   type Workflow,
 } from '@/lib/mcp/playbook'
+import {
+  LOOP_SKILL_BODY,
+  loopFrontmatter,
+  loopTemplates,
+  renderLoopConnecting,
+  renderLoopInline,
+  type LoopClient,
+} from '@/lib/mcp/loopSkill'
 
 export interface OnboardingFile {
   /** Relative path inside the pack, e.g. `references/settings.md`. */
@@ -84,6 +92,12 @@ export interface OnboardingOptions {
   version?: string
   /** `folder` splits the references out; `single` inlines them. */
   layout?: 'folder' | 'single'
+  /**
+   * The client the pack is for. Only the Agent in the Loop pack differs by
+   * client (its connect section and its setup templates); every other pack is
+   * client-neutral, and the modal only changes where it unzips.
+   */
+  client?: LoopClient
 }
 
 export interface OnboardingPack {
@@ -292,9 +306,10 @@ const AUTHORIZATION = [
   'can; the permanent guardrail checks every host and root and cannot be switched off. Afterwards',
   'the target domain, the address list and mode, the subdomain seed list, the ownership verification',
   'fields and the LLM target guardrail stay fixed whatever the token holds. Only the target LISTS the',
-  'form also edits - a domain batch\'s host list and the other scanners\' targets - change, through',
-  'update_project_scope (project:rescope), under both guardrails, with an authorization record for a',
-  'third-party widening, and with the scan schedules paused when the batch gains a host. This is',
+  'form also edits - a domain batch\'s host list, the other scanners\' targets and an IP project\'s',
+  'hostname policy - change, through update_project_scope (project:rescope), under both guardrails,',
+  'with an authorization record for a third-party widening, and with the scan schedules paused when',
+  'the batch gains a host or the hostname policy widens. This is',
   'deliberate: "rescan my own projects" must never be able to become "scan anyone, with the safety',
   'off".',
   '',
@@ -641,6 +656,7 @@ const NEVER_ON_THIS_SURFACE = [
   'create, edit, arm or apply a Mute Rule',
   'run partial, single-phase recon',
   'start the vulnerability scanner, the secret hunts, the supply-chain pass or the AI attack-surface scan',
+  'start a chat with RedAmon\'s own agent, or answer its approvals, questions and dangerous-tool confirmations',
 ]
 
 function renderTokenPowers(tools: Tool[], scopes: readonly McpScope[]): string {
@@ -710,7 +726,7 @@ function renderTokenPowers(tools: Tool[], scopes: readonly McpScope[]): string {
     'configured.',
     '',
     'What keeps them honest is not the write, it is the enforcement: every limit is applied at scan',
-    'start whatever the setting says. A ceiling of 3 rewrites all 17 rate fields; an excluded host',
+    'start whatever the setting says. A ceiling of 3 caps every rate field it governs at 3; an excluded host',
     'is dropped in three separate places; the orchestrator returns 403 outside the window. So',
     'raising a ceiling changes what runs rather than what is checked - and `preflight_scope_check`',
     'reports the RESOLVED configuration, which is the number to report back to a person.',
@@ -738,7 +754,9 @@ function renderTokenPowers(tools: Tool[], scopes: readonly McpScope[]): string {
 
 // --- G. connecting, limits, errors -------------------------------------------
 
-const BUCKET_COPY: Record<McpBucketName, string> = {
+// The AI Navigator buckets count a person's chat messages, never an MCP call: not on this surface.
+type McpCallBucket = Exclude<McpBucketName, 'navigator' | 'navigator_day'>
+const BUCKET_COPY: Record<McpCallBucket, string> = {
   read: 'ordinary reads',
   query: 'natural-language questions and raw Cypher',
   write: 'settings changes, verdicts, reviews, triage run starts and stops',
@@ -746,6 +764,7 @@ const BUCKET_COPY: Record<McpBucketName, string> = {
   start: 'starting a scan, counted PER PROJECT',
   exec: 'commands at the target',
   compare: 'version comparisons, counted per project',
+  loop: 'Agent in the Loop waits, page reads and answers',
 }
 
 function perWindow(bucket: McpBucketName): string {
@@ -756,7 +775,7 @@ function perWindow(bucket: McpBucketName): string {
 }
 
 function renderLimits(tools: Tool[], scopes: readonly McpScope[]): string {
-  const rows = (Object.keys(BUCKET_COPY) as McpBucketName[]).map(
+  const rows = (Object.keys(BUCKET_COPY) as McpCallBucket[]).map(
     b => `| \`${b}\` | ${BUCKET_COPY[b]} | ${perWindow(b)} |`
   )
   const canMute = tools.some(t => t.name === 'mute_findings' && canCall(t, scopes))
@@ -938,7 +957,8 @@ const REFERENCES: ReferenceSpec[] = [
     intro:
       'Everything that has to be true BEFORE a scan is allowed to run. A project\'s targeting ' +
       'mode, domain and address list are fixed when it is created, so this is where they are ' +
-      'decided; its other target lists (a batch host list, the other scanners\' targets) change ' +
+      'decided; its other target lists (a batch host list, the other scanners\' targets, an IP ' +
+      'project\'s hostname policy) change ' +
       'only through update_project_scope, under its own permission, and widening a third-party ' +
       'engagement there needs a new authorization record; the engagement\'s LIMITS are ordinary ' +
       'settings you can change either way and ' +
@@ -975,6 +995,18 @@ const REFERENCES: ReferenceSpec[] = [
       'anything.',
     areas: ['exec'],
     workflows: ['run-a-command'],
+  },
+  {
+    path: 'references/agent-in-the-loop.md',
+    requiresScope: 'agent:loop',
+    title: 'Agent in the Loop',
+    intro:
+      'Being the reasoning engine of a RedAmon chat session that a person started in the RedAmon ' +
+      'UI. RedAmon turns each model call of the run into a step: you wait for it, read it, answer ' +
+      'it in the format it asks for and submit it. RedAmon runs every tool and keeps every gate, and ' +
+      'only the person answers approvals, questions and dangerous-tool confirmations.',
+    areas: ['loop'],
+    workflows: ['drive-a-session'],
   },
 ]
 
@@ -1048,6 +1080,7 @@ export function renderOnboardingPack(
   const version = opts.version ?? 'unversioned'
   const layout = opts.layout ?? 'folder'
   const ordered = MCP_SCOPES.filter(s => scopes.includes(s))
+  if (resolved === 'agent_in_the_loop') return renderLoopPack(tools, ordered, version, opts)
 
   const references = REFERENCES
     .map(spec => ({ spec, content: renderReference(spec, tools, ordered) }))
@@ -1114,13 +1147,78 @@ export function renderOnboardingPack(
   }
 }
 
+// --- the Agent in the Loop pack -----------------------------------------------
+
+/**
+ * The pack for the `agent_in_the_loop` profile: the loop skill, the profile's
+ * own section, the client's connect steps and setup templates, the limits, and
+ * the loop reference. None of the graph-mining guidance: a driver does not mine
+ * the graph, RedAmon's agent does.
+ */
+function renderLoopPack(
+  tools: Tool[],
+  ordered: McpScope[],
+  version: string,
+  opts: OnboardingOptions,
+): OnboardingPack {
+  const client = opts.client ?? 'claude-code'
+  const layout = opts.layout ?? 'folder'
+  const serverUrl = opts.serverUrl || DEFAULT_SERVER_URL
+  const meta = PROFILES.agent_in_the_loop
+  const reference = REFERENCES
+    .filter(spec => spec.areas.includes('loop'))
+    .map(spec => ({ spec, content: renderReference(spec, tools, ordered) }))
+    .filter((r): r is { spec: ReferenceSpec; content: string } => r.content !== null)
+  const templates = loopTemplates(client, serverUrl)
+
+  const skill: string[] = [
+    loopFrontmatter(client, meta.forWhat),
+    '',
+    `<!-- Generated by RedAmon ${version} for the "${meta.label}" profile.`,
+    `     Built for exactly these permissions: ${ordered.join(', ')}.`,
+    `     Re-export after changing the token, changing the profile, or upgrading RedAmon. -->`,
+    '',
+    '# Agent in the Loop: drive a RedAmon chat session',
+    '',
+    LOOP_SKILL_BODY,
+    '',
+    renderProfileSection(tools, ordered, 'agent_in_the_loop'),
+    '',
+    renderTokenPowers(tools, ordered),
+    '',
+    renderLoopConnecting(client, serverUrl, layout === 'single'),
+    '',
+    renderLimits(tools, ordered),
+  ]
+  if (layout === 'folder' && (reference.length > 0 || templates.length > 0)) {
+    skill.push('', '## Files in this pack', '')
+    for (const r of reference) skill.push(`- [${r.spec.title}](${r.spec.path}) - ${r.spec.intro.split('.')[0]}.`)
+    for (const t of templates) skill.push(`- \`${t.path}\` - copy it as the connecting steps above say.`)
+  } else if (layout === 'single') {
+    for (const r of reference) skill.push('', '---', '', r.content.trimEnd())
+  }
+
+  const files: OnboardingFile[] = [
+    { path: 'SKILL.md', content: skill.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + '\n' },
+  ]
+  if (layout === 'folder') {
+    for (const r of reference) files.push({ path: r.spec.path, content: r.content })
+    files.push(...templates)
+  }
+  return {
+    files,
+    available: tools.filter(t => canCall(t, ordered)).map(t => t.name),
+    unavailable: tools.filter(t => !canCall(t, ordered)).map(t => t.name),
+  }
+}
+
 // --- the inline onboarding ---------------------------------------------------
 
 /**
  * The `instructions` string sent at `initialize`.
  *
- * Required, not a follow-up: only the Claude family reads a SKILL.md. Every
- * other client (Cursor, Windsurf, Cline, Goose, Gemini CLI, Codex CLI, and
+ * Required, not a follow-up: only the Claude family and Codex read a SKILL.md.
+ * Every other client (Cursor, Windsurf, Cline, Goose, Gemini CLI, and
  * anything built on LangGraph, the OpenAI Agents SDK, CrewAI or n8n) never sees
  * the pack, so without this they get a tool list and nothing else.
  *
@@ -1140,6 +1238,8 @@ export function renderInlineOnboarding(
     const tool = byName.get(name)
     return tool !== undefined && canCall(tool, ordered)
   }
+  // A driver token's whole job is the loop; the graph-mining text would mislead it.
+  if (resolved === 'agent_in_the_loop' && usable('loop_wait_step')) return renderLoopInline()
 
   const out: string[] = [
     'RedAmon maps a target\'s attack surface into a queryable graph. It has ALREADY done the',

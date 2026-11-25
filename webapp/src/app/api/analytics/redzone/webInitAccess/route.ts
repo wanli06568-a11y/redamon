@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { rowCap } from '../rowCap'
-import { guardProject } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
 import { getGraphSession } from '@/app/api/graph/neo4j'
 import { notMuted } from '@/lib/graphMute'
 import { reportCountable } from '@/lib/triage/reportable'
@@ -36,12 +36,17 @@ const HEADER_HYGIENE_TYPES = [
   'missing_coep',
 ]
 
+// Live Page Content checks (item 5) that are a way in by themselves: a console
+// open without login, an install page anyone can complete. urlscan's history
+// types stay out: this tab is the live state.
+const OPEN_DOOR_TYPES = ['open_console', 'unfinished_installer']
+
 const AUTH_CATEGORIES = ['auth', 'login', 'admin', 'authentication']
 
 export async function GET(request: NextRequest) {
   const projectId = request.nextUrl.searchParams.get('projectId')
-  const __denied = await guardProject(projectId || '')
-  if (__denied) return __denied
+  const auth = await requirePermission(request, 'graph:read', { projectId })
+  if (auth instanceof NextResponse) return auth
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
   }
@@ -115,7 +120,7 @@ export async function GET(request: NextRequest) {
       {
         pid: projectId,
         authCategories: AUTH_CATEGORIES,
-        allTypes: [...WEB_AUTH_TYPES, ...HEADER_HYGIENE_TYPES],
+        allTypes: [...WEB_AUTH_TYPES, ...HEADER_HYGIENE_TYPES, ...OPEN_DOOR_TYPES],
       }
     )
 

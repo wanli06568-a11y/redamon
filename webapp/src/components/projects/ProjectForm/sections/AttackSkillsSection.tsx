@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import Link from 'next/link'
 import { SETTINGS_SKILLS_HREF } from '@/lib/settingsLinks'
 import { ChevronDown, Bug, KeyRound, Mail, Swords, Loader2, Settings, Zap, Database, Code2, Globe, Terminal, FolderTree, Download, ShieldAlert, FileCode2, Binary, Split, Search, GitBranch, ShieldOff, AlertTriangle, Upload, Files } from 'lucide-react'
@@ -21,11 +21,14 @@ import { PluginSkillRow } from '@/components/plugins/skills/PluginSkillRow'
 import { usePluginSkillOverrides } from '@/components/plugins/skills/usePluginSkillOverrides'
 import { SkillVersionsModal } from '@/components/plugins/review/SkillVersionsModal'
 import { OverrideReviewModal } from '@/components/plugins/review/OverrideReviewModal'
-import { importSummary } from '@/components/settings/AgentSkillsTab'
+import { importSummary, updatedSummary } from '@/components/settings/AgentSkillsTab'
+import { offerCommunityUpdates } from '@/components/settings/communitySkillUpdates'
 import { useSkillUpload } from '@/components/userSkills/useSkillUpload'
 import { MAX_ENABLED_USER_SKILLS_PER_PROJECT, MAX_SKILLS_PER_USER, USER_SKILL_LIMIT_TEXT } from '@/lib/userSkills'
 import { postUserSkillsChanged, useUserSkillsChanged } from '@/lib/userSkillsChannel'
 import { formatApiError, readApiError, toApiError } from '@/lib/apiError'
+import { useOwnerCatalogSource } from '@/hooks/useOwnerCatalog'
+import { TradecraftResourcesAccordion } from './TradecraftResourcesAccordion'
 import styles from '../ProjectForm.module.css'
 
 const LOAD_FAILED = 'Your skills could not be loaded'
@@ -45,6 +48,14 @@ interface AttackSkillsSectionProps {
   projectId?: string | null
   /** Opens the RoE tab; absent in the chat SettingsModal, which has no tabs. */
   onOpenRoe?: () => void
+  /** Inside the chat drawer: the Tradecraft accordion opens Global Settings in a new tab (§3.4). */
+  inDrawer?: boolean
+}
+
+/** The owner's tradecraft resources turned off in the project, as the project GET carries them (§3.4). */
+function tradecraftOffOf(data: FormData): string[] {
+  const off = (data as FormData & { tradecraftOff?: unknown }).tradecraftOff
+  return Array.isArray(off) ? off.filter((v): v is string => typeof v === 'string') : []
 }
 
 interface BuiltInSkillDef {
@@ -161,7 +172,7 @@ type AttackSkillConfig = {
 
 const DEFAULT_CONFIG: AttackSkillConfig = {
   builtIn: {
-    cve_exploit: true,
+    cve_exploit: false,
     sql_injection: true,
     xss: true,
     ssrf: true,
@@ -189,13 +200,24 @@ function getConfig(data: FormData): AttackSkillConfig {
   return DEFAULT_CONFIG
 }
 
-export function AttackSkillsSection({ data, updateField, projectId, onOpenRoe }: AttackSkillsSectionProps) {
+export function AttackSkillsSection({ data, updateField, projectId, onOpenRoe, inDrawer = false }: AttackSkillsSectionProps) {
   const { userId } = useProject()
-  const { alertError, alert: showAlert } = useAlertModal()
+  const { alertError, alert: showAlert, confirm: showConfirm } = useAlertModal()
+  // A collaborator's form (step 5.7): the toggles pick among the project OWNER's skills, listed by
+  // name from the owner's catalog; turning one on or off needs Manage, and only the owner uploads.
+  const owner = useOwnerCatalogSource()
+  const ownerForm = owner !== null
+  const skillRefusal = owner?.pickRefusal ?? null
+  const ownerCatalog = owner?.catalog ?? null
+  const ownerSkills = useMemo<UserSkillDef[]>(() => (ownerCatalog?.attackSkills ?? []).map(s => ({
+    id: s.id, name: s.name, createdAt: '', quarantinedAt: s.quarantined ? 'quarantined' : null,
+  })), [ownerCatalog])
   const [builtInOpen, setBuiltInOpen] = useState(true)
   const [userOpen, setUserOpen] = useState(true)
-  const [userSkills, setUserSkills] = useState<UserSkillDef[]>([])
-  const [loading, setLoading] = useState(true)
+  const [ownSkills, setUserSkills] = useState<UserSkillDef[]>([])
+  const userSkills = ownerForm ? ownerSkills : ownSkills
+  const [ownLoading, setLoading] = useState(true)
+  const loading = ownerForm ? owner.status === 'loading' : ownLoading
   // The failed read's " (code · HTTP n)"; null while the list is good.
   const [loadError, setLoadError] = useState<string | null>(null)
   // Whose list is loaded: until it is the current user's, the cap and the free slots would be
@@ -219,7 +241,7 @@ export function AttackSkillsSection({ data, updateField, projectId, onOpenRoe }:
   userSkillsRef.current = userSkills
 
   const fetchUserSkills = useCallback(async () => {
-    if (!userId) return
+    if (!userId || ownerForm) return
     if (loadedFor.current !== userId) setLoading(true)
     try {
       const resp = await fetch(`/api/users/${userId}/attack-skills`)
@@ -236,7 +258,7 @@ export function AttackSkillsSection({ data, updateField, projectId, onOpenRoe }:
     } finally {
       setLoading(false)
     }
-  }, [userId])
+  }, [userId, ownerForm])
 
   useEffect(() => { fetchUserSkills() }, [fetchUserSkills])
   // A version saved in another window (a review in the chat drawer) appears here at once;
@@ -364,6 +386,13 @@ export function AttackSkillsSection({ data, updateField, projectId, onOpenRoe }:
         alertError(`Failed to read the import's answer (invalid_json · HTTP ${resp.status}). Check your skills list.`)
         return
       }
+      // Copies older than the catalog are replaced only on the person's word; an update enables nothing new.
+      let updateLine = ''
+      const update = await offerCommunityUpdates(userId, result, showConfirm)
+      if (update) {
+        if (!update.ok) alertError((await readApiError(update, 'Failed to update community skills')).message)
+        else updateLine = updatedSummary(await update.json().catch(() => null))
+      }
 
       const refreshResp = await fetch(`/api/users/${userId}/attack-skills`)
       if (!refreshResp.ok) {
@@ -390,7 +419,7 @@ export function AttackSkillsSection({ data, updateField, projectId, onOpenRoe }:
       }
 
       showAlert(
-        importSummary(result) +
+        importSummary(result) + updateLine +
         (newlyImported.length - leftOff > 0 ? ` ${newlyImported.length - leftOff} new skill(s) are enabled for this project.` : '') +
         (leftOff ? ` ${leftOff} were left off: a project can use at most ${MAX_ENABLED_USER_SKILLS_PER_PROJECT} of your skills.` : '')
       )
@@ -400,7 +429,7 @@ export function AttackSkillsSection({ data, updateField, projectId, onOpenRoe }:
     } finally {
       setImporting(false)
     }
-  }, [userId, importing, userSkills, config, updateField, alertError, showAlert])
+  }, [userId, importing, userSkills, config, updateField, alertError, showAlert, showConfirm])
 
   return (
     <>
@@ -508,7 +537,7 @@ export function AttackSkillsSection({ data, updateField, projectId, onOpenRoe }:
               className={`${styles.sectionIcon} ${userOpen ? styles.sectionIconOpen : ''}`}
             />
           </div>
-          <div className={styles.userSkillsHeaderActions}>
+          {!ownerForm && <div className={styles.userSkillsHeaderActions}>
             <button
               type="button"
               className={`${styles.sectionHeaderButton} ${styles.sectionHeaderButtonPrimary}`}
@@ -539,16 +568,23 @@ export function AttackSkillsSection({ data, updateField, projectId, onOpenRoe }:
                 : <Download size={12} />}
               Import from Community
             </button>
-          </div>
+          </div>}
         </div>
 
         {userOpen && (
           <div className={styles.sectionContent}>
-            <p className={styles.sectionDescription}>
-              Your own agent skills. Upload .md files here, one at a time or in a batch, or manage them
-              in Global Settings. A skill is off until you turn it on here; uploads and community imports
-              from this section can turn the new skills on for this project.
-            </p>
+            {ownerForm ? (
+              <p className={styles.sectionDescription}>
+                The project owner&apos;s agent skills, by name. A skill is off until it is turned on here;
+                {skillRefusal ? ' turning one on or off needs Manage.' : ' only the owner uploads or edits them.'}
+              </p>
+            ) : (
+              <p className={styles.sectionDescription}>
+                Your own agent skills. Upload .md files here, one at a time or in a batch, or manage them
+                in Global Settings. A skill is off until you turn it on here; uploads and community imports
+                from this section can turn the new skills on for this project.
+              </p>
+            )}
 
             {userSkills.length > 0 && (
               <div className={styles.skillFilterBar}>
@@ -557,8 +593,8 @@ export function AttackSkillsSection({ data, updateField, projectId, onOpenRoe }:
                   <input
                     className="textInput"
                     type="search"
-                    placeholder="Search your skills"
-                    aria-label="Search your skills"
+                    placeholder={ownerForm ? "Search the owner's skills" : 'Search your skills'}
+                    aria-label={ownerForm ? "Search the owner's skills" : 'Search your skills'}
                     value={skillQuery}
                     onChange={e => setSkillQuery(e.target.value)}
                     style={{ flex: 1, minWidth: 0 }}
@@ -588,6 +624,13 @@ export function AttackSkillsSection({ data, updateField, projectId, onOpenRoe }:
               <div className={styles.skillListNote}>
                 <Loader2 size={16} style={{ animation: 'spin 1s linear infinite' }} /> Loading...
               </div>
+            ) : ownerForm && owner.status === 'error' ? (
+              <div className={styles.skillListNote} role="alert">
+                {owner.error}{' '}
+                <button type="button" className="secondaryButton" onClick={owner.retry}>Retry</button>
+              </div>
+            ) : ownerForm && userSkills.length === 0 ? (
+              <div className={styles.skillListNote}>The project owner has no agent skills.</div>
             ) : userSkills.length === 0 && loadError !== null ? (
               <div className={styles.skillListNote} role="alert">
                 {LOAD_FAILED}{loadError}. Reload the page.
@@ -619,14 +662,14 @@ export function AttackSkillsSection({ data, updateField, projectId, onOpenRoe }:
                     <div key={skill.id} className={`${styles.skillPanel} ${enabled ? '' : styles.skillPanelOff}`}>
                       <div className={styles.skillHead}>
                         <span
-                          title={quarantined ? 'Quarantined: release it in Global Settings to turn it on' : blockedByLimit ? LIMIT_TOOLTIP : undefined}
+                          title={skillRefusal ?? (quarantined ? 'Quarantined: release it in Global Settings to turn it on' : blockedByLimit ? LIMIT_TOOLTIP : undefined)}
                           data-testid={`user-skill-toggle-${skill.id}`}
                         >
                           <Toggle
                             checked={enabled}
                             onChange={(v) => toggleUser(skill.id, v)}
                             size="large"
-                            disabled={(quarantined && !enabled) || blockedByLimit}
+                            disabled={(quarantined && !enabled) || blockedByLimit || skillRefusal !== null}
                             aria-label={skill.name}
                           />
                         </span>
@@ -650,23 +693,29 @@ export function AttackSkillsSection({ data, updateField, projectId, onOpenRoe }:
                               <AlertTriangle size={11} aria-hidden /> {sibling.name} is also on: the agent sees two versions of the same skill.
                             </div>
                           )}
-                          <div className={styles.skillDetail}>
-                            {skill.description || (
-                              <span className={styles.skillDetailEmpty}>No description</span>
-                            )}
-                          </div>
-                          <div className={styles.skillDetail}>
-                            Uploaded {new Date(skill.createdAt).toLocaleDateString()}
-                          </div>
+                          {!ownerForm && (
+                            <>
+                              <div className={styles.skillDetail}>
+                                {skill.description || (
+                                  <span className={styles.skillDetailEmpty}>No description</span>
+                                )}
+                              </div>
+                              <div className={styles.skillDetail}>
+                                Uploaded {new Date(skill.createdAt).toLocaleDateString()}
+                              </div>
+                            </>
+                          )}
                         </div>
-                        <button
-                          type="button"
-                          className={`iconButton ${styles.skillIconButton}`}
-                          title="Download .md"
-                          onClick={() => downloadSkill(skill.id, skill.name)}
-                        >
-                          <Download size={14} />
-                        </button>
+                        {!ownerForm && (
+                          <button
+                            type="button"
+                            className={`iconButton ${styles.skillIconButton}`}
+                            title="Download .md"
+                            onClick={() => downloadSkill(skill.id, skill.name)}
+                          >
+                            <Download size={14} />
+                          </button>
+                        )}
                       </div>
                     </div>
                   )
@@ -676,6 +725,17 @@ export function AttackSkillsSection({ data, updateField, projectId, onOpenRoe }:
           </div>
         )}
       </div>
+
+      {/* A new project has no choices yet: every resource is on in it (§3.4). */}
+      {savedProjectId && (
+        <TradecraftResourcesAccordion
+          projectId={savedProjectId}
+          offIds={tradecraftOffOf(data)}
+          // tradecraftOff is no Project column: it travels in the same save and the route writes it.
+          onChange={ids => (updateField as unknown as (field: 'tradecraftOff', value: string[]) => void)('tradecraftOff', ids)}
+          inDrawer={inDrawer}
+        />
+      )}
 
       {/* Outside the header: events from the portalled dialog bubble along the React tree,
           and a click there would collapse the section. */}

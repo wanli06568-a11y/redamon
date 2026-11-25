@@ -47,6 +47,7 @@ See [README.PLUGINS.md](README.PLUGINS.md) for the design and [README.PLUGIN_SDK
 | **OpenAI-Compatible** | Any OpenAI-compatible endpoint (Ollama, vLLM, Groq, etc.). Configure in Global Settings |
 | **OpenRouter** | Multi-model gateway — access 300+ models through a single API key. Configure in Global Settings |
 | **AWS Bedrock** | Managed AWS service — access foundation models (Claude, Titan, Llama, Cohere, etc.) via `langchain-aws`. Configure in Global Settings |
+| **Agent in the Loop** | Not a provider: with `AGENT_IN_THE_LOOP_ENABLED=true` the chat model `loop/mcp` hands every model call of a run to the person's own MCP client (Claude Code, Codex) over the inbound MCP server; no key needed |
 | **Tavily** | AI-powered web search used by the agent for CVE research and exploit intelligence |
 | **Model Context Protocol (MCP)** | Standardized protocol for tool integration — the agent calls security tools through MCP servers |
 | **LangChain AWS** | AWS Bedrock integration — `ChatBedrockConverse` for Bedrock foundation models |
@@ -67,7 +68,7 @@ See [README.PLUGINS.md](README.PLUGINS.md) for the design and [README.PLUGIN_SDK
 
 | Tool | Category | Role |
 |------|----------|------|
-| **Kali Linux** | Base Platform | Penetration testing distribution used as the base image of the `kali-sandbox` (MCP tool) container; the recon image is `python:3.11-slim-bookworm` |
+| **Kali Linux** | Base Platform | Penetration testing distribution used as the base image of the Kali sandbox image (`redamon-kali-sandbox`, the MCP tools), from which the recon orchestrator starts one container per person; the recon image is `python:3.11-slim-bookworm` |
 | **Metasploit Framework** | Exploitation | Exploit execution, payload delivery, Meterpreter sessions, auxiliary scanners, and post-exploitation |
 | **Naabu** | Port Scanning | Fast SYN/CONNECT port scanner from ProjectDiscovery |
 | **Nmap** | Network Scanning | Network mapper for deep service detection, OS fingerprinting, and NSE vulnerability scripts — exposed as a dedicated MCP server |
@@ -123,7 +124,7 @@ See [README.PLUGINS.md](README.PLUGINS.md) for the design and [README.PLUGIN_SDK
 
 | Protocol | Role |
 |----------|------|
-| **MCP (Model Context Protocol)** | Standardized tool integration — five MCP servers (Network Recon, Nuclei, Metasploit, Nmap, Playwright) running inside the Kali sandbox |
+| **MCP (Model Context Protocol)** | Standardized tool integration — five MCP servers (Network Recon, Nuclei, Metasploit, Nmap, Playwright) running inside each person's Kali sandbox |
 | **SSE (Server-Sent Events)** | Unidirectional real-time streaming for recon logs, GVM scan progress, and GitHub hunt output |
 | **WebSocket** | Bidirectional real-time communication for the agent chat interface |
 | **Bolt** (Neo4j) | Binary protocol for high-performance Neo4j graph database queries |

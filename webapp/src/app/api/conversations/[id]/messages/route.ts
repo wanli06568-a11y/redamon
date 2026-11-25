@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
+import type { Prisma } from '@prisma/client'
 import { internalError } from '@/lib/routeErrors'
 import prisma from '@/lib/prisma'
 import { requireEffectiveUser, requireConversationAccess } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
+import { readOnlyConversationRefusal } from '@/lib/authz/conversationAccess'
 
 // POST /api/conversations/[id]/messages - Append messages
 export async function POST(
@@ -15,6 +18,10 @@ export async function POST(
     if (eff instanceof NextResponse) return eff
     const guard = await requireConversationAccess(eff, conversationId)
     if (guard instanceof NextResponse) return guard
+    const auth = await requirePermission(request, 'agent:chat', { projectId: guard.conversation.projectId })
+    if (auth instanceof NextResponse) return auth
+    const readOnly = await readOnlyConversationRefusal(conversationId)
+    if (readOnly) return readOnly
 
     const body = await request.json()
 
@@ -35,7 +42,7 @@ export async function POST(
         conversationId,
         sequenceNum: nextSeq++,
         type: item.type,
-        data: item.data as any,
+        data: item.data as Prisma.InputJsonValue,
       })),
     })
 

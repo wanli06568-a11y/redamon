@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { rowCap } from '../rowCap'
-import { guardProject } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
 import { getGraphSession } from '@/app/api/graph/neo4j'
 import { notMuted } from '@/lib/graphMute'
 import { reportCountable } from '@/lib/triage/reportable'
 import { internalError } from '@/lib/routeErrors'
+import { currentDns } from '@/lib/graph/forwardDns'
 
 function toNum(val: unknown): number {
   if (val && typeof val === 'object' && 'low' in val) return (val as { low: number }).low
@@ -13,8 +14,8 @@ function toNum(val: unknown): number {
 
 export async function GET(request: NextRequest) {
   const projectId = request.nextUrl.searchParams.get('projectId')
-  const __denied = await guardProject(projectId || '')
-  if (__denied) return __denied
+  const auth = await requirePermission(request, 'graph:read', { projectId })
+  if (auth instanceof NextResponse) return auth
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
   }
@@ -24,7 +25,8 @@ export async function GET(request: NextRequest) {
     // Attack paths: Subdomain -> IP -> Port -> Service -> Technology -> CVE -> MitreData -> Capec
     // Aggregated per (subdomain, tech, cve) with CISA-KEV priority via ExploitGvm match.
     const result = await session.run(
-      `MATCH (s:Subdomain {project_id: $pid})-[:RESOLVES_TO]->(ip:IP)
+      `MATCH (s:Subdomain {project_id: $pid})-[dnsr:RESOLVES_TO]->(ip:IP)
+       WHERE ${currentDns('dnsr')}
        OPTIONAL MATCH (ip)-[:HAS_PORT]->(p:Port)
        OPTIONAL MATCH (p)-[:RUNS_SERVICE]->(svc:Service)
        OPTIONAL MATCH (svc)-[:USES_TECHNOLOGY]->(t:Technology)

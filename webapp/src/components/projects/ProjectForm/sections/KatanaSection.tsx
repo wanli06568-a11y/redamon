@@ -8,7 +8,7 @@ import styles from '../ProjectForm.module.css'
 import { NodeInfoTooltip } from '../NodeInfoTooltip'
 import { TimeEstimate } from '../TimeEstimate'
 import { FileImportButton } from '../FileImportButton'
-import { RegistryFields } from '../RegistryFields'
+import { numericDefault } from '../formDefaults'
 
 type FormData = Omit<Project, 'id' | 'userId' | 'createdAt' | 'updatedAt' | 'user'>
 
@@ -122,8 +122,8 @@ export function KatanaSection({ data, updateField, onRun }: KatanaSectionProps) 
               <input
                 type="number"
                 className="textInput"
-                value={data.katanaParallelism ?? 5}
-                onChange={(e) => updateField('katanaParallelism', parseInt(e.target.value) || 5)}
+                value={data.katanaParallelism ?? numericDefault('katanaParallelism')}
+                onChange={(e) => updateField('katanaParallelism', parseInt(e.target.value) || numericDefault('katanaParallelism'))}
                 min={1}
                 max={50}
               />
@@ -134,8 +134,8 @@ export function KatanaSection({ data, updateField, onRun }: KatanaSectionProps) 
               <input
                 type="number"
                 className="textInput"
-                value={data.katanaConcurrency ?? 10}
-                onChange={(e) => updateField('katanaConcurrency', parseInt(e.target.value) || 10)}
+                value={data.katanaConcurrency ?? numericDefault('katanaConcurrency')}
+                onChange={(e) => updateField('katanaConcurrency', parseInt(e.target.value) || numericDefault('katanaConcurrency'))}
                 min={1}
                 max={50}
               />
@@ -187,7 +187,7 @@ export function KatanaSection({ data, updateField, onRun }: KatanaSectionProps) 
                 />
               </div>
               <span className={styles.fieldHint}>
-                Skip static assets, images, and CDN URLs. These aren't vulnerable to injection attacks
+                Skip static assets, images, and CDN URLs. These aren&apos;t vulnerable to injection attacks
               </span>
             </div>
           </div>
@@ -213,26 +213,8 @@ export function KatanaSection({ data, updateField, onRun }: KatanaSectionProps) 
               <span className={styles.fieldHint}>Browser-like headers help avoid detection during DAST crawling</span>
             </div>
           </div>
-
-          <div className={styles.fieldGroup}>
-            <label className={styles.fieldLabel}>Docker Image</label>
-            <input
-              type="text"
-              className="textInput"
-              value={data.katanaDockerImage}
-              disabled
-            />
-          </div>
             </>
           )}
-
-          <RegistryFields
-            keys={['katanaDockerImage', 'katanaScope']}
-            data={data}
-            updateField={updateField}
-            title="Advanced"
-            description="Settings this tool accepts that have no dedicated control. Bounds, options and descriptions come from the settings registry, so they are the same ones the API enforces."
-          />
         </div>
       )}
     </div>

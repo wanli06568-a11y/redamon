@@ -75,6 +75,7 @@
         "written_by": { "type": "string" },
         "readable": { "type": "boolean" },
         "read_deny_reason": { "$ref": "#/definitions/read_deny_reason" },
+        "share": { "enum": ["ordinary", "gate", "scope", "secret"], "default": "ordinary" },
         "group": { "type": "string" },
         "form_section": { "type": ["string", "null"] },
         "governor": { "$ref": "#/definitions/governor" },
@@ -147,7 +148,6 @@
     },
     "validator": {
       "enum": [
-        "docker_image",
         "http_header",
         "project_file",
         "project_file_name",
@@ -156,6 +156,7 @@
         "scan_modules",
         "hostname",
         "hostname_list",
+        "roe_exclusion",
         "url",
         "url_path_list",
         "port_spec",
@@ -164,7 +165,8 @@
         "json_object",
         "attack_skill_config",
         "github_name",
-        "github_repo_list"
+        "github_repo_list",
+        "provider_reference"
       ]
     },
     "read_deny_reason": {

@@ -15,10 +15,12 @@ from recon.partial_recon_modules.helpers import (
     _classify_ip,
     _is_ip_or_cidr,
     _should_include_root_domain,
+    ip_mode_recon,
     partial_settings,
     root_for_host,
     run_per_root,
     scope_roots,
+    typed_ip_attach_to,
 )
 from recon.partial_recon_modules.graph_builders import (
     _build_recon_data_from_graph,
@@ -42,18 +44,60 @@ def _root_recon_data(root: str, roots: list, config: dict, settings: dict,
             domain_groups=config.get("domain_groups"),
         )
     else:
-        recon_data = {
+        recon_data = ip_mode_recon({
             "domain": root,
             "dns": {
                 "domain": {"ips": {"ipv4": [], "ipv6": []}, "has_records": False},
                 "subdomains": {},
             },
-        }
+        }, settings)
     recon_data["domains"] = list(roots)
     # Shodan and Netlas write no CVE on an IP the graph's IP attribution tagged
     # shared_edge.
     attach_graph_ownership(recon_data, user_id, project_id)
+    _attach_graph_cdn(recon_data, user_id, project_id)
     return recon_data
+
+
+def _attach_graph_cdn(recon_data: dict, user_id: str, project_id: str) -> None:
+    """Load the graph's CDN flag (IP.is_cdn) of the run's IPs into port_scan.by_ip.
+
+    The OSINT CDN filter (ip_filter.collect_cdn_ips) reads port_scan.by_ip, which
+    a partial run has no port scan to fill: without the graph's flag every
+    enricher queries the CDN edges the full pipeline skips. Flagged edges only,
+    in the vuln builder's shape, and only keys are added. Never raises: on a
+    failed read the published CDN prefixes still apply.
+    """
+    from recon.partial_recon_modules.graph_builders import _recon_data_ips
+    ips = _recon_data_ips(recon_data)
+    if not ips:
+        return
+    try:
+        from graph_db import Neo4jClient
+        with Neo4jClient() as graph_client:
+            if not graph_client.verify_connection():
+                return
+            with graph_client.driver.session() as session:
+                rows = [(r["ip"], r["cdn_name"], r["asn"]) for r in session.run(
+                    """
+                    MATCH (i:IP {user_id: $uid, project_id: $pid})
+                    WHERE i.address IN $ips AND i.is_cdn = true
+                    RETURN i.address AS ip, i.cdn_name AS cdn_name, i.asn AS asn
+                    """,
+                    ips=ips, uid=user_id, pid=project_id,
+                ) if r["ip"]]
+    except Exception as e:  # noqa: BLE001 - the published-prefix check still runs
+        print(f"[!][Partial Recon] Could not read the CDN flags of the IPs: {type(e).__name__}")
+        return
+    if not rows:
+        return
+    by_ip = recon_data.setdefault("port_scan", {}).setdefault("by_ip", {})
+    for addr, cdn_name, asn in rows:
+        entry = by_ip.setdefault(addr, {"ip": addr, "hostnames": [], "ports": [],
+                                        "is_cdn": False, "cdn": None, "asn": None})
+        entry["is_cdn"] = True
+        entry["cdn"] = entry.get("cdn") or cdn_name
+        entry["asn"] = entry.get("asn") or asn
 
 
 def _user_ip_root(ip_attach_to, roots: list) -> str:
@@ -100,7 +144,7 @@ def run_shodan(config: dict) -> dict:
                 user_ips.append(entry)
             elif entry:
                 print(f"[!][Partial Recon] Skipping invalid IP: {entry}")
-        ip_attach_to = user_targets.get("ip_attach_to")
+        ip_attach_to = typed_ip_attach_to(user_targets)
 
     if user_ips:
         print(f"[+][Partial Recon] Validated {len(user_ips)} custom IPs/CIDRs")
@@ -270,6 +314,43 @@ def run_shodan(config: dict) -> dict:
     return run_per_root(roots, _one_root, "Shodan")
 
 
+def _graph_live_bases(graph_client, user_id: str, project_id: str, roots: list, config: dict) -> set:
+    """BaseURLs whose probed Endpoint answered, inside this run's scope."""
+    from recon.partial_recon_modules.graph_builders import graph_url_scope, url_host
+    with graph_client.driver.session() as session:
+        keep = graph_url_scope(session, user_id, project_id, roots, config.get("domain_groups"),
+                               apex_filter=False)
+        rows = session.run(
+            """
+            MATCH (b:BaseURL {user_id: $uid, project_id: $pid})-[:HAS_ENDPOINT]->(e:Endpoint)
+            WHERE e.status_code IS NOT NULL
+            RETURN DISTINCT b.url AS url, b.host AS host
+            """, uid=user_id, pid=project_id)
+        return {r["url"] for r in rows if r["url"] and keep(url_host(r["url"], r["host"] or ""))}
+
+
+def _graph_live_pages(graph_client, user_id: str, project_id: str, hosts: list) -> dict:
+    """{host: [page]} from the graph's probed Endpoints (the last httpx run),
+    in the shape urlscan_takeover.decide reads."""
+    hosts = sorted({str(h).lower() for h in hosts or [] if h})
+    if not hosts:
+        return {}
+    out: dict = {}
+    with graph_client.driver.session() as session:
+        rows = session.run(
+            """
+            MATCH (b:BaseURL {user_id: $uid, project_id: $pid})-[:HAS_ENDPOINT]->(e:Endpoint)
+            WHERE toLower(b.host) IN $hosts AND e.status_code IS NOT NULL
+            RETURN toLower(b.host) AS host, coalesce(e.final_url, e.url) AS final_url,
+                   e.title AS title, e.server AS server, e.status_code AS status,
+                   e.content_type AS content_type, e.cname AS cname
+            """, uid=user_id, pid=project_id, hosts=hosts)
+        for r in rows:
+            out.setdefault(r["host"], []).append({k: r[k] for k in (
+                "final_url", "title", "server", "status", "content_type", "cname")})
+    return out
+
+
 def run_urlscan(config: dict) -> dict:
     """
     Run partial URLScan.io passive enrichment, once per root.
@@ -279,7 +360,7 @@ def run_urlscan(config: dict) -> dict:
     Phase B (enrichment): enriches existing BaseURLs with screenshots/endpoints/parameters.
     A 429 is a rate-limited root (retried once); an empty answer is no_results.
     """
-    from recon.main_recon_modules.urlscan_enrich import run_urlscan_discovery_only
+    from recon.main_recon_modules.urlscan_enrich import run_urlscan_discovery_only, start_search_budget
 
     roots = scope_roots(config)
     user_id = os.environ.get("USER_ID", "")
@@ -295,15 +376,21 @@ def run_urlscan(config: dict) -> dict:
 
     # Force-enable URLScan for partial recon (user explicitly triggered it)
     settings["URLSCAN_ENABLED"] = True
+    # A partial run has its own search budget, every root's first page reserved.
+    start_search_budget(settings, roots)
 
     def _one_root(domain: str) -> str:
         # Run URLScan discovery (same function as full pipeline Phase A)
-        urlscan_data = run_urlscan_discovery_only(domain, settings)
+        from recon.partial_recon_modules.helpers import org_for_root
+        urlscan_data = run_urlscan_discovery_only(
+            domain, settings, org_for_root(domain, config.get("domain_groups") or []))
 
         if urlscan_data.get("rate_limited"):
             print(f"[!][Partial Recon] URLScan rate-limited for {domain}")
             return STATUS_RATE_LIMITED
-        if not urlscan_data or urlscan_data.get("results_count", 0) == 0:
+        if not urlscan_data or not (urlscan_data.get("results_count", 0)
+                                    or urlscan_data.get("redirect_entries")
+                                    or urlscan_data.get("findings")):
             print(f"[-][Partial Recon] URLScan returned no results for {domain}")
             return STATUS_NO_RESULTS
 
@@ -315,11 +402,11 @@ def run_urlscan(config: dict) -> dict:
 
         # `domains` keeps every root of the run so the writers attach a host
         # found under another root to that root, not as an external domain.
-        combined_result = {
+        combined_result = ip_mode_recon({
             "domain": domain,
             "domains": list(roots),
             "urlscan": urlscan_data,
-        }
+        }, settings)
 
         # Update the graph database
         print(f"[*][Partial Recon] Updating graph database...")
@@ -341,6 +428,47 @@ def run_urlscan(config: dict) -> dict:
                     project_id=project_id,
                 )
                 print(f"[+][Partial Recon] Enrichment graph update: {json.dumps(enrichment_stats, default=str)}")
+
+                findings_stats = graph_client.update_graph_from_urlscan_findings(
+                    recon_data=combined_result, user_id=user_id, project_id=project_id)
+                print(f"[+][Partial Recon] Findings graph update: {json.dumps(findings_stats, default=str)}")
+
+                # Item 5: a deleted-service page is kept only when the host still
+                # points to the provider and the page (the graph's last httpx
+                # run) or NXDOMAIN says so now.
+                pages = urlscan_data.get("takeover_pages") or []
+                if pages:
+                    from recon.main_recon_modules.urlscan_takeover import run_partial_verdict
+                    live = _graph_live_pages(graph_client, user_id, project_id,
+                                             [p.get("host") for p in pages])
+                    found, hosts = run_partial_verdict(pages, live)
+                    urlscan_data["takeover_findings"], urlscan_data["takeover_hosts"] = found, hosts
+                    print(f"[+][Partial Recon] Takeover verdict: {len(found)} of {len(pages)} host(s) kept")
+                    if found:
+                        graph_client.update_graph_from_urlscan_takeover(combined_result, user_id, project_id)
+
+                # urlscan's addresses get every module's labels (item 4a). A
+                # partial run has no httpx step: the live bases are the graph's.
+                rows = urlscan_data.get("urls_with_paths") or []
+                if rows:
+                    from urllib.parse import urlparse
+                    from recon.helpers.resource_enum.urlscan_helpers import merge_urlscan_into_by_base_url
+                    bases = _graph_live_bases(graph_client, user_id, project_id, roots, config)
+                    by_base, us_stats = merge_urlscan_into_by_base_url(rows, {}, bases)
+                    print(f"[+][Partial Recon] urlscan addresses on live bases: {us_stats['urlscan_new']}")
+                    if by_base:
+                        graph_client.update_graph_from_resource_enum(ip_mode_recon({
+                            "domain": domain, "domains": list(roots),
+                            "subdomains": sorted({urlparse(b).hostname for b in by_base}),
+                            "resource_enum": {"by_base_url": by_base},
+                        }, settings), user_id, project_id)
+
+                # The full run's ExternalDomain shape (HAS_EXTERNAL_DOMAIN, the
+                # *_seen lists), written additively over what is there.
+                from recon.helpers.external_domains import _aggregate_external_domains
+                combined_result["external_domains_aggregated"] = _aggregate_external_domains(combined_result)
+                if combined_result["external_domains_aggregated"]:
+                    graph_client.update_graph_from_external_domains(combined_result, user_id, project_id)
             else:
                 print("[!][Partial Recon] Neo4j not reachable, graph not updated")
         return STATUS_OK
@@ -357,7 +485,8 @@ def run_uncover(config: dict) -> dict:
     associated with each root. Uncover exposes no rate-limit signal, so an
     empty answer maps to no_results.
     """
-    from recon.main_recon_modules.uncover_enrich import run_uncover_expansion
+    from recon.main_recon_modules.uncover_enrich import merge_uncover_into_pipeline, run_uncover_expansion
+    from recon.partial_recon_modules.helpers import _group_for, include_root_for, org_for_root
 
     roots = scope_roots(config)
     user_id = os.environ.get("USER_ID", "")
@@ -415,7 +544,19 @@ def run_uncover(config: dict) -> dict:
     def _one_root(domain: str) -> str:
         # `domains` keeps every root so the writer attaches a host under another
         # root to that root; a bare IP or URL falls back to the queried root.
-        combined_result = {"domain": domain, "domains": list(roots)}
+        # In IP mode Uncover skips itself on the metadata (recon_scope).
+        combined_result = ip_mode_recon({"domain": domain, "domains": list(roots)}, settings)
+        # The group's scope, stamped as the full pipeline stamps it, so
+        # merge_uncover_into_pipeline knows an EXACT group from an ENUMERATE one.
+        groups = config.get("domain_groups") or []
+        group = _group_for(domain, groups)
+        if group is not None and "mode" in group:
+            combined_result.setdefault("metadata", {}).update({
+                "org_domain": org_for_root(domain, groups),
+                "scope_mode": group["mode"],
+                "include_root_domain": include_root_for(domain, groups),
+                "subdomain_filter": list(group.get("exactHosts") or []),
+            })
 
         # Run Uncover expansion (same function as full pipeline)
         uncover_data = run_uncover_expansion(combined_result, settings)
@@ -429,6 +570,10 @@ def run_uncover(config: dict) -> dict:
         print(f"[+][Partial Recon] IPs: {len(uncover_data.get('ips', []))}")
         print(f"[+][Partial Recon] URLs: {len(uncover_data.get('urls', []))}")
 
+        # update_graph_from_uncover writes every name, IP and port in the
+        # payload, and later partial scans read them back as targets: the full
+        # pipeline's guards (EXACT scope, RoE, syntax, non-routable) run first.
+        merge_uncover_into_pipeline(combined_result, uncover_data, domain, settings=settings)
         combined_result["uncover"] = uncover_data
 
         # Update the graph database
@@ -492,7 +637,7 @@ def run_osint_enrichment(config: dict) -> dict:
                 user_ips.append(entry)
             elif entry:
                 print(f"[!][Partial Recon] Skipping invalid IP: {entry}")
-        ip_attach_to = user_targets.get("ip_attach_to")
+        ip_attach_to = typed_ip_attach_to(user_targets)
 
     if user_ips:
         print(f"[+][Partial Recon] Validated {len(user_ips)} custom IPs/CIDRs")
@@ -579,12 +724,18 @@ def run_osint_enrichment(config: dict) -> dict:
 
         # Run enabled sub-tools in parallel (same pattern as main.py)
         osint_workers = min(len(enabled_osint), 5)
+        # One copy for every worker, taken before the first submit: a wrapper
+        # deep-copies its input in its own thread while the loop below merges
+        # finished answers into combined_result, and a copy of the dict being
+        # merged raises "dictionary changed size during iteration" (R-31).
+        import copy
+        osint_input = copy.deepcopy(combined_result)
         with ThreadPoolExecutor(max_workers=osint_workers, thread_name_prefix="osint") as osint_exec:
             osint_futures = {}
             for name, (_, module_path, func_name, _) in enabled_osint.items():
                 mod = importlib.import_module(module_path)
                 fn = getattr(mod, func_name)
-                osint_futures[name] = osint_exec.submit(fn, combined_result, settings)
+                osint_futures[name] = osint_exec.submit(fn, osint_input, settings)
 
             for name, future in osint_futures.items():
                 try:

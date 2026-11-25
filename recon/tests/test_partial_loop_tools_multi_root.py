@@ -147,7 +147,7 @@ class TestUrlscanPerRoot:
             "gamma.test": {"results_count": 0, "entries": []},
         }
         with patch("recon.main_recon_modules.urlscan_enrich.run_urlscan_discovery_only",
-                   side_effect=lambda domain, settings: answers[domain]):
+                   side_effect=lambda domain, settings, org_domain="": answers[domain]):
             statuses = osint_enrichment.run_urlscan(dict(BASE))
         # alpha is retried once and stays rate-limited; gamma has no results.
         assert statuses == {"alpha.test": "rate_limited", "beta.test": "rate_limited",
@@ -160,7 +160,7 @@ class TestUrlscanPerRoot:
         captured = {}
         client_written = []
         with patch("recon.main_recon_modules.urlscan_enrich.run_urlscan_discovery_only",
-                   side_effect=lambda domain, settings: good if domain == "beta.test"
+                   side_effect=lambda domain, settings, org_domain="": good if domain == "beta.test"
                    else {"results_count": 0}):
             import graph_db  # the mocked module
             graph_db.Neo4jClient.return_value.update_graph_from_urlscan_discovery.side_effect = \
@@ -171,8 +171,27 @@ class TestUrlscanPerRoot:
 
 
 class TestUncoverPerRoot:
+    @pytest.fixture(autouse=True)
+    def _dns(self, monkeypatch):
+        """run_uncover passes each name through merge_uncover_into_pipeline's
+        gates, which resolve it and probe its zone for wildcard DNS. Answered
+        here as a public resolver answers a .test name (RFC 6761): no such
+        name. With no resolver at all the wildcard probe fails, its coverage
+        note marks the root degraded, and the run depends on the machine."""
+        import socket
+        from recon.helpers import circuit_breaker, wildcard_control
+
+        def getaddrinfo(host, *_a, **_k):
+            raise socket.gaierror(socket.EAI_NONAME, "unknown name")
+
+        monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+        monkeypatch.setattr(wildcard_control, "_query", lambda name, rtype: ("nx", []))
+        circuit_breaker.reset_registry()
+        yield
+        circuit_breaker.reset_registry()
+
     def test_each_root_is_expanded_and_empty_is_no_results(self, monkeypatch):
-        _graph(monkeypatch, lambda c, p: [])
+        client = _graph(monkeypatch, lambda c, p: [])
         seen = []
 
         def fake(combined, settings):
@@ -183,6 +202,9 @@ class TestUncoverPerRoot:
             statuses = osint_enrichment.run_uncover(dict(BASE))
         assert seen == ROOTS
         assert statuses == {"alpha.test": "no_results", "beta.test": "ok", "gamma.test": "no_results"}
+        # The name passed the gates and reached the writer.
+        written = client.update_graph_from_uncover.call_args.kwargs["recon_data"]
+        assert written["uncover"]["hosts"] == ["h.beta.test"]
 
 
 def _resource_rows(cypher, params):

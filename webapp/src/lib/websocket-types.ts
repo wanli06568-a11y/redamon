@@ -73,6 +73,18 @@ export enum MessageType {
   // Background-job lifecycle (job_spawn / job_cancel), fanned out by
   // agentic/ws_job_emitter.py to every connection of the job's project.
   JOB_UPDATE = 'job_update',
+
+  // Agent in the Loop: who answers the run's model calls right now. Sent only
+  // for a run whose model is the loop model, never persisted.
+  LOOP_STATUS = 'loop_status',
+
+  // A model call waits for the provider's rate limit to clear before its next
+  // try. Sent only, never persisted.
+  RATE_LIMIT_WAIT = 'rate_limit_wait',
+
+  // The run's Kali sandbox is starting, ready or unavailable (SANDBOX_STATUS of
+  // lib/sandbox/contract.ts). Sent only, never persisted.
+  SANDBOX_STATUS = 'sandbox_status',
 }
 
 /**
@@ -376,6 +388,44 @@ export interface ConnectedPayload {
    *  while the socket was down are lost, so every (re)connect uses this to
    *  keep or clear the spinner. Absent from agents older than this field. */
   agent_running?: boolean
+  /** Agent in the Loop: the live status, for a reconnecting browser of a loop run. */
+  loop_state?: LoopStatusPayload
+}
+
+/**
+ * Agent in the Loop status (master plan T6). Never carries prompt or answer
+ * text: a step is named by id, purpose and iteration only.
+ */
+export interface LoopStatusPayload {
+  state: 'thinking' | 'running_tool' | 'awaiting_human' | 'finished' | 'stopped' | 'error' | string
+  detail: {
+    tool?: string
+    kind?: 'approval' | 'question' | 'tool_confirmation' | string
+    code?: 'loop_step_not_answered' | 'loop_step_declined' | 'loop_no_driver' | string
+    /** A decline's reason, sanitized by the agent (one line, at most 300 characters). */
+    reason?: string
+  }
+  /** `claimed` only while an agent's lease on the step is live; a lapsed claim is `open`. */
+  step?: { stepId: string; state: 'open' | 'claimed' | string; purpose: string; iteration?: number | null }
+  driver: { connected: boolean; lastSeenSeconds: number | null }
+  /** Sent while a step waits and no agent is connected: seconds until the run
+   *  ends unless an agent calls (the no-driver rule or a step deadline). */
+  noDriverEndsInSeconds?: number
+  openSteps: number
+  sinceSeconds: number
+  /** The run's REQUIRE_TOOL_CONFIRMATION; false means dangerous tools run without asking.
+   *  An agent built before this field omits it, and the drawer then shows no risk icon. */
+  toolConfirmation?: boolean
+}
+
+/** The payload of SANDBOX_STATUS: the contract's type, so the two never drift. */
+export type { SandboxLimit, SandboxStatusPayload } from './sandbox/contract'
+
+/** A rate-limit wait: `seconds` before retry number `retry` of a `purpose` call. */
+export interface RateLimitWaitPayload {
+  seconds: number
+  retry: number
+  purpose: string
 }
 
 export interface ThinkingPayload {
@@ -386,6 +436,8 @@ export interface ThinkingPayload {
   action?: string
   input_tokens?: number
   output_tokens?: number
+  /** Agent in the Loop: the MCP token that supplied this decision (display prefix and name). */
+  answeredBy?: { token_prefix?: string; token_name?: string }
 }
 
 export interface ThinkingChunkPayload {
@@ -394,7 +446,7 @@ export interface ThinkingChunkPayload {
 
 export interface ToolStartPayload {
   tool_name: string
-  tool_args: Record<string, any>
+  tool_args: Record<string, unknown>
   wave_id?: string
   /** Stable per-step id, repeated on this tool's chunk/finished/complete. */
   step_id?: string
@@ -486,7 +538,7 @@ export interface ResponsePayload {
 }
 
 export interface ExecutionStepPayload {
-  step: Record<string, any>
+  step: Record<string, unknown>
 }
 
 export interface ErrorPayload {
@@ -498,6 +550,10 @@ export interface ErrorPayload {
   error_class?: string
   /** The model provider's HTTP status, when the failure came from it. */
   provider_status?: number
+  /** A provider 429's kind: rate_limited, quota_exhausted or request_too_large. */
+  provider_error_kind?: string
+  /** Seconds the agent waited for the rate limit to clear before giving up. */
+  rate_limit_waited_s?: number
   http_status?: number
   /** The invalid frame's field paths, never their values. */
   fields?: string[]
@@ -521,17 +577,20 @@ export interface FileReadyPayload {
   filename: string
   source: string
   description: string
+  /** The run's project, whose workspace holds the file (absent in messages saved before). */
+  projectId?: string
 }
 
 // =============================================================================
 // MESSAGE STRUCTURE
 // =============================================================================
 
-export interface ClientMessage<T = any> {
+export interface ClientMessage<T = unknown> {
   type: MessageType
   payload: T
 }
 
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- useWebSocketHandler reads a bare ServerMessage's payload field by field; an `unknown` default needs that handler narrowed per message type first
 export interface ServerMessage<T = any> {
   type: MessageType
   payload: T
@@ -560,9 +619,21 @@ export interface WebSocketState {
 // =============================================================================
 // ACTIVE SESSIONS (REST polling, not WebSocket)
 // =============================================================================
+// Every person's Kali sandbox runs its own console, which numbers its sessions from 1: a row is the
+// pair (`sandbox` instance, `id`) (group 1, TD-11).
 
-export interface MsfSession {
+/**
+ * What a holder of every session sees on a row besides its own fields (gap G-33): whose sandbox the
+ * row comes from and the project its chat stands for. Absent for everyone else.
+ */
+export interface RowLabels {
+  person_label?: string
+  project_label?: string
+}
+
+export interface MsfSession extends RowLabels {
   id: number
+  sandbox?: string
   type: 'meterpreter' | 'shell' | 'unknown'
   info: string
   connection: string
@@ -570,27 +641,44 @@ export interface MsfSession {
   chat_session_id: string | null
 }
 
-export interface MsfJob {
+export interface MsfJob extends RowLabels {
   id: number
+  sandbox?: string
   name: string
   payload: string
   port: number
 }
 
-export interface NonMsfSession {
+export interface NonMsfSession extends RowLabels {
   id: string
+  sandbox?: string
   type: string
   tool: string
   command: string
   chat_session_id: string | null
 }
 
+/**
+ * What a reader that keeps the last answer adds to a row (useActiveSessions `nextSessionLists`, S16b):
+ * `listedAt` (ms), the last answer that listed it, and `staleSince` (ms) on a row kept from an
+ * earlier answer because its sandbox did not answer this time. Never the sandbox's own fields.
+ */
+export interface KeptRowMarks {
+  listedAt?: number
+  staleSince?: number
+}
+
 export interface SessionsData {
-  sessions: MsfSession[]
-  jobs: MsfJob[]
-  non_msf_sessions: NonMsfSession[]
+  sessions: Array<MsfSession & KeptRowMarks>
+  jobs: Array<MsfJob & KeptRowMarks>
+  non_msf_sessions: Array<NonMsfSession & KeptRowMarks>
   cache_age_seconds: number
-  agent_busy: boolean
+  /** The sandbox instances whose console runs a command of the agent now, of the rows shown. */
+  busy?: string[]
+  /** How many sandboxes did not answer: their sessions may be out of date or missing from the lists. */
+  unavailable_count?: number
+  /** Their instance ids, for holders of every session only. */
+  unavailable?: string[]
 }
 
 export interface SessionInteractResult {
@@ -603,7 +691,7 @@ export interface SessionInteractResult {
 // TYPE GUARDS (Runtime type checking)
 // =============================================================================
 
-export function isServerMessage(data: any): data is ServerMessage {
+export function isServerMessage(data: unknown): data is ServerMessage {
   return (
     typeof data === 'object' &&
     data !== null &&

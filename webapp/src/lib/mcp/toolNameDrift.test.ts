@@ -44,6 +44,8 @@ beforeAll(async () => {
   // The build's full surface. Unset reads as off and withdraws the sandbox
   // tools, while docker-compose.yml defaults the switch on.
   vi.stubEnv('MCP_KALI_EXEC_ENABLED', 'true')
+  // Agent in the Loop is off by default; the loop tools are part of the build.
+  vi.stubEnv('AGENT_IN_THE_LOOP_ENABLED', 'true')
   const server = buildMcpServer(ctx)
   const client = new Client({ name: 'drift-test', version: '1.0.0' }, { capabilities: {} })
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
@@ -71,6 +73,8 @@ const AGENT_FACING = [
   // traps the pack renders. Both were outside the sweep while claiming "nothing
   // here can mute".
   'server.ts',
+  // Shared with AI Navigator's tool descriptions (lib/navigator/tools/registry.ts).
+  'toolText.ts',
   'profiles.ts',
   'muteTools.ts',
   'verdictTools.ts',
@@ -78,6 +82,13 @@ const AGENT_FACING = [
   // update_project_scope's refusals and result note point the agent at the
   // next call (preflight_scope_check), so they go stale like any description.
   'scopeTools.ts',
+  // The loop tools' refusals and hints tell a driver what to call next, and
+  // the loop skill teaches the whole procedure.
+  'loopTools.ts',
+  'loopSkill.ts',
+  // kali_exec's result notes and the sandbox refusals tell an agent what to call next.
+  'kaliTools.ts',
+  'kaliClient.ts',
 ]
 
 /**
@@ -88,7 +99,7 @@ const AGENT_FACING = [
  * Python settings keys and SQL columns, and a test that cries wolf is one
  * people switch off.
  */
-const TOOL_SHAPED = /\b((?:get|list|start|stop|update|create|query|run|set|cancel|queue|compare|describe|attach|preflight|tighten|kali|graph|mute|unmute|search|submit)_[a-z][a-z0-9_]{2,})\b/g
+const TOOL_SHAPED = /\b((?:get|list|start|stop|update|create|query|run|set|cancel|queue|compare|describe|attach|preflight|tighten|kali|graph|mute|unmute|search|submit|loop)_[a-z][a-z0-9_]{2,})\b/g
 
 /**
  * Comments are stripped, deliberately.
@@ -136,6 +147,11 @@ const NOT_TOOLS = new Set([
   'attach_authorization',
   // graph_summary's warning code for a lost graph (plan 09.4).
   'graph_data_missing',
+  // The refusal code of a driver token that also holds a write or exec scope.
+  'loop_token_too_broad',
+  // A loop run that ended for want of an answer: codes a driver reads in the
+  // session list, and the pack tells it how to resume after each.
+  'loop_no_driver', 'loop_step_not_answered',
 ])
 
 describe('P8: every tool named in an agent-facing string exists', () => {
@@ -204,6 +220,21 @@ describe('P8: every tool named in an agent-facing string exists', () => {
       /(missing|absent|entirely)[^.]*that surface was never scanned/i,
       /missing from the census means \*\*never scanned/i,
       /absent entirely was never scanned/i,
+      // The registry decides which rate fields the RoE ceiling caps (roe_capped),
+      // and a count copied into prose said 17 long after it was 20.
+      /\b\d+ rate fields\b/i,
+      // update_project_scope reopened an IP project's hostname policy too, so the
+      // batch host list and the other scanners' targets stopped being the only
+      // lists that move, and "eight" stopped being their count.
+      /\beight target[- ]list/i,
+      /only a batch host list and the other scanners'? targets/i,
+      /host list and the other scanners'? targets (- change|are the one exception)/i,
+      // A token that opts in also reaches the projects shared with its user (step 4.10).
+      /only ever sees that user'?s own projects/i,
+      /see only this token owner'?s own projects/i,
+      // Per-user sandboxes (group 1) stop when unused and start again with an
+      // empty /tmp, so files there last only while the sandbox runs.
+      /Files persist in \/tmp between calls, so/i,
     ]
     const problems: string[] = []
     for (const file of AGENT_FACING) {

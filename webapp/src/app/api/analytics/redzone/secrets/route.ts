@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { rowCap } from '../rowCap'
-import { guardProject } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
 import { getGraphSession } from '@/app/api/graph/neo4j'
 import { notMuted } from '@/lib/graphMute'
 import { reportCountable } from '@/lib/triage/reportable'
 import { isPublicClientKey } from '@/lib/secrets/publicClientKeys'
+import { secretSourceLabel } from '@/lib/secrets/jsReconSecret'
 import { validationRank } from '@/lib/secrets/validationStatus'
 import { internalError } from '@/lib/routeErrors'
 
@@ -57,8 +58,8 @@ function githubSeverity(secretType: string): string {
 
 export async function GET(request: NextRequest) {
   const projectId = request.nextUrl.searchParams.get('projectId')
-  const __denied = await guardProject(projectId || '')
-  if (__denied) return __denied
+  const auth = await requirePermission(request, 'graph:read', { projectId })
+  if (auth instanceof NextResponse) return auth
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
   }
@@ -75,13 +76,19 @@ export async function GET(request: NextRequest) {
        OPTIONAL MATCH (buDirect:BaseURL)-[:HAS_SECRET]->(s)
        OPTIONAL MATCH (j:JsReconFinding {finding_type: 'js_file'})-[:HAS_SECRET]->(s)
        OPTIONAL MATCH (buJs:BaseURL)-[:HAS_JS_FILE]->(j)
-       WITH s, j, coalesce(buDirect, buJs) AS bu
+       // A secret seen in a URL a public urlscan scan recorded hangs off its
+       // host (the org's own name: its Domain), never off a BaseURL.
+       OPTIONAL MATCH (hostNode)-[:HAS_SECRET]->(s) WHERE hostNode:Subdomain OR hostNode:Domain
+       WITH s, j, coalesce(buDirect, buJs) AS bu, hostNode
        OPTIONAL MATCH (sd:Subdomain)-[:HAS_BASE_URL]->(bu)
        RETURN toString(id(s))                           AS nodeId,
               s.id                                      AS id,
               coalesce(s.secret_type, s.pattern)        AS secretType,
               s.sample                                  AS valueSample,
               s.matched_text                            AS matchedText,
+              coalesce(s.secret_value, s.matched_text)  AS secretValue,
+              s.paired_secret                           AS pairedSecret,
+              s.unmasked_url                            AS unmaskedUrl,
               s.entropy                                 AS entropy,
               s.confidence                              AS confidence,
               s.severity                                AS severity,
@@ -93,7 +100,9 @@ export async function GET(request: NextRequest) {
               s.validation_status                       AS validationStatus,
               s.public_client_key                       AS publicClientKey,
               bu.url                                    AS baseUrl,
-              sd.name                                   AS subdomain,
+              coalesce(sd.name, hostNode.name)          AS subdomain,
+              s.masked_url                              AS maskedUrl,
+              s.value_length                            AS valueLength,
               j.source_url                              AS jsFileUrl,
               CASE WHEN j IS NOT NULL THEN 'JsReconFinding' ELSE 'Secret' END AS origin,
               null                                      AS trufflehogSource,
@@ -207,13 +216,21 @@ export async function GET(request: NextRequest) {
         secretType: (r.get('secretType') as string) || 'unknown',
         valueSample: r.get('valueSample') as string | null,
         matchedText: r.get('matchedText') as string | null,
+        // The full value (JS Recon, jsluice, urlscan, web archives); the table shows
+        // its last four characters with a copy button.
+        secretValue: (r.get('secretValue') ?? null) as string | null,
+        pairedSecret: (r.get('pairedSecret') ?? null) as string | null,
+        unmaskedUrl: (r.get('unmaskedUrl') ?? null) as string | null,
         entropy: r.get('entropy') != null ? toNum(r.get('entropy')) : null,
         confidence: (r.get('confidence') as string | number | null) ?? null,
         severity: publicClientKey ? 'info' : ((r.get('severity') as string) || 'medium'),
         publicClientKey,
-        sourceModule: r.get('sourceModule') as string | null,
-        sourceUrl: r.get('sourceUrl') as string | null,
+        sourceModule: secretSourceLabel(r.get('sourceModule'), r.get('detectionMethod')),
+        sourceUrl: (r.get('unmaskedUrl') ?? r.get('sourceUrl') ?? r.get('maskedUrl')) as string | null,
         secretBaseUrl: r.get('secretBaseUrl') as string | null,
+        // Where a urlscan or archive secret was seen, masked, and its length.
+        maskedUrl: (r.get('maskedUrl') ?? null) as string | null,
+        valueLength: r.get('valueLength') != null ? toNum(r.get('valueLength')) : null,
         keyType: r.get('keyType') as string | null,
         detectionMethod: r.get('detectionMethod') as string | null,
         validationStatus: r.get('validationStatus') as string | null,
@@ -237,6 +254,9 @@ export async function GET(request: NextRequest) {
         secretType: (r.get('secretType') as string) || 'unknown',
         valueSample: r.get('valueSample') as string | null,
         matchedText: null as string | null,
+        secretValue: null as string | null,
+        pairedSecret: null as string | null,
+        unmaskedUrl: null as string | null,
         entropy: null as number | null,
         confidence: null as string | number | null,
         // A credential the owning API confirmed is LIVE is the most severe
@@ -247,6 +267,8 @@ export async function GET(request: NextRequest) {
         sourceModule: `trufflehog:${r.get('trufflehogSource') ?? 'unknown'}`,
         sourceUrl: r.get('sourceUrl') as string | null,
         secretBaseUrl: null as string | null,
+        maskedUrl: null as string | null,
+        valueLength: null as number | null,
         keyType: null as string | null,
         detectionMethod: 'trufflehog',
         validationStatus: r.get('validationStatus') as string | null,
@@ -277,6 +299,9 @@ export async function GET(request: NextRequest) {
         secretType,
         valueSample: r.get('valueSample') as string | null,
         matchedText: null as string | null,
+        secretValue: null as string | null,
+        pairedSecret: null as string | null,
+        unmaskedUrl: null as string | null,
         entropy: null as number | null,
         // The scanner counts how many times the pattern hit in that file. It is
         // not a confidence score, but it is the only per-finding weight the hunt
@@ -287,6 +312,8 @@ export async function GET(request: NextRequest) {
         sourceModule: 'github_hunt',
         sourceUrl: null as string | null,
         secretBaseUrl: null as string | null,
+        maskedUrl: null as string | null,
+        valueLength: null as number | null,
         keyType: null as string | null,
         detectionMethod: 'regex',
         // Regex match, nothing verified it. `unverified` (not `unvalidated`)
@@ -309,6 +336,9 @@ export async function GET(request: NextRequest) {
       secretType: 'Sensitive File',
       valueSample: null as string | null,
       matchedText: null as string | null,
+      secretValue: null as string | null,
+      pairedSecret: null as string | null,
+      unmaskedUrl: null as string | null,
       entropy: null as number | null,
       confidence: null as string | number | null,
       severity: 'low',
@@ -316,6 +346,8 @@ export async function GET(request: NextRequest) {
       sourceModule: 'github_hunt',
       sourceUrl: null as string | null,
       secretBaseUrl: null as string | null,
+      maskedUrl: null as string | null,
+      valueLength: null as number | null,
       keyType: null as string | null,
       detectionMethod: 'filename',
       validationStatus: 'unverified',
@@ -340,6 +372,9 @@ export async function GET(request: NextRequest) {
         secretType: username && r.get('password') ? 'Credential Pair' : 'Credential',
         valueSample: r.get('password') as string | null,
         matchedText: null as string | null,
+        secretValue: r.get('password') as string | null,
+        pairedSecret: null as string | null,
+        unmaskedUrl: null as string | null,
         entropy: null as number | null,
         confidence: null as string | number | null,
         severity: (r.get('severity') as string) || 'high',
@@ -347,6 +382,8 @@ export async function GET(request: NextRequest) {
         sourceModule: 'attack_chain',
         sourceUrl: null as string | null,
         secretBaseUrl: null as string | null,
+        maskedUrl: null as string | null,
+        valueLength: null as number | null,
         keyType: r.get('attackType') as string | null,
         detectionMethod: 'exploitation',
         // The agent did not pattern-match this, it USED it: an exploit_success

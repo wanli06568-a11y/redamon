@@ -13,14 +13,23 @@ When performing these actions, ALWAYS invoke the corresponding skill FIRST:
 
 | Action | Skill |
 | ------ | ----- |
+| Adding a Tradecraft setting, table or column | `tradecraft-library` |
 | Adding a node label, relationship, or property to the graph schema | `graph-db-writes` |
+| Adding a path a project collaborator can reach, or a ticket, token or job that carries a tenant and an actor | `rbac-authz` |
+| Adding a tool AI Navigator can call | `navigator` |
+| Adding an agent model call site, a retry loop, or a path that builds an LLM from a model id | `agent-in-the-loop` |
 | Adding or editing a test file in any section | `redamon-testing` |
 | Changing how a triage score, review or verdict is computed or written | `priority-board-triage` |
 | Changing how plugin services, networks or the plugins overlay are started by redamon.sh or compose | `plugin-platform` |
 | Changing test tiers, conftest.py, pytest.ini, or the runner in redamon.sh | `redamon-testing` |
 | Checking or ratcheting a coverage floor | `redamon-testing` |
+| Editing AI Navigator (agentic/navigator, lib/navigator, the navigator routes or components) | `navigator` |
+| Editing Tradecraft (agentic/tradecraft, lib/tradecraft, the tradecraft routes or components) | `tradecraft-library` |
+| Editing the Agent in the Loop broker, adapter, routes or loop MCP tools | `agent-in-the-loop` |
 | Editing the Priority Board, the triage graph mixin, or the MCP triage tools | `priority-board-triage` |
+| Editing the caller-supplied Cypher filters (injectProjectFilter.ts, graph_db/tenant_filter.py) | `rbac-authz` |
 | Editing the plugin platform: the plugins lib or routes, the plugin runner, or the Gateway | `plugin-platform` |
+| Editing webapp/src/lib/authz, a route's permission guard, or the route manifest | `rbac-authz` |
 | Investigating a red, skipped or xfailed test | `redamon-testing` |
 | Writing to the Neo4j graph or editing a graph_db mixin | `graph-db-writes` |
 
@@ -80,8 +89,10 @@ for build/run/test.
 
 ## PROJECT STRUCTURE
 
-Only the roots an agent needs to place a file. Each component root carries its
-own `AGENTS.md`.
+Only the roots an agent needs to place a file. `agentic/`, `recon/`,
+`recon_orchestrator/` and `webapp/` carry their own `AGENTS.md` (so do
+`scanners/capture_proxy/` and `scanners/supply_chain_scan/`); the other roots
+follow this file alone.
 
 ```
 agentic/              Python - the LangGraph agent (baked into redamon-agent image)
@@ -136,11 +147,26 @@ cd webapp && npm run test     # vitest run --no-file-parallelism
 cd webapp && npm run type-check && npm run lint
 ```
 
-Credentials for the local stack live in the repo-root `.env` (gitignored). To sign
-in to the UI in a browser, use `UI_LOGIN_USERNAME` / `UI_LOGIN_PASSWORD`. To call
-the MCP server, send `MCP_SERVER_TOKEN` as `Authorization: Bearer` to
-`http://localhost:3000/api/mcp-server` (the port is `WEBAPP_PORT` if changed).
-Read the values from `.env` when needed; never print them.
+## CREDENTIALS
+
+Never write a credential value into a tracked file (this one is public on GitHub)
+and never echo one: read it inline, into the command that needs it.
+
+- **Local stack**: repo-root `.env` (gitignored). For UI / browser e2e tests sign
+  in with `UI_LOGIN_USERNAME` / `UI_LOGIN_PASSWORD`. For the inbound MCP server
+  send `MCP_SERVER_TOKEN` as `Authorization: Bearer` to
+  `http://localhost:3000/api/mcp-server` (the port is `WEBAPP_PORT` if changed).
+- **GitHub (`gh`)**: the maintainer's `.env.local` (gitignored, may be absent)
+  holds fine-grained PATs: `GH_TOKEN_REDAMON` for `samugit83/redamon`,
+  `GH_TOKEN_REDAMON_PLUGINS` for `samugit83/redamon-plugins`. Its comments record
+  what each token was verified to allow; read them before a write.
+
+```bash
+curl -s -H "Authorization: Bearer $(grep -m1 '^MCP_SERVER_TOKEN=' .env | cut -d= -f2-)" \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' http://localhost:3000/api/mcp-server
+GH_TOKEN="$(grep -m1 '^GH_TOKEN_REDAMON=' .env.local | cut -d= -f2-)" gh pr list
+```
 
 ## QA CHECKLIST
 
@@ -174,3 +200,7 @@ Maintained by hand (not touched by `sync.sh`). One row per skill.
 | `mcp-server-tools` | Inbound MCP server tools: regenerate the wiki API reference, spec-accurate destructiveHint, runnable example calls | [SKILL.md](skills/mcp-server-tools/SKILL.md) |
 | `priority-board-triage` | Priority Board layers: nobody writes a score (combine_layers only), one layer per writer, never updated_at, legacy-tolerant readers | [SKILL.md](skills/priority-board-triage/SKILL.md) |
 | `plugin-platform` | Plugin platform: no plugin logic in the base, plugin services only via plugins_converge, overlay-only webapp wiring, every Gateway call re-authorized, plugins only propose | [SKILL.md](skills/plugin-platform/SKILL.md) |
+| `agent-in-the-loop` | Agent in the Loop (an external MCP client answers the agent's model calls): only inside its own run scope, never retried, refused on every session-less builder, a driver token holds read scopes only, a person picks the brain and answers every approval | [SKILL.md](skills/agent-in-the-loop/SKILL.md) |
+| `navigator` | AI Navigator, the read-only docs and project-data chat: every project read is a webapp callback re-authorized fresh, the person's own model only, no write tool, each tool declares its permissions, exact MCP scopes and level, nothing a chat calls takes a process-wide resource | [SKILL.md](skills/navigator/SKILL.md) |
+| `tradecraft-library` | Tradecraft, each account's library of knowledge sites: every page-store statement keyed by owner and resource, reads never write, page text always untrusted, a login only to its own host and its owner's runs, one catalog policy, model calls labelled and never retried, settings only in the generated spec | [SKILL.md](skills/tradecraft-library/SKILL.md) |
+| `rbac-authz` | Authorization: every check through lib/authz (the helper per case), the read views for non-owners, the Cypher allowlists, tenant vs actor in every hop, onAccessReduced on every access loss, audit inside auditedTransaction, a switch with its flags-off test, the route manifest | [SKILL.md](skills/rbac-authz/SKILL.md) |

@@ -82,7 +82,9 @@ from recon.helpers import (
     # Security checks
     run_security_checks,
 )
+from recon.helpers.security_checks import page_content_enabled
 from recon.helpers.isolated_result import TopLevelKeys
+from recon.helpers.target_admission import admission_context, admit_urls
 
 # Every top-level key run_vuln_scan writes; the security checks nest inside
 # vuln_scan. technology_cves exists only when the CVE lookup ran.
@@ -187,12 +189,9 @@ def _live_web_urls(recon_data: dict) -> list:
 
 def _nuclei_kill_container(container_name: str) -> None:
     """`docker kill` a named nuclei container. The daemon owns it, so killing the
-    docker CLI (process.terminate) would leave it running; mirror _run_baddns."""
-    try:
-        subprocess.run(["docker", "kill", container_name],
-                       capture_output=True, text=True, timeout=15, check=False)
-    except Exception as e:  # noqa: BLE001
-        print(f"[!][Nuclei] failed to kill {container_name}: {type(e).__name__}")
+    docker CLI (process.terminate) would leave it running. Never raises."""
+    from recon.helpers.docker_helpers import kill_container
+    kill_container(container_name)
 
 
 def _execute_nuclei_pass(cmd: list, output_file: str, label: str,
@@ -563,7 +562,7 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
         print(f"[*][Nuclei] Templates Available: ~{template_count}")
 
         # Extract targets
-        ips, hostnames, ip_to_hostnames = extract_targets_from_recon(recon_data)
+        ips, hostnames, ip_to_hostnames = extract_targets_from_recon(recon_data, settings)
 
         if not hostnames and not ips:
             # Not degraded: this run resolved no host at all, which every other
@@ -576,6 +575,26 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
     if run_nuclei:
         # Build target URLs using httpx/naabu data if available
         target_urls = build_target_urls(hostnames, ips, recon_data, scan_all_ips=NUCLEI_SCAN_ALL_IPS)
+        # The crawler's and httpx's URLs (build_target_urls sources 1-2) name
+        # whatever host those tools reached, a redirect or a link included, not
+        # only the gated DNS targets; Nuclei resolves each host itself.
+        target_urls, _ = admit_urls(settings, recon_data, target_urls, module="nuclei")
+        if not target_urls:
+            print("[-][Nuclei] No target URL is left after the Rules of Engagement and the "
+                  "target list - skipping Nuclei")
+            run_nuclei = False
+
+    if run_nuclei:
+        # IP mode keeps Nuclei's redirects on the host it was given (B-07).
+        nuclei_ip_mode = bool((recon_data.get("metadata") or {}).get("ip_mode") or settings.get("IP_MODE"))
+        # The target list is admitted, but a target's redirect is not: under
+        # RoE exclusions an admitted host's 302 into an excluded one would be
+        # followed by every template (R-2).
+        nuclei_roe_exclusions = bool(admission_context(settings, recon_data).excluded)
+        if nuclei_roe_exclusions and NUCLEI_FOLLOW_REDIRECTS:
+            print("[*][Nuclei] Redirects followed on the same host only: RoE exclusions are in force")
+        elif nuclei_roe_exclusions:
+            print("[*][Nuclei] Template redirects held (-disable-redirects): RoE exclusions are in force")
 
         # Initialize the per-scan AI context for the false-positive response
         # filter. Consumed by is_false_positive() in _execute_nuclei_pass().
@@ -628,6 +647,7 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
                 discovered_urls = resource_enum_data.get("discovered_urls", [])
                 # Filter for URLs with parameters
                 dast_urls = [url for url in discovered_urls if '?' in url and '=' in url]
+                dast_urls, _ = admit_urls(settings, recon_data, dast_urls, module="nuclei")
                 if dast_urls:
                     print(f"[*][Nuclei] Using {len(dast_urls)} URLs with parameters from resource_enum")
                 else:
@@ -690,8 +710,8 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
                 SECURITY_CHECK_KUBERNETES_API_EXPOSED, SECURITY_CHECK_SMTP_OPEN_RELAY,
                 SECURITY_CHECK_CSP_UNSAFE_INLINE, SECURITY_CHECK_INSECURE_FORM_ACTION,
                 SECURITY_CHECK_NO_RATE_LIMITING,
-            ] if v)
-            print(f"[*][Nuclei]   Active checks: {sec_checks_count}/27")
+            ] if v) + sum(page_content_enabled(settings).values())
+            print(f"[*][Nuclei]   Active checks: {sec_checks_count}/35")
             print(f"[*][Nuclei]   Timeout: {SECURITY_CHECK_TIMEOUT}s")
             print(f"[*][Nuclei]   Max workers: {SECURITY_CHECK_MAX_WORKERS}")
         print("=" * 70 + "\n")
@@ -813,6 +833,8 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
                     auth_headers=_nuclei_auth,
                     container_name=detection_container,
                     max_host_error=NUCLEI_MAX_HOST_ERROR,
+                    ip_mode=nuclei_ip_mode,
+                    roe_exclusions=nuclei_roe_exclusions,
                 )
                 d_findings, d_fps, d_duration, d_rc = _execute_nuclei_pass(
                     detection_cmd, detection_output_file, label="DETECTION",
@@ -846,6 +868,8 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
                     auth_headers=_nuclei_auth,
                     container_name=dast_container,
                     max_host_error=NUCLEI_MAX_HOST_ERROR,
+                    ip_mode=nuclei_ip_mode,
+                    roe_exclusions=nuclei_roe_exclusions,
                 )
                 b_findings, b_fps, b_duration, b_rc = _execute_nuclei_pass(
                     dast_cmd, dast_output_file, label="DAST",
@@ -1086,11 +1110,11 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
                 try:
                     Path(path_str).unlink(missing_ok=True)
                 except PermissionError:
-                    subprocess.run(
+                    from recon.helpers.docker_helpers import run_tool_container
+                    run_tool_container(
                         ["docker", "run", "--rm", "-v", f"{nuclei_temp_dir}:/cleanup",
                          "alpine", "rm", "-f", f"/cleanup/{Path(path_str).name}"],
-                        capture_output=True,
-                    )
+                        tool="nuclei-cleanup", timeout=60)
 
             # The directory is this run's alone, so whatever is left in it can go.
             shutil.rmtree(nuclei_temp_dir, ignore_errors=True)
@@ -1164,6 +1188,8 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
             "insecure_form_action": SECURITY_CHECK_INSECURE_FORM_ACTION,
             # Rate limiting checks
             "no_rate_limiting": SECURITY_CHECK_NO_RATE_LIMITING,
+            # Page Content: titles, Server headers and issuers already collected
+            **page_content_enabled(settings),
         }
 
         # Only run if at least one check is enabled

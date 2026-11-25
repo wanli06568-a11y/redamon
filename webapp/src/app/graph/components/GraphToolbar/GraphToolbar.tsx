@@ -8,7 +8,10 @@ import { PartialReconBadges } from '@/components/PartialReconBadges'
 import { VersionSwitch } from '../VersionSwitch'
 import { ScanStatusWarning } from '@/components/scans/ScanStatusWarning'
 import { GVM_NOT_INSTALLED } from '@/components/scans/scanErrors'
+import { useRefusal } from '@/hooks/useRefusal'
 import type { ScanVersionSummary } from '../../hooks/useScanVersions'
+import { emergencyPauseTitle, type EmergencyStopScope } from './emergencyStopScope'
+import { tunnelDisplay } from '@/lib/tunnelDisplay'
 import styles from './GraphToolbar.module.css'
 
 interface GraphToolbarProps {
@@ -85,9 +88,16 @@ interface GraphToolbarProps {
   // Emergency Pause All
   onEmergencyPauseAll?: () => void
   isAnyPipelineRunning?: boolean
+  /** The viewer's own Kali sandbox runs, or a session or handler of theirs is listed: enables PAUSE ALL with no scan or chat. */
+  isKaliActive?: boolean
   isEmergencyPausing?: boolean
+  /** Whose agent runs a press stops, as the emergency-stop route answered; unknown until it does. */
+  emergencyStopScope?: EmergencyStopScope
   // Tunnel status (displayed next to Pause All)
-  tunnelStatus?: { ngrok?: { active: boolean; host?: string; port?: number }; chisel?: { active: boolean; host?: string; port?: number; srvPort?: number } }
+  tunnelStatus?: {
+    ngrok?: { active: boolean; status?: string; host?: string; port?: number }
+    chisel?: { active: boolean; status?: string; host?: string; port?: number; srvPort?: number }
+  }
   // Scan Timeline (version switch)
   scanVersions?: ScanVersionSummary[]
   selectedVersionId?: string | null
@@ -172,7 +182,9 @@ export function GraphToolbar({
   // Emergency Pause All
   onEmergencyPauseAll,
   isAnyPipelineRunning = false,
+  isKaliActive = false,
   isEmergencyPausing = false,
+  emergencyStopScope,
   tunnelStatus,
   // Scan Timeline (version switch)
   scanVersions = [],
@@ -185,6 +197,10 @@ export function GraphToolbar({
   agentActiveCount = 0,
   agentConversations = [],
 }: GraphToolbarProps) {
+  // The person's own tunnels as their `status` says: "Tunnel active" only once one forwards.
+  const tunnelBadges = (['ngrok', 'chisel'] as const)
+    .map(provider => ({ provider, display: tunnelDisplay(tunnelStatus?.[provider]), info: tunnelStatus?.[provider] }))
+    .filter(b => b.display.state !== 'off')
   const isReconBusy = reconStatus === 'running' || reconStatus === 'starting' || reconStatus === 'pausing'
   const isReconStopping = reconStatus === 'stopping'
   const isReconPausing = reconStatus === 'pausing'
@@ -206,6 +222,10 @@ export function GraphToolbar({
   const isTrufflehogBusy = isTrufflehogRunning
   const isTrufflehogActive = isTrufflehogRunning
   const hasActivePartialRecons = activePartialRecons.length > 0
+  // What the start, resume, pause and stop routes ask (route manifest): refused, the button says why,
+  // in the words of the refusal (a read share's level, or the missing permission).
+  const reconRefusal = useRefusal('recon:scan', projectId)
+  const gvmRefusal = useRefusal('scan:gvm', projectId)
 
   // Agent status derived values
   const runningAgent = agentConversations.find(c => c.agentRunning)
@@ -279,8 +299,8 @@ export function GraphToolbar({
       <button
         className={`${styles.emergencyPauseButton} ${isEmergencyPausing ? styles.emergencyPauseButtonActive : ''}`}
         onClick={onEmergencyPauseAll}
-        disabled={!isAnyPipelineRunning && !isEmergencyPausing}
-        title="EMERGENCY PAUSE - Freeze all running containers immediately. Use if scanning or exploiting unwanted targets."
+        disabled={!isAnyPipelineRunning && !isKaliActive && !isEmergencyPausing}
+        title={emergencyPauseTitle(emergencyStopScope)}
       >
         {isEmergencyPausing ? (
           <Loader2 size={14} className={styles.spinner} />
@@ -290,20 +310,21 @@ export function GraphToolbar({
         <span>{isEmergencyPausing ? 'PAUSING...' : 'PAUSE ALL'}</span>
       </button>
 
-      {(tunnelStatus?.ngrok?.active || tunnelStatus?.chisel?.active) && (
+      {tunnelBadges.length > 0 && (
         <div className={styles.tunnelBadges}>
-          {tunnelStatus.ngrok?.active && (
-            <span className={styles.tunnelBadge} title={`Tunnel active: ${tunnelStatus.ngrok.host}:${tunnelStatus.ngrok.port}`}>
+          {tunnelBadges.map(({ provider, display, info }) => (
+            <span
+              key={provider}
+              className={`${styles.tunnelBadge} ${display.state === 'connecting' ? styles.tunnelBadgeConnecting : display.state === 'error' ? styles.tunnelBadgeFailed : ''}`}
+              title={display.state === 'on'
+                ? `Tunnel active: ${info?.host}:${info?.port}`
+                : display.state === 'connecting' ? 'Tunnel connecting' : `Tunnel failed: ${display.state === 'error' ? display.reason : ''}`}
+              data-testid={`tunnel-badge-${provider}`}
+            >
               <span className={styles.tunnelDot} />
-              ngrok
+              {provider}{display.state === 'connecting' ? ' (connecting)' : display.state === 'error' ? ' (failed)' : ''}
             </span>
-          )}
-          {tunnelStatus.chisel?.active && (
-            <span className={styles.tunnelBadge} title={`Tunnel active: ${tunnelStatus.chisel.host}:${tunnelStatus.chisel.port}`}>
-              <span className={styles.tunnelDot} />
-              chisel
-            </span>
-          )}
+          ))}
         </div>
       )}
 
@@ -317,8 +338,8 @@ export function GraphToolbar({
               <button
                 className={`${styles.reconButton} ${isReconActive ? styles.reconButtonActive : ''}`}
                 onClick={isReconPaused ? onResumeRecon : onStartRecon}
-                disabled={isReconRunning || hasActivePartialRecons || viewingPastVersion || isActivatingVersion}
-                title={viewingPastVersion ? 'You are viewing a saved version -- switch back to the active version to scan' : isActivatingVersion ? 'A version activation is in progress' : hasActivePartialRecons ? 'Partial recon is running -- stop it first' : isReconStopping ? 'Stopping...' : isReconRunning ? 'Recon in progress...' : isReconPaused ? 'Resume Recon' : 'Start Reconnaissance'}
+                disabled={!!reconRefusal || isReconRunning || hasActivePartialRecons || viewingPastVersion || isActivatingVersion}
+                title={reconRefusal ? reconRefusal.text : viewingPastVersion ? 'You are viewing a saved version -- switch back to the active version to scan' : isActivatingVersion ? 'A version activation is in progress' : hasActivePartialRecons ? 'Partial recon is running -- stop it first' : isReconStopping ? 'Stopping...' : isReconRunning ? 'Recon in progress...' : isReconPaused ? 'Resume Recon' : 'Start Reconnaissance'}
               >
                 {isReconRunning ? (
                   <Loader2 size={14} className={styles.spinner} />
@@ -332,8 +353,8 @@ export function GraphToolbar({
                 <button
                   className={styles.pauseButton}
                   onClick={onPauseRecon}
-                  disabled={isReconPausing}
-                  title={isReconPausing ? 'Pausing...' : 'Pause Recon'}
+                  disabled={!!reconRefusal || isReconPausing}
+                  title={reconRefusal ? reconRefusal.text : isReconPausing ? 'Pausing...' : 'Pause Recon'}
                 >
                   {isReconPausing ? <Loader2 size={14} className={styles.spinner} /> : <Pause size={14} />}
                 </button>
@@ -343,8 +364,8 @@ export function GraphToolbar({
                 <button
                   className={styles.stopButton}
                   onClick={onStopRecon}
-                  disabled={isReconStopping}
-                  title="Stop Recon"
+                  disabled={!!reconRefusal || isReconStopping}
+                  title={reconRefusal ? reconRefusal.text : 'Stop Recon'}
                 >
                   <Square size={14} />
                 </button>
@@ -385,9 +406,11 @@ export function GraphToolbar({
               <button
                 className={`${styles.gvmButton} ${isGvmActive ? styles.gvmButtonActive : ''}`}
                 onClick={isGvmPaused ? onResumeGvm : onStartGvm}
-                disabled={!gvmAvailable || isGvmRunning || (!hasReconData && !isGvmPaused) || (stealthMode && !isGvmPaused) || viewingPastVersion || isActivatingVersion}
+                disabled={!!gvmRefusal || !gvmAvailable || isGvmRunning || (!hasReconData && !isGvmPaused) || (stealthMode && !isGvmPaused) || viewingPastVersion || isActivatingVersion}
                 title={
-                  viewingPastVersion
+                  gvmRefusal
+                    ? gvmRefusal.text
+                    : viewingPastVersion
                     ? 'Viewing a saved version - switch back to the active version to scan'
                     : isActivatingVersion
                     ? 'A version activation is in progress'
@@ -418,8 +441,8 @@ export function GraphToolbar({
                 <button
                   className={styles.pauseButton}
                   onClick={onPauseGvm}
-                  disabled={isGvmPausing}
-                  title={isGvmPausing ? 'Pausing...' : 'Pause GVM Scan'}
+                  disabled={!!gvmRefusal || isGvmPausing}
+                  title={gvmRefusal ? gvmRefusal.text : isGvmPausing ? 'Pausing...' : 'Pause GVM Scan'}
                 >
                   {isGvmPausing ? <Loader2 size={14} className={styles.spinner} /> : <Pause size={14} />}
                 </button>
@@ -429,8 +452,8 @@ export function GraphToolbar({
                 <button
                   className={styles.stopButton}
                   onClick={onStopGvm}
-                  disabled={isGvmStopping}
-                  title="Stop GVM Scan"
+                  disabled={!!gvmRefusal || isGvmStopping}
+                  title={gvmRefusal ? gvmRefusal.text : 'Stop GVM Scan'}
                 >
                   <Square size={14} />
                 </button>

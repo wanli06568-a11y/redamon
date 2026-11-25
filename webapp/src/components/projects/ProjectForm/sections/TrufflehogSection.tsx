@@ -5,6 +5,7 @@ import { ChevronDown, Plus, Search, Trash2, AlertTriangle, List, X, Check } from
 import { Toggle, WikiInfoButton } from '@/components/ui'
 import type { Project } from '@prisma/client'
 import styles from '../ProjectForm.module.css'
+import { numericDefault } from '../formDefaults'
 import Link from 'next/link'
 import { SETTINGS_KEYS_HREF } from '@/lib/settingsLinks'
 import { CredentialShortcut } from '@/components/settings/CredentialShortcut'
@@ -496,9 +497,14 @@ export function TrufflehogSection({ data, updateField, projectId, mode = 'edit',
                 min={0}
                 max={50}
                 value={Number(get(data, 'trufflehogMaxDecodeDepth') ?? 5)}
-                onChange={(e) => setField(
-                  updateField, 'trufflehogMaxDecodeDepth', parseInt(e.target.value) || 0
-                )}
+                onChange={(e) => {
+                  // Not `||`: a typed 0 is a real depth (decode nothing).
+                  const n = parseInt(e.target.value, 10)
+                  setField(
+                    updateField, 'trufflehogMaxDecodeDepth',
+                    Number.isNaN(n) ? numericDefault('trufflehogMaxDecodeDepth') : n
+                  )
+                }}
               />
               <span className={styles.fieldHint}>
                 How many layers of base64 and friends to unwrap.
@@ -726,9 +732,8 @@ function ProfileEditor({
   keys: CredentialKeysApi
 }) {
   const src = TRUFFLEHOG_SOURCES[profile.source]
-  const [config, setConfig] = useState<Record<string, unknown>>(profile.config ?? {})
-
-  // Keyed on the profile IDENTITY, not on `profile.config`.
+  // The card's state follows the profile IDENTITY (the parent keys it on
+  // `profile.id`), never `profile.config`.
   //
   // The card owns the operator's in-progress edits, and the parent already
   // mirrors every save back into its own list, so there is nothing to pull in
@@ -741,7 +746,7 @@ function ProfileEditor({
   // `{"groupIds":[...]}` then `{"excludeRepos":[...]}`, losing the target.
   // On gitlab that is invisible, because a profile with no target is still
   // valid and means "scan every project this token can reach".
-  useEffect(() => { setConfig(profile.config ?? {}) }, [profile.id])
+  const [config, setConfig] = useState<Record<string, unknown>>(profile.config ?? {})
 
   if (!src) return null
 

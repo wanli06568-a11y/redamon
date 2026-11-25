@@ -4,7 +4,9 @@ RedAmon can expose itself to **external AI agents** over the Model Context
 Protocol. A customer's own agent, an MCP-capable client, or a scripted pipeline
 connects in, authenticates as **one RedAmon user**, and can do three things
 scoped to that user's own projects: start a full recon pipeline, change a narrow
-set of recon tuning settings, and query the attack-surface graph.
+set of recon tuning settings, and query the attack-surface graph. A token that
+opts in also reads the projects other people shared with its user (see "Shared
+projects reach a token only when it opts in").
 
 > **Two MCP features, opposite directions.** Do not confuse them.
 >
@@ -58,6 +60,9 @@ set of recon tuning settings, and query the attack-surface graph.
 | `queue_recon` | Queue a full recon for when the host has room. | `recon:queue` |
 | `cancel_queued_scan` | Cancel a queued job, reading the update count so a lost race is not reported as success. | `recon:queue` |
 | `get_scan_status` | The other six scanners' state, masked exactly as `get_recon_status` is. | `recon:read` |
+| `loop_wait_step` | Agent in the Loop (§9): long-poll for the next step of the user's chat runs, or their status. | `agent:loop` |
+| `loop_get_step` | A page of a step the caller holds, or the whole step again (`full`). | `agent:loop` |
+| `loop_submit_step` | Answer a step (or decline it). RedAmon still applies every gate. | `agent:loop` |
 | `set_finding_verdict` | Record a durable decision (Real raises the score, False positive, Reset of an MCP decision), rescored in the same transaction. Never a decision made in the app (`decided_in_app`, absent channel = app); refused on a muted finding, during an activation, and whenever the agent cannot acknowledge `layered_publish` (an older agent image enforces neither `decided_in_app` nor publish-time honouring). | `triage:write` |
 | `get_finding_triage` | One finding's final score and the three layers behind it (rules, review, decision), detector, group, proof, run. Review text only with `includeQuotes`. | `triage:read` |
 | `get_finding_evidence` | The normalised, secret-redacted evidence bundle the built-in reviewer reads, its `evidenceHash`, reviewability and the review contract. | `triage:read` |
@@ -68,7 +73,7 @@ set of recon tuning settings, and query the attack-surface graph.
 | `mute_findings` | Mute 1-5000 findings with a reason. Never a proven or kept-visible one, never over an existing mute; no cap on a token's total; stamped `muted_channel=mcp` + token prefix. | `triage:mute` |
 | `unmute_findings` | Unmute 1-5000 findings from the muted list, writing the Mute Rules exemption FIRST. A rule's mute only with `includeRuleMutes`, never during a recon scan. | `triage:mute` |
 | `search_muted_findings` | Page every muted finding with the Muted Nodes filters (who muted, rule, token, text), with exact facets. The only source of a muted finding's id. | `triage:read` |
-| `update_project_scope` | Change an existing project's eight target LISTS (batch hosts, GitHub org/repos, GVM strategy, supply-chain org/repo/ref/scope). Guardrail on every listed host, scan root and registrable domain, and the refusal names the host; a third-party widening (a host the old list did not admit) needs an authorization record. | `project:rescope` (+ `engagement:authorize` to pass `authorization`) |
+| `update_project_scope` | Change an existing project's target LISTS (batch hosts, GitHub org/repos, GVM strategy, supply-chain org/repo/ref/scope, and an IP project's hostname policy: `ipHostnameMode`, its include/exclude filters, passive expansion, the scan_all confirmation and the two caps). Guardrail on every listed host, scan root, registrable domain and hostname include entry, and the refusal names the host; a third-party widening (a host the old list did not admit, a hostname policy that scans more) needs an authorization record, and `scan_all` is refused on a third-party engagement outright. | `project:rescope` (+ `engagement:authorize` to pass `authorization`) |
 
 **Deliberately not exposed:** the agent chat, partial recon, project
 delete/import, secrets and LLM keys, re-pointing an existing project's target
@@ -105,8 +110,8 @@ it not to use the one tool it has. A short `NOTE FOR MCP CALLERS` after the
 catalogue says so, and names the tools the advice steered it away from.
 
 Served by the agent's `GET /kali/toolbox` (`require_master_internal_auth`). It
-never calls the kali-sandbox, holds no `MCP_AUTH_TOKEN`, and takes no
-`projectId`, so it answers even when the sandbox is down.
+never calls a sandbox, holds no sandbox token, and takes no `projectId`, so it
+answers even when no sandbox is running.
 
 ### 1.1 `kali_exec` IS `kali_shell`
 
@@ -168,13 +173,58 @@ promising a check.
   sandbox's 300s cap reports `status=failed` with the reason - never a clean
   exit 0.
 
+### 1.2 Whose sandbox, and one that is starting
+
+`kali_exec` runs in the Kali sandbox of the **token's owner**: the webapp sends
+the owner's user id with the command (`user_id` on `POST /kali/exec`,
+`webapp/src/lib/mcp/kaliClient.ts`), and the agent runs it in that person's own
+sandbox, never in another person's (a request naming nobody is refused, 400
+`invalid_user_id`; `agentic/api.py` `kali_exec`). Each person's sandbox is a
+container of its own, started on first need ([README.KALI_SANDBOX.md](README.KALI_SANDBOX.md)).
+
+- **Starting.** When the owner's sandbox is not running, the job is created at
+  once with `status: "starting"`: the command runs as soon as the sandbox is
+  ready (seconds; a first Metasploit command about 20 s more). Poll
+  `kali_output` with the `jobId`; do not send the command again.
+- **A sandbox that cannot be used** fails the job with an `errorCode`, and the
+  tool result carries a note on what to do (`SANDBOX_NOTES` in
+  `webapp/src/lib/mcp/kaliTools.ts`):
+
+  | `errorCode` | Meaning | What to do |
+  | --- | --- | --- |
+  | `ram` | the instance's memory is in use by scans and other sandboxes | retry in minutes |
+  | `hard` | the instance's limit on running sandboxes (`KALI_SANDBOX_MAX_CONCURRENT`) is reached | retry once another sandbox has stopped |
+  | `sandbox_refused` | the token's owner may not use the Kali sandbox on this project | retrying will not help |
+  | `sandbox_error` | the sandbox could not start | retry once, then tell a person |
+  | `sandbox_stopped` | the sandbox stopped while the command ran | the output is incomplete; run it again if needed |
+
+- **Files.** `/tmp` keeps what a command wrote between calls while the sandbox
+  runs. A sandbox left unused stops (after 20 minutes by default) and starts
+  again with an empty `/tmp`.
+
+**A token's project limits do not narrow the sandbox.** A token minted with
+"Include projects shared with me" off, or limited to a list of shared projects,
+reaches only those projects with its tools, `kali_exec` included. The command
+itself runs in the owner's sandbox, which mounts every project that person may
+run the agent on: their own projects plus every project shared with them for
+"Use AI agent" or "Exploitation & shells". A shell started through a token
+limited to the owner's own projects can therefore still read and write a shared
+project's folder under `/workspace`. This is an accepted residual; weigh it
+when granting `kali:exec`.
+
 ## 2. Turning it on
 
-It is **off by default**. A new authenticated inbound surface must be switched on
-deliberately, never inherited by upgrading.
+It is **on by default** for a local install, so the MCP tools and Agent in the
+Loop work out of the box: nothing answers until a person mints a token.
+`./redamon.sh install` writes `MCP_SERVER_ENABLED=true`, and `./redamon.sh update`
+turns an existing `MCP_SERVER_ENABLED=false` (written by earlier releases) on
+**once**, recording it with `MCP_AND_LOOP_DEFAULT_ON_APPLIED=1`; a `false` set after
+that is kept. A single-host deploy (`deploy.sh` marks its `.env` with `REDAMON_SINGLE_HOST_DEPLOY=true`;
+`MCP_ALLOWED_ORIGIN` covers servers deployed before that mark)
+keeps its own default, **off**, and `redamon.sh` never turns it on there.
 
 ```bash
-# 1. In .env (redamon.sh writes the switch for you on install)
+# 1. In .env (redamon.sh writes the switch for you, on)
 MCP_SERVER_ENABLED=true
 
 # 2. Apply. The webapp has NO env_file, so this variable is read from the
@@ -211,6 +261,8 @@ and a value set only in `.env` would be silently inert.
 | `MCP_RATE_COMPARE_WINDOW_MS` | `300000` | That window (5 minutes). |
 | `MCP_DISABLED_TOOLS` | (empty) | Comma-separated tool names to withdraw. They disappear from `tools/list` rather than refusing, so a client never plans around them. The per-tool alternative to taking the whole surface down; a name matching no tool is ignored. |
 | `MCP_LLM_DAILY_BUDGET` | `200` | NL queries per token per day (they spend the owner's LLM key). |
+| `AGENT_IN_THE_LOOP_ENABLED` | `true` | Agent in the Loop (§9). Written into `.env` by `redamon.sh` like `MCP_SERVER_ENABLED`, and on by default on a deploy too (inert there until the MCP server is on). Read by BOTH the webapp and the agent; off, the three `loop_*` tools are withdrawn from `tools/list` and the `loop/mcp` model is offered nowhere. Inert unless `MCP_SERVER_ENABLED` is on too. |
+| `MCP_RATE_LOOP_PER_MIN` | `120` | `loop_*` calls per token per minute. One step costs two to four calls. |
 
 > **The generated API reference describes a build, not a deployment.** It is
 > rendered from the server's own `tools/list` with no tool withdrawn, so a
@@ -239,6 +291,12 @@ Agent-side bounds (the agent **does** have an `env_file`, so `.env` reaches it):
   discarding the current graph.
 - **An Agent Profile picks the starting permission set** (§3.1). It is a label
   and a suggestion, never an authorization input.
+- **With `RBAC_PERMISSIONS_ENABLED` on, you tick only what you may do yourself**
+  (§6, "Your own permissions cap every token"): a scope whose RedAmon permission
+  you lack is shown disabled, tagged "limited by your permissions" with the
+  permission it needs, and the mint refuses it before asking for your password.
+  Minting at all needs `self:mcp_tokens` (gone for everyone while
+  `MCP_SERVER_ENABLED` is off).
 - **`triage:write` is the verdict write**, and a verdict cannot be undone from
   this surface except by another verdict. It writes
   `triage_source = 'human'` deliberately: a third provenance value would make
@@ -428,7 +486,14 @@ commit otherwise, which is what makes "the pack covers the whole surface" a
 guarantee rather than an intention.
 
 Output is deterministic: no dates, and the version stamp is injected, so the
-same `(profile, scopes, serverUrl, style, layout)` renders byte-identical bytes.
+same `(profile, scopes, serverUrl, style, layout, client)` renders byte-identical bytes.
+
+`client` (`claude_code`, the default, or `codex`) matters only when the token holds
+`agent:loop`: the pack then adds the Agent in the Loop skill
+([`loopSkill.ts`](../../webapp/src/lib/mcp/loopSkill.ts)) with that client's
+frontmatter and connection template (`.mcp.json` and `.claude/settings.json`, or a
+`config.toml` block). The route answers `409 loop_disabled` for such a pack while the
+switch is off.
 
 **Nothing user-specific may enter the output** - no token, no project name, no
 target, no rules-of-engagement text - because a `SKILL.md` gets committed into a
@@ -541,20 +606,105 @@ tokens. Every project-scoped tool calls an ownership check first, and a project
 that does not exist and one owned by someone else give the **same** answer, so a
 token holder cannot enumerate other users' project ids.
 
-That check deliberately does **not** honour `ACCESS_ENFORCE`. The shared
-browser-facing guard degrades an ownership violation to a logged warning when
-`ACCESS_ENFORCE=0`; on a credentialed, internet-reachable surface that would be a
-cross-tenant data breach toggled by an environment variable.
+That check takes the token's user id, never a browser session or the act-as
+cookie. The browser-side *writers* that produce some of the rows those reads
+return - saved graph views, remediations, queued jobs - answer 404 for another
+user's project too: the shared browser guard has no log-only mode
+(`ACCESS_ENFORCE` is ignored), so a different user cannot plant a row in this
+project for a token to execute later through `run_graph_view`.
 
-**`ACCESS_ENFORCE=0` and `MCP_SERVER_ENABLED=true` are not a supported
-combination**, and this is a known, accepted asymmetry rather than a fix
-pending. The hard check above covers the READ side. The browser-side *writers*
-that produce some of the rows those reads return - saved graph views,
-remediations, queued jobs - authorise with the shared guard, which in that mode
-degrades to log-and-allow. The sharpest case is a saved graph view: a different
-user could plant a row in this project and an MCP token would later execute it
-through `run_graph_view`. The guarantee on the read side cannot be stronger than
-the write that created the row.
+### Your own permissions cap every token
+
+A token is a machine acting for one person, so it never does more than that
+person could. With `RBAC_PERMISSIONS_ENABLED` on (identity switch on too), each
+scope maps onto the RedAmon permissions whose registry entry names it
+(`webapp/src/lib/mcp/scopePermissions.ts`; `recon:read` needs `recon:read` and
+`graph:read`, `kali:exec` needs `agent:kali_exec`, and so on), and a scope needs
+ALL of them; a scope no permission maps to is never usable.
+
+- **Mint and widen.** A scope the owner cannot use is refused with 403
+  `{error, code: 'forbidden', permission, scope}`, read fresh (a credential is
+  being granted), after the body checks and before the password, so it spends
+  no step-up attempt. A widening edit asks only about the scopes it adds;
+  narrowing and revoking are never refused.
+- **Every call.** `resolveMcpToken` keeps only the minted scopes the owner can
+  use now (`usableScopes`): a set change, a deny override, an instance cap or a
+  disabled account stops the token's next call, within the authorization cache
+  bound, with the usual "This token is missing the required scope" error, and
+  the scope comes back with the permission. The token row is never rewritten.
+  If the owner's permissions cannot be read the call is refused (JSON-RPC
+  -32603 / HTTP 500) and the webapp logs `[rbac] mcp_scope_cap_failed`; it never
+  falls back to the minted scopes.
+- **The token screen.** `GET /api/users/[id]/mcp-tokens` adds
+  `ungrantableScopes` (scope -> the permissions it lacks) with the switch on;
+  the scope checklist, the Agent Profile ticks and the onboarding pack skip
+  those scopes.
+- **No act-as.** A token's owner's own permissions decide, never an admin's
+  who acts as them; minting stays self-only.
+
+With the switch off nothing is read and the minted scopes are the usable ones,
+as before.
+
+### Shared projects reach a token only when it opts in
+
+With project sharing in force (`RBAC_SHARING_ENABLED` and Root's
+`sharingPolicy.enabled`), `McpAccessToken.includeSharedProjects` and
+`projectAllowlist` decide whether a token also reaches the projects shared with
+its user (step 4.10, SH-42). Every existing token keeps both at their defaults
+(off, empty) and reaches only its owner's projects.
+
+- **The check.** `mcpProjectAccess(token, projectId, needed)` / `assertMcpProjectAccess`
+  (`webapp/src/lib/mcpAuth.ts`) ask `projectAccess()` for the token's user. The
+  owner reaches every level. Anyone else's project is admitted only through a
+  live share (`via: 'share'`; oversight and break-glass never reach a token),
+  only when the token opted in, and only when its allowlist is empty or names
+  the project. Then the share must meet the tool's level: `R` for the read
+  tools, `R*` for raw Cypher (`query_graph` with `cypher`) and `run_graph_view`
+  (an arbitrary answer can carry attack-chain step content, which is raw data),
+  and for the write tools the level of the permission behind them, as the app's
+  route asks it (step 5.2, with write sharing in force): `W` for
+  `update_recon_settings`, `apply_recon_preset`, `set_finding_verdict`,
+  `submit_finding_review`, `mute_findings` and `unmute_findings`; `W+S` (Run
+  scans) for `start_recon`, `stop_recon`, `queue_recon` and `cancel_queued_scan`;
+  `M` (Manage) for `update_project_scope` and `list_engagement_authorizations`;
+  `W+A` (Use AI agent) for `start_triage_run` / `stop_triage_run` (the run reads
+  the owner's graph and names the token's user as its person, `actor_user_id`,
+  whom the webapp checks again and records as spending the owner's model, step
+  5.10); `W+X` (Exploitation & shells) for `kali_exec`, `kali_output` and
+  `kali_cancel` (with the `kali:exec` scope, which needs `agent:kali_exec`, and
+  the project's own sandbox opt-in; the command runs in the collaborator's own
+  sandbox, never the owner's, §1.2). The owner's alone:
+  `attach_engagement_authorization` (and `update_project_scope`'s
+  `authorization`) and capturing a project into a preset. A collaborator's settings, preset and scope changes are
+  judged key by key as the project save judges them (step 5.1b). A level
+  shortfall answers its own message naming the toggle the share lacks
+  (`McpLevelDenied`, audited `level_denied`); a project the token does not reach
+  is still `Project not found`. A revoked or expired share fails the next call
+  (nothing is cached).
+- **The tenant.** Every graph, finding, mute and triage read passes the
+  project's owner (the check's `userId`) to the agent, never the token's user,
+  and the result check holds the rows to the owner.
+- **What a reader does not get.** `query_graph` with `question` is refused (it
+  spends the owner's provider key: the browser's `agent:assistants`, `W+A`);
+  `get_recon_settings` drops the `share: secret` columns (the custom header
+  lists); `preflight_scope_check` withholds the authorization record
+  (`authorizationWithheld: true`; `engagement.hasAuthorization` still says one
+  exists); `list_engagement_authorizations` needs Manage, as the app's list asks
+  `M`.
+- **`list_projects`.** Owned projects, plus the live shares when the token
+  opted in (narrowed by the allowlist), each row with `myAccess` while the
+  sharing switch is on.
+- **Agent in the Loop.** The project list a driver sends the agent is the
+  projects where its user may use the loop (step 5.10): owned ones, and with the
+  opt-in (narrowed by the allowlist) the shared ones where `agent:loop`'s `W+A`
+  holds. The broker serves only the steps of runs that user started, so on a
+  shared project a driver never claims the owner's or another collaborator's
+  steps; approvals stay a person's in the app.
+- **Mint and edit.** The token screen offers **Include projects shared with me**
+  and the shared projects to limit it to, only while `/api/auth/me` reports
+  sharing in force. Opting in, emptying the allowlist or naming another project
+  is a widening (the mint's password, self-only); opting out or naming fewer
+  narrows. With the switch off the routes neither read nor list the two fields.
 
 ### The route is bearer-only
 
@@ -595,9 +745,9 @@ may write:
 
 | Disposition | Count | What it means |
 | --- | --- | --- |
-| `settable` | 673 | write at any time through `update_recon_settings` |
-| `create_only` | 19 | the engagement scope: written once by `create_project`, refused by name afterwards |
-| `never` | 49 | not a pipeline parameter at all; refused with its class. 20 of these are the engagement RECORD (`engagement-record`); the record's uploaded RoE document and its parse are 5 more, `upload-managed` |
+| `settable` | 703 | write at any time through `update_recon_settings` |
+| `create_only` | 26 | the engagement scope: written once by `create_project`, refused by name by `update_recon_settings`; the 15 marked `rescope: true` (the target lists, below) move only through `update_project_scope` |
+| `never` | 53 | not a pipeline parameter at all; refused with its class. 20 of these are the engagement RECORD (`engagement-record`); the record's uploaded RoE document and its parse are 5 more, `upload-managed` |
 
 There used to be a fourth, `tighten_only`, holding the Rules of Engagement under
 a write-time direction rule. It is deleted rather than migrated. The rule bought
@@ -605,13 +755,15 @@ the appearance of a guarantee and not the guarantee: five of the fields it
 covered - the whole time window - accepted a WIDENING while reporting a
 tightening, because `narrow` has no machine-checkable direction.
 
-What replaced it is that the engagement splits in two. Its 15 LIMITS - the
+What replaced it is that the engagement splits in two. Its 14 LIMITS - the
 rate ceiling, the never-touch hosts, the scanning window, the agent's denylists -
-are ordinary `settable` fields in the `engagement_limits` group, reachable from
+are ordinary `settable` fields in the `engagement_limits` group (whose 15th
+field, `roeEnabled`, is derived from them and never written: `deny_reason: derived`), reachable from
 the project form and from `update_recon_settings` alike, in either direction.
 What makes them safe is that every one is ENFORCED at scan start whatever the
-setting says. Its 24 RECORD columns - the client, the contacts, the dates,
-the uploaded document - are `never`, with `deny_reason: engagement-record`: a
+setting says. Its 25 RECORD columns - the client, the contacts, the dates,
+the uploaded document - are `never`, with `deny_reason: engagement-record` (20)
+or `upload-managed` (the document and its parse, 5): a
 person writes them, a model reads them, nothing enforces them, and they carry a
 third party's personal data.
 
@@ -633,9 +785,8 @@ project, never with a new value on an old one. Unknown keys reject the **whole
 call by name**, never silently.
 
 **What replaced each deny class.** A rate above the engagement ceiling is
-rewritten to the ceiling at scan start. A container image outside the shipped
-set is pinned back to the default with a `[guardrail]` line — the precedent
-`sanitize_image_settings()` already set. A custom header may not carry CR, LF,
+rewritten to the ceiling at scan start. A container image is not a setting at
+all: every tool runs the image RedAmon ships. A custom header may not carry CR, LF,
 `Host`, `Authorization`, `Cookie` or `Proxy-*`, each of which would change where
 a request goes rather than annotate it. A wordlist or template path must resolve
 inside this project's own directories, checked at the write AND again at
@@ -671,7 +822,7 @@ server's tools. Assume an instruction embedded in a page title reaches the model
 | Loosen the engagement to make room | Nothing REFUSES it, and that is deliberate: a write-time direction rule covered five fields it could not actually check. What stops it mattering is that the limits are applied at scan start regardless, the change is audited with a before and an after, and `preflight_scope_check` reports the RESOLVED configuration rather than the written one. A queued job whose limits changed goes to `needs_review` instead of dispatching. |
 | Disable the engagement limits wholesale | There is no flag to write. `roeEnabled` is derived from whether any limit is SET, so removing a limit means removing it visibly rather than flipping one boolean and leaving every field displaying its old value. |
 | Point a scan tool at a local file | A wordlist or template path must resolve inside this project's own directories, checked at the write and again at settings load. |
-| Make the scan run an attacker's container | Every `*DockerImage` field is a closed list of the shipped images and an out-of-set value is REFUSED at the write. It used to be accepted and pinned back at scan start, which contained the danger but not the dishonesty: `get_recon_settings` echoed an image the scan would never run. |
+| Make the scan run an attacker's container | No container image is a setting: there is no column, form field, preset key or write for one, so a call that names one is refused as an unknown setting, and the loader pins every `*_DOCKER_IMAGE` key to the image RedAmon ships. |
 | Reconfigure a job already in the queue | The C-4 fingerprint covers every field that steers where or how hard a job scans, including every engagement limit and the DERIVED answer to whether they are live, so the job goes to `needs_review` instead of dispatching. |
 | Exfiltrate another tenant's data | Ownership check + `scope_query` + result post-validation. |
 | Exfiltrate secrets | No tool returns a stored credential. `query_graph` DOES return target-found secrets unredacted (`Secret.matched_text`, nuclei `extracted_results`) to any `recon:read` token: a known, pre-existing exposure. `get_finding_evidence` redacts secret shapes to their first four characters. |
@@ -720,17 +871,25 @@ badge. The unversioned digests written before (over the field set before and
 after `mcpKaliExecEnabled` and `updateGraphDb` left presets) are still accepted:
 that is the backfill, with no migration step to run.
 
-**Rescope.** `update_project_scope` reopens eight `create_only` fields, the
-registry's `rescope: true`, which are the target lists the project form already
-lets a person edit after creation. The target domain, the address list, the
-targeting mode, ownership verification and the target guardrail stay refused
-whatever the token holds.
+**Rescope.** `update_project_scope` reopens the `create_only` fields the
+registry marks `rescope: true`, which are the target lists the project form
+already lets a person edit after creation: a batch project's host list, the
+other scanners' targets (GitHub, GVM, supply chain) and an IP project's hostname
+policy (`ipHostname*`: the mode, the include/exclude filters, passive expansion,
+the scan_all confirmation and the two caps). The target domain, the address
+list, the targeting mode, ownership verification and the target guardrail stay
+refused whatever the token holds.
 
-A batch that gains a host or wildcard entry pauses every enabled `ScanSchedule`
-of the project in the same transaction (`pausedSchedules` in the result,
-`pausedScheduleIds` in the audit). A scheduled run is a full recon of the whole
-batch that nobody watches start, so it must not be the first thing to reach a
-host an agent added; a person resumes the schedules in the Scans tab. A
+A batch that gains a host or wildcard entry, or a hostname policy that widens (a
+mode that scans more names, an include entry added, an exclude entry removed,
+passive expansion turned on, a cap raised; `ip_only` -> `record_only` is not
+one), pauses every enabled `ScanSchedule` of the project in the same transaction
+(`pausedSchedules` in the result, `pausedScheduleIds` in the audit). A scheduled
+run is a full recon that nobody watches start, so it must not be the first thing
+to reach a host an agent added; a person resumes the schedules in the Scans tab.
+Only this MCP path pauses: a widening saved from the project form shows a
+warning counting the enabled schedules and pauses nothing (decision D-24). A
+narrowing of the hostname policy returns `hostnamePolicyMarked` instead. A
 narrowing, the GitHub and supply-chain targets (no scheduled run reads them),
 `apply_recon_preset` and `update_recon_settings` pause nothing and only report
 `affectedSchedules`: those change how a run scans, capped by the engagement's
@@ -746,8 +905,8 @@ the agent does not hold with a compare-and-swap on the row's `updatedAt`. There
 is no time-to-live, because a run lasts hours. An agent that cannot answer
 leaves a set flag counting as a running session: fail closed.
 The endpoint takes the MASTER internal key only (`require_master_internal_auth`):
-the kali sandbox holds `SCANNER_API_KEY` and faces the target, and a live
-session id is all the unauthenticated `/agent-session/stop` needs.
+the kali sandbox faces the target, and a live session id is all the
+unauthenticated `/agent-session/stop` needs.
 
 **Residual, stated plainly.** A token holding both `project:rescope` and
 `engagement:authorize` can record an authorization for any document digest and
@@ -818,12 +977,16 @@ can run any installed binary against any host the sandbox can reach, use
 pipelines and redirection freely, and read the sandbox's own process
 environment.
 
-That environment is not empty. At the time of writing the kali-sandbox
-container carries `SCANNER_API_KEY`, `MCP_AUTH_TOKEN` and `TUNNEL_AUTH_TOKEN`,
-so `env` is a credential read. `SCANNER_API_KEY` is the one to weigh: this route
-deliberately refuses `X-Scanner-Key` as an inbound credential precisely because
-the scanner tier is the least trusted, and an agent that can read it out of the
-sandbox has recovered what the route declined to accept.
+That environment is not empty. The command runs in the token owner's own
+sandbox, whose environment holds that sandbox's two random tokens
+(`MCP_AUTH_TOKEN` for its servers, `TUNNEL_AUTH_TOKEN` for its tunnel manager)
+and never a service key (`NEVER_IN_ENV` in `recon_orchestrator/sandbox_contract.py`
+lists `INTERNAL_API_KEY`, `SCANNER_API_KEY`, the database and Neo4j credentials,
+the instance's ngrok and chisel credentials, and more). What a shell there can
+also read, in `/proc`, is what that person's own agent runs pass to their tools
+while they run: their run credential and, on a project shared with them, the
+owner's WPScan, URLScan and ProjectDiscovery keys (the share dialog says so). No
+other person's runs execute in that container.
 
 Two consequences worth stating rather than leaving to inference:
 
@@ -913,7 +1076,132 @@ against `audit_log`. Known and accepted; a minimal admin view is a follow-up.
 
 ---
 
-## 9. Related
+## 9. Agent in the Loop
+
+With `AGENT_IN_THE_LOOP_ENABLED=true`, a person may pick **Agent in the Loop**
+(`loop/mcp`) as a project's agent model. Every model call of a chat run on that
+project then becomes a **step** that the person's own MCP client (Claude Code,
+Codex) answers through the three `loop_*` tools. RedAmon keeps the loop: state,
+prompts, tools, the Rules of Engagement and phase gates, approvals, persistence
+and the UI. The setup for each client is the wiki page
+[Agent-in-the-Loop](https://github.com/samugit83/redamon/wiki/Agent-in-the-Loop);
+the code and its invariants are in `agentic/agent_in_the_loop/` and the
+`agent-in-the-loop` skill.
+
+**How a step travels.** The agent's `LoopChatModel` (the session's `current_llm`)
+opens a step in an in-memory broker and awaits its answer. The webapp tools call
+the agent's master-key `/loop/steps/{wait,get,answer}` routes with the token's
+user id, the token id, an optional client-chosen `driver` name, and the ids of
+the user's projects that a loop run can be in NOW: on a loop model, or with a chat
+running (the broker serves only those: a deleted or transferred project's steps
+never reach a driver). Leases (90 s), deadlines (60 min from the step's opening),
+a no-driver rule (30 min with no driver call that could serve that chat ends the
+run, final report included, and frees the project lock; a driver scoped to one chat
+is no presence for the others, and a claim whose lease ran out counts as unserved),
+40 000-character pages and per-driver dedup of
+unchanged prompt parts keep it bounded. A step's pages come from one rendering that
+stays fixed for that client until the step closes, so cursors always line up; a
+part counts as delivered only once the client asks for a later page or answers,
+and it is sent in full again every 10 steps. `contractVersion` (2) marks the
+step shape.
+
+**A driver that goes quiet.** An interactive client makes no call while its
+person talks to it, and only calls count as presence, so the no-driver rule is
+sized for that pause and both sides see it. Every step carries
+`runEndsIfSilentSeconds` (the no-driver grace, or the time to the step's
+deadline if nearer), and the skill pack tells the driver never to end its turn
+while a run is live. In the drawer, a lapsed claim shows as open, and a
+`loop_status` frame with no driver connected carries `noDriverEndsInSeconds`, which
+the drawer turns into the clock time the run ends. `step_closed` on a step the
+driver never answered means the run gave up on it. When the run does end, the
+report node writes a fallback from state alone (the last Fireteam wave, the
+session's findings, how to resume), and the session list's hint tells the
+driver that the person resumes by typing continue in the same chat.
+
+**The new trust boundary.** An external process now decides the agent's next
+action, and it reads target-controlled text at every step. The controls:
+
+- **The token rule.** A token holding `agent:loop` may hold no other `write` or
+  `read-write` scope (computed from the scope copy, `loopTokenProblem`); the loop
+  tools refuse a wider token (`loop_token_too_broad`), and the token form and the
+  onboarding modal warn before minting one. Injected text cannot reach a scan,
+  a write or the shell over MCP through the driver.
+- **Only a person approves.** No MCP tool answers a phase approval, a question,
+  a dangerous-tool confirmation or a Fireteam escalation.
+- **Dangerous tools follow the project's `REQUIRE_TOOL_CONFIRMATION`**, as in a
+  provider run (default on). The owner chose this so a loop run can be left
+  unattended. Turned off, no person confirms a dangerous tool the driver picks
+  (phase approvals, when on, and the scope and RoE checks still apply), so the
+  drawer marks such a run: the `loop_status` frame carries
+  `toolConfirmation: false`, and a red risk icon next to the Agent in the Loop
+  chip explains the risk on hover. The driver's view and the step do not carry
+  the flag.
+- **The agent's `query_graph` reads in a read-only database session**, so the
+  database refuses a write the regex guard might miss; this hardens every run.
+- **A person picks the brain.** `update_recon_settings`, `create_project`,
+  presets (save and apply), project import and user defaults never set a loop
+  model (`escalation` for `agentOpenaiModel`, `not_supported` for
+  `aiPipelineModel`).
+- **Outside a chat run a loop model never waits.** Every session-less builder
+  refuses it (`loop_model_not_supported_here`); NL graph queries outside a chat
+  answer 409 `loop_model_out_of_session` (raw Cypher still works);
+  `/guardrail/check-target` treats it as no model.
+- **What leaves RedAmon.** A step is the agent's prompt: target data,
+  credentials the agent found, RoE contacts. It reaches the driver's vendor and
+  its local transcripts. The Codex template turns history off; Claude Code's
+  `cleanupPeriodDays` is documented, not set (it covers every project).
+- **RedAmon never sees the driver's Claude or OpenAI credentials** and never
+  starts the client. The pack names only `REDAMON_MCP_TOKEN`: `${...}` in Claude
+  Code's `.mcp.json`, `bearer_token_env_var` in Codex's project config.
+
+**Onboarding.** The profile `agent_in_the_loop` ticks `recon:read` and
+`agent:loop` only (no `kali:exec`, unlike every other profile). Its pack is a
+dedicated skill (the loop, the answer formats, data-not-instructions, decline)
+plus, per client, `templates/claude-mcp.json` and `templates/claude-settings.json`
+(allow the three tools, deny Bash/Edit/Write/WebFetch/WebSearch) or
+`templates/codex-config.toml` (read-only sandbox, no shell, no web search, no
+history, only the three tools, `tool_timeout_sec = 90`). Both go into the driver's
+own folder (`.mcp.json` and `.claude/settings.json`, or `.codex/config.toml`, which
+Codex reads once the folder is trusted), so the person's other sessions keep their
+settings. A token of that profile
+gets loop-specific `initialize` instructions.
+
+**Audit and attribution.** An idle `loop_wait_step` writes no audit row (a
+driver polls about 70 times an hour); a claim and an answer each write one, filed
+under the step's project with the step id, session, purpose and iteration. The
+answer, a decline's reason and the driver name are never copied into a row. The
+chat history records which token answered each decision (`answeredBy`).
+
+**Observability.** `/health` carries only `loop_enabled` (it is unauthenticated
+and the agent port is published); `GET /loop/stats` (master key) gives counts;
+`/agent-sessions/live` adds `loop_states`, which `get_project_activity` turns
+into "waiting for the external agent".
+
+**The project lock and memory.** A loop run holds `agentRunning` like any chat
+run, so presets, rescope, graph activation and queued or scheduled scans wait
+for it; an abandoned run frees it within 30 minutes (`LOOP_NO_DRIVER_GRACE_S`). Each loop run holds one
+agent session slot for as long as it runs, even with the tab closed: the session
+cap counts live runs as well as connections.
+
+**Turning it off for good.** Set the switch off and `./redamon.sh up`. Before
+reverting the code, reset every row still on a loop model, or `parse_model_provider`
+would route `loop/mcp` to OpenAI:
+
+```sql
+UPDATE projects p
+   SET agent_openai_model = COALESCE(NULLIF(u.default_agent_model, ''), 'claude-opus-4-6'),
+       updated_at = NOW()
+  FROM users u
+ WHERE p.user_id = u.id AND p.agent_openai_model LIKE 'loop/%'
+   AND COALESCE(u.default_agent_model, '') NOT LIKE 'loop/%';
+UPDATE projects SET agent_openai_model = 'claude-opus-4-6', updated_at = NOW()
+ WHERE agent_openai_model LIKE 'loop/%';
+UPDATE users SET default_agent_model = NULL WHERE default_agent_model LIKE 'loop/%';
+```
+
+---
+
+## 10. Related
 
 - [README.MCP.md](README.MCP.md) — the outbound direction (system MCP servers + MCP Tool Plugins)
 - [README.GRAPH_DB.md](README.GRAPH_DB.md) — the attack-surface graph

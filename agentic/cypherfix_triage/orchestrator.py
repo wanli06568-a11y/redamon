@@ -80,8 +80,13 @@ class TriageOrchestrator:
     def __init__(self, user_id: str, project_id: str, callback,
                  real_actor_user_id: str | None = None,
                  trigger: str = "app", token_id: str | None = None,
-                 max_review_budget: int | None = None):
+                 max_review_budget: int | None = None,
+                 actor_user_id: str | None = None):
+        # The graph tenant (the project's owner): every read, the publish and the
+        # telemetry line name it. The person the run is for is `actor_user_id`,
+        # recorded on the TriageRun row; absent, the tenant (an owner's run).
         self.user_id = user_id
+        self.actor_user_id = actor_user_id or user_id
         self.project_id = project_id
         self.callback = callback
         self.real_actor_user_id = real_actor_user_id
@@ -125,7 +130,7 @@ class TriageOrchestrator:
         self.model = model
 
         self.run_client = TriageRunClient(
-            self.project_id, self.user_id, self.real_actor_user_id)
+            self.project_id, self.actor_user_id, self.real_actor_user_id)
 
         try:
             # A review needs the owner's Triage review model, and nothing stands
@@ -799,7 +804,11 @@ class TriageOrchestrator:
         try:
             settings = state.get("settings", {}) or {}
             user_settings = settings.get("user_settings", {}) or {}
-            loader = CveIntel(pdcp_api_key=user_settings.get("pdcpApiKey", ""))
+            # The owner's key, in the sandbox of the person the run is for (never the tenant's).
+            loader = CveIntel(pdcp_api_key=user_settings.get("pdcpApiKey", ""),
+                              actor_user_id=self.actor_user_id,
+                              real_actor_user_id=self.real_actor_user_id,
+                              project_id=self.project_id)
             self.intel = await loader.load(cve_ids, self._graph_client())
             self.intel_date = loader.intel_date
             if loader.refreshed:
@@ -1342,7 +1351,10 @@ class TriageOrchestrator:
                 for t in tools
             ])
 
-        response = await llm.ainvoke(lc_messages)
+        # Review and fix-item batches run three at a time, the likeliest to
+        # meet the provider's per-minute limit; a refused batch stays math-only.
+        from orchestrator_helpers.llm_retry import retry_llm_call
+        response = await retry_llm_call(llm, lc_messages, label=f"cypherfix triage {self.project_id}")
 
         result = {
             "content": (

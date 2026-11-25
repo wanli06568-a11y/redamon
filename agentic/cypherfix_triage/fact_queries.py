@@ -40,11 +40,16 @@ from .score_model import (AGENT_CONFIDENCE_DEFAULT, PROOF_MIN_AGENT_CONFIDENCE,
 # ===========================================================================
 # Project fact sets
 # ===========================================================================
-#: The hosts a run skipped (a tripped breaker: the coverage record's `host:port`
-#: keys, normalised as circuit_breaker.hostname_of does for the prune), bound
-#: to `skipped`. Shared by the two queries that read them.
-_SKIPPED_HOSTS = """OPTIONAL MATCH (d:Domain {user_id: $userId, project_id: $projectId})
-WITH reduce(acc = [], hs IN collect(d.recon_skipped_hosts) | acc + coalesce(hs, [])) AS keys
+#: What a run skipped (a tripped breaker), as the coverage records of every org
+#: Domain of the tenant store it: circuit_breaker.host_key's `host:port`,
+#: `[v6]:port`, or a bare host. Bound to `keys`.
+_SKIPPED_KEYS = """OPTIONAL MATCH (d:Domain {user_id: $userId, project_id: $projectId})
+WITH reduce(acc = [], hs IN collect(d.recon_skipped_hosts) | acc + coalesce(hs, [])) AS keys"""
+
+#: The hosts with ANY skipped key, port stripped as circuit_breaker.hostname_of
+#: strips it for the prune, bound to `skipped`. Only the gone query reads this:
+#: the reachable-now gate reads the keys whole (`_skipped_target`).
+_SKIPPED_HOSTS = _SKIPPED_KEYS + """
 WITH [k IN [x IN keys | toLower(trim(toString(x)))] |
       CASE WHEN k STARTS WITH '[' THEN substring(split(k, ']')[0], 1)
            WHEN size(split(k, ':')) = 2 THEN split(k, ':')[0]
@@ -79,8 +84,8 @@ RETURN collect(DISTINCT b.url) AS hosts
     {
         "name": "port_hosts",
         "description": "open ports, and whether an active scanner found them",
-        # `passive_only = false` is the port scan's or nmap's mark: it beats the
-        # source of a Port a passive provider happened to create first.
+        # `passive_only = false`, set by the port scan, nmap, httpx and GVM,
+        # beats the source of a Port a passive provider happened to create first.
         "query": """
 MATCH (ip:IP {user_id: $userId, project_id: $projectId})-[:HAS_PORT]->(p:Port)
 WHERE toLower(coalesce(p.state, 'open')) = 'open'
@@ -232,10 +237,13 @@ RETURN collect(DISTINCT b.url) AS hosts
         "name": "gone_hosts",
         "description": "no live endpoint, no open port, nothing resolves",
         # RESOLVES_TO runs Subdomain -> IP, so each label reads its own end of
-        # it. Only forward DNS counts: Shodan's reverse-DNS and domain-DNS
-        # answers write the same edge with source 'shodan_rdns' / 'shodan_dns',
-        # and a PTR record does not say the host resolves today. A host the run
-        # skipped was not re-checked, so its absence proves nothing.
+        # it. Only forward DNS counts (no source): Shodan's reverse DNS and the
+        # passive sources (Censys, FOFA, OTX, ZoomEye) write the same edge with
+        # a source, and a PTR record or an old sighting does not say the host
+        # resolves today. A host the run
+        # skipped was not re-checked, so its absence proves nothing; one
+        # skipped port is enough, since gone takes every finding of the host
+        # off the board.
         "query": _SKIPPED_HOSTS + """
 MATCH (n {user_id: $userId, project_id: $projectId})
 WHERE (n:Subdomain OR n:IP)
@@ -247,10 +255,10 @@ WHERE (n:Subdomain OR n:IP)
     MATCH (n)-[:HAS_PORT]->(p:Port) WHERE toLower(coalesce(p.state, 'open')) = 'open'
   }
   AND NOT (n:Subdomain AND EXISTS {
-    MATCH (n)-[r:RESOLVES_TO]->(:IP) WHERE NOT coalesce(r.source, '') STARTS WITH 'shodan_'
+    MATCH (n)-[r:RESOLVES_TO]->(:IP) WHERE r.source IS NULL
   })
   AND NOT (n:IP AND EXISTS {
-    MATCH (n)<-[r:RESOLVES_TO]-(:Subdomain) WHERE NOT coalesce(r.source, '') STARTS WITH 'shodan_'
+    MATCH (n)<-[r:RESOLVES_TO]-(:Subdomain) WHERE r.source IS NULL
   })
   AND coalesce(n.is_live, false) = false
   AND NOT toLower(coalesce(n.name, n.address, '')) IN skipped
@@ -259,21 +267,23 @@ RETURN collect(DISTINCT coalesce(n.name, n.address)) AS hosts
     },
     {
         "name": "skipped_hosts",
-        "description": "hosts the run could not re-check (a tripped breaker)",
-        "query": _SKIPPED_HOSTS + """
-RETURN skipped AS hosts
+        "description": "hosts and ports the run could not re-check (a tripped breaker)",
+        # The port stays: a skipped `host:port` leaves only that port's
+        # findings unknown (`build_project_facts`).
+        "query": _SKIPPED_KEYS + """
+RETURN keys AS hosts
 """,
     },
     {
         "name": "name_ownership",
         "description": "the attribution tags of the IPs each DNS name currently resolves to",
-        # Forward DNS only, as in gone_hosts: a PTR answer Shodan recorded does
-        # not say the name points there today. An IP no run attributed yet
+        # Forward DNS only, as in gone_hosts: a PTR answer or a passive sighting
+        # does not say the name points there today. An IP no run attributed yet
         # comes back as '' and keeps the name's attribution unknown.
         "query": """
 MATCH (s:Subdomain {user_id: $userId, project_id: $projectId})-[r:RESOLVES_TO]->(ip:IP)
 WHERE ip.user_id = $userId AND ip.project_id = $projectId
-  AND NOT coalesce(r.source, '') STARTS WITH 'shodan_'
+  AND r.source IS NULL
 RETURN s.name AS name, collect(DISTINCT coalesce(ip.ownership, '')) AS tags
 """,
     },
@@ -351,11 +361,23 @@ RETURN v.id AS id, 'Vulnerability' AS label,
        v.matcher_name AS matcher_name, v.fuzzing_parameter AS fuzzing_parameter,
        v.target_port AS target_port, v.solution_type AS solution_type,
        v.port_confirmed AS port_confirmed, v.control_check AS control_check,
+       // A full run rebuilds the IP nodes, and a passive CVE on an IP that left
+       // the run is kept until one re-checks it (D1): its port_confirmed is then
+       // an earlier run's. Matched as the passive writers link it, by address.
+       CASE WHEN coalesce(v.target_ip, '') = '' THEN null
+            ELSE EXISTS { MATCH (:IP {address: v.target_ip, user_id: $userId, project_id: $projectId}) }
+       END AS target_ip_in_graph,
        v.extracted_results AS extracted_results, v.is_dast_finding AS is_dast_finding,
        v.template_id AS template_id, v.tags AS tags, v.state AS state,
        coalesce(v.oid, v.nvt_oid) AS oid,
        v.verdict AS verdict, v.confidence_tier AS confidence_tier,
        v.takeover_method AS takeover_method, v.cache_impact AS cache_impact,
+       // What grouping.group_key splits these sources' fix items on: the cache
+       // vector, the takeover provider, the GraphQL check and the AI class.
+       v.cache_technique AS cache_technique, v.cache_header AS cache_header,
+       v.cache_param AS cache_param, v.takeover_provider AS takeover_provider,
+       v.vulnerability_type AS vulnerability_type,
+       v.ai_owasp_llm_id AS ai_owasp_llm_id, v.ai_payload_class AS ai_payload_class,
        v.confidence_score AS confidence_score, v.confidence AS confidence,
        v.ai_asr AS ai_asr, v.ai_oracle_kind AS ai_oracle_kind,
        v.introspection_enabled AS introspection_enabled,
@@ -366,8 +388,14 @@ RETURN v.id AS id, 'Vulnerability' AS label,
        v.triage_evidence_hash AS triage_evidence_hash,
        v.validation_status AS validation_status, v.validated_at AS validated_at,
        v.detection_method AS detection_method,
+       // A live takeover error page that only leaves the name dangling is not exploitable.
+       v.outcome AS outcome,
+       // An origin that served the site's own build file byte for byte.
+       v.file_match AS file_match,
        // route_exposure's secret_in_response is classed by its detector name.
        v.secret_types AS secret_types,
+       // urlscan history: the kind keys its detector (urlscan_leak:{type}:{kind}).
+       coalesce(v.link_kind, v.file_kind, v.problem, v.provider, v.family) AS finding_kind,
        toString(v.updated_at) AS seen_updated_at,
        // Host resolution, in the order of section 3.2.6.
        // A pattern comprehension takes ONE pattern, so each candidate is its
@@ -440,12 +468,17 @@ RETURN s.id AS id, 'Secret' AS label, coalesce(s.source, 'js_recon') AS source,
        s.matched_text AS matched_text, s.context AS context,
        s.validation_status AS validation_status, s.validated_at AS validated_at,
        s.validation_info AS validation_info, s.public_client_key AS public_client_key,
+       s.detection_method AS detection_method, s.alternate_names AS alternate_names,
        s.stale_since AS stale_since, s.confidence AS confidence,
        s.triage_status AS triage_status, s.triage_source AS triage_source,
        s.triage_evidence_hash AS triage_evidence_hash,
        toString(s.updated_at) AS seen_updated_at,
+       // A urlscan Secret hangs off its Subdomain (the org's own name: its
+       // Domain), carrying base_url; the parent name covers an older node.
        coalesce(s.base_url,
-                head([(bu:BaseURL)-[:HAS_SECRET]->(s) | bu.url]), '') AS triage_host
+                head([(bu:BaseURL)-[:HAS_SECRET]->(s) | bu.url]),
+                head([(sd)-[:HAS_SECRET]->(s) WHERE sd:Subdomain OR sd:Domain | sd.name]),
+                '') AS triage_host
 """,
     },
     {
@@ -619,6 +652,27 @@ def _int(value) -> int:
         return 0
 
 
+def _skipped_target(key: str) -> tuple[str, int]:
+    """One coverage-record key as (host, port), port 0 for a bare host.
+
+    The host is spelled as score_model._gate_name spells a finding's:
+    lower-case, IPv6 brackets stripped. A bare IPv6 literal stays whole. A key
+    whose port does not parse reads as a bare host: unknown on the whole host
+    is the safe reading of a skip we cannot place, and it is what every key
+    meant before the gate became port-granular.
+    """
+    text = str(key or "").strip().lower()
+    if text.startswith("["):
+        host, _, rest = text[1:].partition("]")
+        port = rest[1:] if rest.startswith(":") else ""
+    elif text.count(":") == 1:
+        host, _, port = text.partition(":")
+    else:
+        host, port = text, ""
+    number = int(port) if port.isascii() and port.isdigit() else 0
+    return host.strip(), number if 0 < number < 65536 else 0
+
+
 def build_project_facts(raw: dict) -> ProjectFacts:
     """Turn the PROJECT_FACT_QUERIES rows into the model's fact sets.
 
@@ -644,7 +698,12 @@ def build_project_facts(raw: dict) -> ProjectFacts:
     for row in raw.get("gone_hosts") or []:
         facts.gone_hosts |= _clean(row.get("hosts"))
     for row in raw.get("skipped_hosts") or []:
-        facts.skipped_hosts |= {h.lower() for h in _clean(row.get("hosts"))}
+        for key in _clean(row.get("hosts")):
+            host, port = _skipped_target(key)
+            if host and port:
+                facts.skipped_ports.add((host, port))
+            elif host:
+                facts.skipped_hosts.add(host)
     for row in raw.get("name_ownership") or []:
         name = str(row.get("name") or "").strip().lower()
         if name:

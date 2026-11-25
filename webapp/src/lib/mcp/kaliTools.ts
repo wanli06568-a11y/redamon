@@ -11,7 +11,10 @@
  * command, it is WHO CAN REACH THIS AT ALL.
  *
  *  - THREE independent switches, all of which must be on, each owned by a
- *    different decision-maker:
+ *    different decision-maker (and on a project shared with the token's user,
+ *    a Read + Write share with Exploitation & shells, `agent:kali_exec`'s W+X,
+ *    which counts only with the owner's consent; the `kali:exec` scope itself
+ *    stays only while the user holds `agent:kali_exec`, step 3.10):
  *      1. MCP_KALI_EXEC_ENABLED  - the operator, once per deployment. Default on.
  *      2. the `kali:exec` scope  - the user, password-confirmed at mint time.
  *         Ticked by default, so unticking it is what keeps a token off the shell.
@@ -32,6 +35,7 @@ import { assertMcpProjectAccess, requireScope } from '@/lib/mcpAuth'
 import { McpToolError } from '@/lib/mcp/errors'
 import { kaliExec, kaliJobCancel, kaliJobStatus, type KaliJob } from '@/lib/mcp/kaliClient'
 import { enforceRate, type McpContext } from '@/lib/mcp/tools'
+import { KALI_EXEC_STATUS_STARTING, type KaliExecErrorCode } from '@/lib/sandbox/contract'
 
 /**
  * The default-on lives in docker-compose.yml (`:-true`), not here: an unset
@@ -102,10 +106,39 @@ function auditExec(
   })
 }
 
+const STARTING_NOTE =
+  'Your Kali sandbox is starting, so the command has not run yet: it runs as soon as the ' +
+  'sandbox is ready (seconds; a first Metasploit command takes about 20 more). Call ' +
+  'kali_output with this jobId and nextCursor to follow it, or kali_cancel to drop it. Do ' +
+  'not start it again.'
+
+/** What a caller can do about each sandbox failure: only some of them pass with time. */
+const SANDBOX_NOTES: Record<KaliExecErrorCode, string> = {
+  ram:
+    'The command was not run: your Kali sandbox could not start because the instance\'s ' +
+    'memory is in use by scans and other sandboxes. Retry later, in minutes rather than ' +
+    'seconds, or ask a person to free memory; an immediate retry is refused the same way.',
+  hard:
+    'The command was not run: the instance\'s limit on running Kali sandboxes is reached. ' +
+    'Retry later, once another sandbox has stopped.',
+  sandbox_refused:
+    'The command was not run: the token\'s owner may not use the Kali sandbox on this ' +
+    'project (it is not shared with them for Use AI agent or Exploitation & shells, or their ' +
+    'account may not use the Kali tools). Retrying will not help; tell a person.',
+  sandbox_error:
+    'Your Kali sandbox could not start. Retry once a little later; if it fails again, tell a ' +
+    'person instead of retrying in a loop.',
+  sandbox_stopped:
+    'Your Kali sandbox stopped while the command ran. Whatever it printed before is in ' +
+    'output, but the run is INCOMPLETE - do not report it as clean. Run it again if it is ' +
+    'still needed: the sandbox starts again with an empty /tmp.',
+}
+
 /** The wire shape, with the note a caller needs to act on an unfinished job. */
 function jobResult(projectId: string, job: KaliJob): Record<string, unknown> {
+  const starting = job.status === KALI_EXEC_STATUS_STARTING
   const running = job.status === 'running'
-  const timedOut = !running && /timed out/i.test(job.failure ?? '')
+  const timedOut = !running && !starting && /timed out/i.test(job.failure ?? '')
   return {
     projectId,
     jobId: job.jobId,
@@ -117,7 +150,12 @@ function jobResult(projectId: string, job: KaliJob): Record<string, unknown> {
     ...(job.truncated ? { truncated: true } : {}),
     ...(job.command ? { command: job.command } : {}),
     ...(job.failure ? { failure: job.failure } : {}),
-    note: running
+    ...(job.errorCode ? { errorCode: job.errorCode } : {}),
+    note: job.errorCode
+      ? SANDBOX_NOTES[job.errorCode]
+      : starting
+      ? STARTING_NOTE
+      : running
       ? 'Still running. Call kali_output with this jobId and nextCursor for more, or ' +
         'kali_cancel to stop it.'
       : timedOut
@@ -142,7 +180,7 @@ export async function execCommand(
 ) {
   requireScope(ctx.token, 'kali:exec')
   assertEnabled()
-  await assertMcpProjectAccess(ctx.token.userId, projectId)
+  await assertMcpProjectAccess(ctx.token, projectId, 'W+X')
   await assertProjectOptedIn(projectId)
 
   const trimmed = typeof command === 'string' ? command.trim() : ''
@@ -163,7 +201,9 @@ export async function execCommand(
 
   let job: KaliJob
   try {
-    job = await kaliExec(projectId, trimmed, waitSeconds)
+    // The token's owner, not the project's owner from the access check: the
+    // command runs in that person's own sandbox.
+    job = await kaliExec(projectId, trimmed, waitSeconds, ctx.token.userId)
   } catch (err) {
     // Audited BEFORE rethrowing: a refusal is the only record that someone
     // tried to reach outside their scope, and it is the more interesting half.
@@ -179,6 +219,7 @@ export async function execCommand(
     command: job.command ?? trimmed,
     jobId: job.jobId,
     status: job.status,
+    ...(job.errorCode ? { errorCode: job.errorCode } : {}),
   })
   return jobResult(projectId, job)
 }
@@ -191,7 +232,7 @@ export async function readCommandOutput(
 ) {
   requireScope(ctx.token, 'kali:exec')
   assertEnabled()
-  await assertMcpProjectAccess(ctx.token.userId, projectId)
+  await assertMcpProjectAccess(ctx.token, projectId, 'W+X')
   await assertProjectOptedIn(projectId)
   if (!jobId) throw new McpToolError('A jobId is required.', 'bad_args')
   if (cursor !== undefined && (!Number.isInteger(cursor) || cursor < 0)) {
@@ -201,18 +242,18 @@ export async function readCommandOutput(
   // or watching one command would cost the same as starting another.
   enforceRate(ctx, 'read')
 
-  return jobResult(projectId, await kaliJobStatus(projectId, jobId, cursor ?? 0))
+  return jobResult(projectId, await kaliJobStatus(projectId, jobId, cursor ?? 0, ctx.token.userId))
 }
 
 export async function cancelCommand(ctx: McpContext, projectId: string, jobId: string) {
   requireScope(ctx.token, 'kali:exec')
   assertEnabled()
-  await assertMcpProjectAccess(ctx.token.userId, projectId)
+  await assertMcpProjectAccess(ctx.token, projectId, 'W+X')
   await assertProjectOptedIn(projectId)
   if (!jobId) throw new McpToolError('A jobId is required.', 'bad_args')
   enforceRate(ctx, 'write')
 
-  const job = await kaliJobCancel(projectId, jobId)
+  const job = await kaliJobCancel(projectId, jobId, ctx.token.userId)
   auditExec(ctx, projectId, 'mcp.kali_cancel', { jobId, status: job.status })
   return jobResult(projectId, job)
 }

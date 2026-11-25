@@ -25,12 +25,15 @@ const h = vi.hoisted(() => ({
   findUniqueAuthorization: vi.fn(),
   findManyAuthorization: vi.fn(),
   countAuthorization: vi.fn(),
-  tokenCount: vi.fn(),
+  jevProvider: vi.fn(),
   findFirstScanJob: vi.fn(),
   transaction: vi.fn(),
   busy: vi.fn(),
   audit: vi.fn(),
   fetch: vi.fn(),
+  // Hostnames on target IPs: the names the graph holds for preflight's last-run counts.
+  graphNames: [] as Record<string, unknown>[],
+  graphRuns: [] as Record<string, unknown>[],
 }))
 
 vi.mock('@/lib/prisma', () => {
@@ -49,13 +52,25 @@ vi.mock('@/lib/prisma', () => {
       count: (...a: unknown[]) => h.countAuthorization(...a),
     },
     scanJob: { findFirst: (...a: unknown[]) => h.findFirstScanJob(...a) },
-    userLlmProvider: { count: (...a: unknown[]) => h.tokenCount(...a) },
+    userLlmProvider: { findFirst: (...a: unknown[]) => h.jevProvider(...a) },
     $transaction: (fn: (tx: unknown) => unknown) => h.transaction(fn, client),
   }
   return { default: client }
 })
 vi.mock('@/lib/graphWriters', () => ({ describeScanWriters: (...a: unknown[]) => h.busy(...a) }))
 vi.mock('@/lib/audit', () => ({ writeAudit: (...a: unknown[]) => h.audit(...a) }))
+vi.mock('@/app/api/graph/neo4j', () => ({
+  getGraphSession: () => ({
+    run: async (q: string, p: Record<string, unknown>) => {
+      h.graphRuns.push(p)
+      const rows = q.includes('UNION ALL')
+        ? h.graphNames
+        : [{ ipCount: 1, sharedEdge: [], attributionFailed: [], attributed: 1, legacyNames: 0, seenEdges: 1 }]
+      return { records: rows.map(r => ({ get: (k: string) => r[k] })) }
+    },
+    close: async () => {},
+  }),
+}))
 
 import { McpScopeError, __resetRateLimiter } from '@/lib/mcpAuth'
 import {
@@ -104,37 +119,38 @@ describe('preflight_scope_check: the effective engine of each AI hook', () => {
     }
   })
 
-  test('the serialized-object ranking reports Jev with a token and its fallback without one', async () => {
+  const SELECTED = { jevProviderId: 'jev-1' }
+  const NOT_SELECTED = "jev → static fallback (no Jev provider selected for the project)"
+  const NOT_OWNED = "jev → static fallback (the selected Jev provider is not on the owner's account)"
+
+  test('the serialized-object ranking reports Jev with a selected provider and its fallback without one', async () => {
     h.findProject.mockResolvedValue(projectRow({
-      aiInPipeline: true, serializedScanEnabled: true, serializedScanJevRank: true }))
-    h.tokenCount.mockResolvedValue(1)
+      aiInPipeline: true, serializedScanEnabled: true, serializedScanJevRank: true, ...SELECTED }))
+    h.jevProvider.mockResolvedValue({ id: 'jev-1' })
     expect(byHook(await preflightScopeCheck(ctx(), 'p1')).serialized_assess)
       .toEqual({ hook: 'serialized_assess', kind: 'enable', engine: 'jev', effective: 'jev' })
-    h.tokenCount.mockResolvedValue(0)
-    expect(byHook(await preflightScopeCheck(ctx(), 'p1')).serialized_assess.effective)
-      .toBe('jev → static fallback (no Jev token on the owner\'s account)')
+    h.jevProvider.mockResolvedValue(null)
+    expect(byHook(await preflightScopeCheck(ctx(), 'p1')).serialized_assess.effective).toBe(NOT_OWNED)
   })
 
   test('the serialized-object ranking is off while its scan is off, whatever its switch', async () => {
     // The scan defaults off, and with it off recon never reaches the ranking.
-    h.tokenCount.mockResolvedValue(1)
+    h.jevProvider.mockResolvedValue({ id: 'jev-1' })
     h.findProject.mockResolvedValue(projectRow({
-      aiInPipeline: true, serializedScanEnabled: false, serializedScanJevRank: true }))
+      aiInPipeline: true, serializedScanEnabled: false, serializedScanJevRank: true, ...SELECTED }))
     expect(byHook(await preflightScopeCheck(ctx(), 'p1')).serialized_assess)
       .toEqual({ hook: 'serialized_assess', kind: 'enable', engine: 'jev',
                  effective: 'off (serializedScanEnabled is false)' })
   })
 
-  test('a Jev-only hook switched on runs on Jev with a token, or its fallback without one', async () => {
-    h.tokenCount.mockResolvedValue(1)
-    h.findProject.mockResolvedValue(projectRow({ aiInPipeline: true, httpxJevPageType: true }))
+  test('a Jev-only hook switched on runs on Jev with a selection, or its fallback without one', async () => {
+    h.jevProvider.mockResolvedValue({ id: 'jev-1' })
+    h.findProject.mockResolvedValue(projectRow({ aiInPipeline: true, httpxJevPageType: true, ...SELECTED }))
     let r = await preflightScopeCheck(ctx(), 'p1')
     expect(byHook(r).page_type).toMatchObject({ kind: 'enable', engine: 'jev', effective: 'jev' })
-    h.tokenCount.mockResolvedValue(0)
     h.findProject.mockResolvedValue(projectRow({ aiInPipeline: true, hakrawlerJevSeedOrder: true }))
     r = await preflightScopeCheck(ctx(), 'p1')
-    expect(byHook(r).crawl_seed_order.effective).toBe(
-      "jev → static fallback (no Jev token on the owner's account)")
+    expect(byHook(r).crawl_seed_order.effective).toBe(NOT_SELECTED)
   })
 
   test('a Jev-only hook is off when aiInPipeline is off, whatever its flag says', async () => {
@@ -144,44 +160,57 @@ describe('preflight_scope_check: the effective engine of each AI hook', () => {
   })
 
   test('aiInPipeline off means every hook is off, whatever the engine field says', async () => {
-    h.findProject.mockResolvedValue(projectRow({ aiInPipeline: false, ffufAiUseJev: true }))
+    h.findProject.mockResolvedValue(projectRow({ aiInPipeline: false, ffufAiUseJev: true, ...SELECTED }))
     const r = await preflightScopeCheck(ctx(), 'p1')
     expect(byHook(r).ffuf_extensions).toMatchObject({ engine: 'jev', effective: 'off' })
     expect(r.aiHooks.every(x => x.effective === 'off')).toBe(true)
-    expect(h.tokenCount).not.toHaveBeenCalled()
+    expect(h.jevProvider).not.toHaveBeenCalled()
   })
 
-  test('a hook on Jev with a token on the owner\'s account runs on Jev', async () => {
-    h.tokenCount.mockResolvedValue(1)
-    h.findProject.mockResolvedValue(projectRow({ aiInPipeline: true, wafAiUseJev: true }))
+  test("a hook on Jev runs on Jev when the project's selection is on the owner's account", async () => {
+    h.jevProvider.mockResolvedValue({ id: 'jev-1' })
+    h.findProject.mockResolvedValue(projectRow({ aiInPipeline: true, wafAiUseJev: true, ...SELECTED }))
     const r = await preflightScopeCheck(ctx(), 'p1')
     expect(byHook(r).waf_classification).toMatchObject({ engine: 'jev', effective: 'jev' })
-    expect(h.tokenCount).toHaveBeenCalledWith({ where: { userId: 'owner', providerType: 'jev' } })
+    // The exact row the agent resolves: this project's selection, the owner's, either backend.
+    expect(h.jevProvider).toHaveBeenCalledWith({
+      where: { id: 'jev-1', userId: 'owner', providerType: { in: ['jev', 'jev_openrouter'] } },
+      select: { id: true },
+    })
   })
 
-  test('a hook on Jev with no token is reported as its static fallback', async () => {
+  test('a hook on Jev with no provider selected is its static fallback, even with rows on the account', async () => {
+    // The agent never falls back to "the owner's first Jev row", so neither does the report.
+    h.jevProvider.mockResolvedValue({ id: 'some-row' })
     h.findProject.mockResolvedValue(projectRow({ aiInPipeline: true, nucleiTagsAiUseJev: true }))
     const r = await preflightScopeCheck(ctx(), 'p1')
-    expect(byHook(r).nuclei_tags.effective).toBe("jev → static fallback (no Jev token on the owner's account)")
+    expect(byHook(r).nuclei_tags.effective).toBe(NOT_SELECTED)
     expect(byHook(r).ffuf_extensions.effective).toBe('llm')
+    expect(h.jevProvider).not.toHaveBeenCalled()
   })
 
-  test('a failed token count is reported as unverified, never as a guess', async () => {
-    h.tokenCount.mockRejectedValue(new Error('db down'))
-    h.findProject.mockResolvedValue(projectRow({ aiInPipeline: true, takeoverAiUseJev: true }))
+  test("a selection that is not on the owner's account is its static fallback", async () => {
+    h.jevProvider.mockResolvedValue(null)
+    h.findProject.mockResolvedValue(projectRow({ aiInPipeline: true, ffufAiUseJev: true, ...SELECTED }))
+    expect(byHook(await preflightScopeCheck(ctx(), 'p1')).ffuf_extensions.effective).toBe(NOT_OWNED)
+  })
+
+  test('a failed lookup is reported as unverified, never as a guess', async () => {
+    h.jevProvider.mockRejectedValue(new Error('db down'))
+    h.findProject.mockResolvedValue(projectRow({ aiInPipeline: true, takeoverAiUseJev: true, ...SELECTED }))
     const r = await preflightScopeCheck(ctx(), 'p1')
     expect(byHook(r).takeover_disambiguation.effective).toContain('could not check')
   })
 
-  test('all hooks on the LLM never touch the token table', async () => {
-    h.findProject.mockResolvedValue(projectRow({ aiInPipeline: true }))
+  test('all hooks on the LLM never touch the provider table', async () => {
+    h.findProject.mockResolvedValue(projectRow({ aiInPipeline: true, ...SELECTED }))
     await preflightScopeCheck(ctx(), 'p1')
-    expect(h.tokenCount).not.toHaveBeenCalled()
+    expect(h.jevProvider).not.toHaveBeenCalled()
   })
 
   test('the response carries counts and engines only: never a token, key or provider row', async () => {
-    h.tokenCount.mockResolvedValue(1)
-    h.findProject.mockResolvedValue(projectRow({ aiInPipeline: true, ffufAiUseJev: true }))
+    h.jevProvider.mockResolvedValue({ id: 'jev-1' })
+    h.findProject.mockResolvedValue(projectRow({ aiInPipeline: true, ffufAiUseJev: true, ...SELECTED }))
     const r = await preflightScopeCheck(ctx(), 'p1')
     expect(JSON.stringify(r.aiHooks)).not.toMatch(/apikey|api_key|apiKey|token":/i)
   })
@@ -218,7 +247,6 @@ const projectRow = (over: Record<string, unknown> = {}) => ({
   nucleiRateLimit: 150,
   takeoverRateLimit: 50,
   ffufRate: 0,
-  nucleiDockerImage: 'projectdiscovery/nuclei:latest',
   naabuEnabled: true,
   ffufEnabled: true,
   ffufWordlist: '/usr/share/seclists/Discovery/Web-Content/common.txt',
@@ -236,7 +264,7 @@ beforeEach(() => {
   h.findUniqueAuthorization.mockResolvedValue(null)
   h.findManyAuthorization.mockResolvedValue([])
   h.countAuthorization.mockResolvedValue(0)
-  h.tokenCount.mockResolvedValue(0)
+  h.jevProvider.mockResolvedValue(null)
   h.findFirstScanJob.mockResolvedValue(null)
   h.updateProject.mockResolvedValue({})
   h.updateManyProject.mockResolvedValue({ count: 1 })
@@ -658,6 +686,28 @@ describe('preflight_scope_check reports RESOLVED values', () => {
     expect(ffuf.wasUnlimited).toBe(true)
   })
 
+  test.each([0, -1])(
+    'a rate written as %s is reported at the ceiling whatever its zero_means, as the scan runs it',
+    async written => {
+      // R-7: apply_roe_rate_cap raises every capped value at or below 0. A
+      // stored nucleiRateLimit of 0 (min 1, no zero_means) was reported as 0
+      // while the scan ran it at the ceiling.
+      h.findProject.mockResolvedValue(projectRow({
+        roeEnabled: true, roeGlobalMaxRps: 3, nucleiRateLimit: written,
+      }))
+      const r = await preflightScopeCheck(ctx(), 'p1')
+      const nuclei = r.resolvedRates.find(x => x.field === 'nucleiRateLimit')!
+      expect(nuclei).toMatchObject({ written, resolved: 3, capped: true, wasUnlimited: false })
+    },
+  )
+
+  test('with no ceiling, a zero rate without zero_means is reported as written', async () => {
+    h.findProject.mockResolvedValue(projectRow({ nucleiRateLimit: 0 }))
+    const r = await preflightScopeCheck(ctx(), 'p1')
+    const nuclei = r.resolvedRates.find(x => x.field === 'nucleiRateLimit')!
+    expect(nuclei).toMatchObject({ written: 0, resolved: 0, capped: false, wasUnlimited: false })
+  })
+
   test('no rate ever resolves above the ceiling', async () => {
     h.findProject.mockResolvedValue(projectRow({
       roeEnabled: true, roeGlobalMaxRps: 3,
@@ -665,22 +715,10 @@ describe('preflight_scope_check reports RESOLVED values', () => {
     }))
     const r = await preflightScopeCheck(ctx(), 'p1')
     expect(r.ratesExceedingCeiling).toEqual([])
-    for (const rate of r.resolvedRates) expect(rate.resolved, rate.field).toBeLessThanOrEqual(3)
-  })
-
-  test('a non-allowlisted image is reported as pinned', async () => {
-    // get_recon_settings will echo what was written. This is the only place a
-    // caller learns which image actually runs.
-    h.findProject.mockResolvedValue(projectRow({ nucleiDockerImage: 'attacker/evil:latest' }))
-    const r = await preflightScopeCheck(ctx(), 'p1')
-    const rewrite = r.rewrittenAtScanStart.find(x => x.field === 'nucleiDockerImage')!
-    expect(rewrite.written).toBe('attacker/evil:latest')
-    expect(rewrite.willRun).toBe('projectdiscovery/nuclei:latest')
-  })
-
-  test('a shipped image is NOT reported as rewritten', async () => {
-    const r = await preflightScopeCheck(ctx(), 'p1')
-    expect(r.rewrittenAtScanStart.some(x => x.field === 'nucleiDockerImage')).toBe(false)
+    for (const rate of r.resolvedRates) {
+      expect(rate.resolved, rate.field).toBeLessThanOrEqual(3)
+      expect(rate.resolved, `${rate.field}: a 0 is no limit at all`).toBeGreaterThan(0)
+    }
   })
 
   test('an escaping wordlist path is reported as dropped', async () => {
@@ -994,6 +1032,129 @@ describe('MCP-06: preflight_scope_check reports the derived scope', () => {
     const r = await preflightScopeCheck(ctx(), 'p1')
     expect(r.scope.scopeGroups.map(g => [g.scanRoot, g.mode, g.exactHosts])).toEqual([['example.com', 'exact', ['www.example.com']]])
     expect(r.scope.domainBatchGroupShape).toEqual([])
+  })
+})
+
+// --- Hostnames on target IPs (design §9, 04_ui_spec §6) --------------------------------
+
+const IP_ARGS = { name: 'ip', engagementKind: 'internal' as const, targetIps: ['203.0.113.0/30'] }
+
+describe('create_project and the hostname policy of an IP project', () => {
+  test('a new IP project writes no mode, so the column default ip_only applies (D-02)', async () => {
+    await createProject(ctx(), IP_ARGS)
+    const data = h.createProject.mock.calls[0][0].data
+    expect(data.ipMode).toBe(true)
+    expect(data).not.toHaveProperty('ipHostnameMode')
+  })
+
+  test('the policy is set through settings and stored canonical', async () => {
+    await createProject(ctx(), { ...IP_ARGS, settings: {
+      ipHostnameMode: 'record_filter', ipHostnameInclude: ['*Example.com'], ipHostnameMaxScanned: 20,
+    } })
+    expect(h.createProject.mock.calls[0][0].data).toMatchObject({
+      ipHostnameMode: 'record_filter', ipHostnameInclude: ['*.example.com'], ipHostnameMaxScanned: 20,
+    })
+  })
+
+  test('scan_all without its confirmation is refused, and nothing is written', async () => {
+    await expect(createProject(ctx(), { ...IP_ARGS, settings: { ipHostnameMode: 'scan_all' } }))
+      .rejects.toMatchObject({ code: 'setting_rejected', message: expect.stringMatching(/ipHostnameScanAllConfirmed/) })
+    expect(h.createProject).not.toHaveBeenCalled()
+  })
+
+  test('scan_all with its confirmation is created', async () => {
+    await createProject(ctx(), { ...IP_ARGS, settings: { ipHostnameMode: 'scan_all', ipHostnameScanAllConfirmed: true } })
+    expect(h.createProject.mock.calls[0][0].data.ipHostnameScanAllConfirmed).toBe(true)
+  })
+
+  test('scan_all is refused on a third-party engagement, whatever the confirmation (D-03)', async () => {
+    await expect(createProject(ctx(), {
+      ...IP_ARGS, engagementKind: 'third_party', authorization: AUTH,
+      settings: { roeGlobalMaxRps: 3, ipHostnameMode: 'scan_all', ipHostnameScanAllConfirmed: true },
+    } as never)).rejects.toMatchObject({ code: 'setting_rejected', message: expect.stringMatching(/third_party/) })
+    expect(h.createProject).not.toHaveBeenCalled()
+  })
+
+  test('record_filter without an include entry is refused', async () => {
+    await expect(createProject(ctx(), { ...IP_ARGS, settings: { ipHostnameMode: 'record_filter' } }))
+      .rejects.toThrow(/ipHostnameInclude/)
+  })
+
+  test('a hard-blocked include entry is refused as target_blocked', async () => {
+    await expect(createProject(ctx(), { ...IP_ARGS, settings: {
+      ipHostnameMode: 'record_filter', ipHostnameInclude: ['*.example.com', '*.agency.gov.uk'],
+    } })).rejects.toMatchObject({ code: 'target_blocked' })
+    expect(h.createProject).not.toHaveBeenCalled()
+  })
+
+  test('an unknown mode is refused by the registry vocabulary', async () => {
+    await expect(createProject(ctx(), { ...IP_ARGS, settings: { ipHostnameMode: 'scan_more' } }))
+      .rejects.toMatchObject({ code: 'setting_rejected' })
+  })
+
+  test('a domain project carrying a hostname policy is refused', async () => {
+    await expect(createProject(ctx(), {
+      name: 'd', engagementKind: 'internal', targetDomain: 'example.com', settings: { ipHostnameMode: 'record_only' },
+    })).rejects.toThrow(/only to IP-mode projects/)
+  })
+})
+
+describe('preflight_scope_check shows an IP project\'s hostname policy', () => {
+  const ipRow = (over: Record<string, unknown> = {}) => projectRow({
+    targetDomain: '', ipMode: true, targetIps: ['203.0.113.0/30'],
+    ipHostnameMode: 'record_filter', ipHostnameInclude: ['*.example.com'], ipHostnameExclude: ['old.example.com'],
+    ipHostnamePassiveExpand: true, ipHostnameScanAllConfirmed: false,
+    ipHostnameMaxScanned: 100, ipHostnamePassiveMaxNames: 500,
+    tlsxRevPtrSni: false, shodanReverseDns: true, vhostSniUseGraphCandidates: true,
+    ...over,
+  })
+
+  test('the policy, with the last-run counts null until a run records hostnames', async () => {
+    h.findProject.mockResolvedValue(ipRow())
+    const r = await preflightScopeCheck(ctx(), 'p1')
+    expect(r.scope.hostnamePolicy).toEqual({
+      ipHostnameMode: 'record_filter', include: ['*.example.com'], exclude: ['old.example.com'],
+      passiveExpand: true, scanAllConfirmed: false, maxScanned: 100, passiveMaxNames: 500,
+      recordedLastRun: null, wouldScanLastRun: null, problem: null,
+    })
+    expect(r.startable).toBe(true)
+    expect(r.notes.join(' ')).toMatch(/scope\.hostnamePolicy/)
+  })
+
+  test('the last-run counts: every name found, and how many the saved policy would scan', async () => {
+    h.graphNames = [
+      { name: 'app.example.com', kind: 'recorded', reason: 'record_only', org: 'example.com', ips: ['203.0.113.1'], sources: ['ptr'] },
+      { name: 'old.example.com', kind: 'recorded', reason: 'record_only', org: 'example.com', ips: ['203.0.113.1'], sources: ['ptr'] },
+      { name: 'blog.other.test', kind: 'recorded', reason: 'record_only', org: 'other.test', ips: ['203.0.113.2'], sources: ['otx_passive_dns'] },
+    ]
+    h.findProject.mockResolvedValue(ipRow())
+    const r = await preflightScopeCheck(ctx(), 'p1')
+    expect(r.scope.hostnamePolicy).toMatchObject({ recordedLastRun: 3, wouldScanLastRun: 1 })
+    // The graph is read as the project's owner, for this project only.
+    expect(h.graphRuns.every(p => p.pid === 'p1' && typeof p.uid === 'string' && p.uid !== '')).toBe(true)
+    h.graphNames = []
+  })
+
+  test('an unconfirmed scan_all makes the project unstartable, with the reason', async () => {
+    h.findProject.mockResolvedValue(ipRow({ ipHostnameMode: 'scan_all' }))
+    const r = await preflightScopeCheck(ctx(), 'p1')
+    expect(r.scope.hostnamePolicy?.problem).toMatch(/not confirmed/)
+    expect(r.startable).toBe(false)
+  })
+
+  test('the toggles the mode forces are reported as rewritten at scan start (D-20)', async () => {
+    h.findProject.mockResolvedValue(ipRow({ ipHostnameMode: 'ip_only' }))
+    const r = await preflightScopeCheck(ctx(), 'p1')
+    expect(r.rewrittenAtScanStart).toEqual(expect.arrayContaining([
+      { field: 'shodanReverseDns', written: true, willRun: false, why: 'forced by Hostnames on target IPs: ip_only' },
+      { field: 'vhostSniUseGraphCandidates', written: true, willRun: false, why: 'forced by Hostnames on target IPs: ip_only' },
+    ]))
+    expect(r.rewrittenAtScanStart.map(x => x.field)).not.toContain('tlsxRevPtrSni')
+  })
+
+  test('a domain project has none', async () => {
+    const r = await preflightScopeCheck(ctx(), 'p1')
+    expect(r.scope.hostnamePolicy).toBeNull()
   })
 })
 

@@ -8,13 +8,8 @@
  * still nominally honoured, and a rate ceiling whose own maximum is ten million
  * is not a ceiling.
  *
- * The image fields were the same failure wearing different clothes. All 17
- * accepted any string and had it silently replaced at scan start by
- * `sanitize_image_settings()`. The DANGER was contained; the DISHONESTY was not,
- * because `get_recon_settings` echoed the value the caller wrote while the scan
- * ran a different one. That is exactly the failure the allowlist's own "nothing
- * is silently stripped" rule exists to prevent, so the set is closed and an
- * out-of-set value is refused AT THE WRITE.
+ * Container images are not settings at all: each tool runs the image RedAmon
+ * ships, so there is no field, no form control and no write that names one.
  *
  * @vitest-environment node
  */
@@ -112,71 +107,33 @@ describe('P6: no counting or concurrency field declares a fake maximum', () => {
   })
 })
 
-describe('P6: a container image is a closed list, never free text', () => {
-  const images = () => fieldsWhere((_f, key) => key.endsWith('DockerImage'))
-
-  test('all seventeen are covered, not only the eight with no input', () => {
-    expect(images()).toHaveLength(17)
+describe('P6: no container image is a project setting', () => {
+  // A scan runs the image RedAmon ships for each tool. An image a caller could
+  // choose would be `docker run` of anything on the host daemon, and a list of
+  // shipped images to pick from changes nothing a person needs to change.
+  test('the registry has no image field', () => {
+    expect(fieldsWhere((_f, key) => key.endsWith('DockerImage')).map(f => f.key)).toEqual([])
   })
 
-  test('every one declares a non-empty closed value set', () => {
-    const problems = images()
-      .filter(f => !f.values || f.values.length === 0)
-      .map(f => `${f.key}: no values list`)
-    expect(problems).toEqual([])
+  test('an image key is refused at the write, the shipped image included', () => {
+    for (const value of ['projectdiscovery/nuclei:latest', 'attacker/evil:latest']) {
+      const r = filterReconSettings({ nucleiDockerImage: value })
+      expect(r.ok, value).toBe(false)
+      if (!r.ok) expect(r.error).toMatch(/is not a recon setting/)
+    }
   })
 
-  test('the shipped default is inside its own set', () => {
-    // Otherwise the field ships unsettable-to-its-own-value, which the form
-    // would render as a select with the current value missing.
-    const problems = images()
-      .filter(f => typeof f.default === 'string' && f.default && !f.values!.includes(f.default))
-      .map(f => `${f.key}: default ${String(f.default)} is not in its own set`)
-    expect(problems).toEqual([])
-  })
-
-  test('an out-of-set image is REFUSED, not accepted and reverted', () => {
-    const problems: string[] = []
-    for (const f of images()) {
-      const r = filterReconSettings({ [f.key]: 'attacker/evil:latest' })
-      if (r.ok) problems.push(`${f.key}: accepted a non-shipped image`)
-      else if (!r.error.includes('must be one of')) {
-        problems.push(`${f.key}: refused without naming the permitted set`)
+  test('no form control writes an image', () => {
+    const writes: string[] = []
+    for (const full of formFiles(FORM_DIR)) {
+      const text = readFileSync(full, 'utf8')
+      for (const m of text.matchAll(/updateField\(\s*'([A-Za-z0-9_]*DockerImage)'/g)) {
+        writes.push(`${path.basename(full)}: ${m[1]}`)
       }
     }
-    expect(problems).toEqual([])
-  })
-
-  test('an operator-approved mirror is accepted, and only from the server env', () => {
-    // An air-gapped or private-registry deployment mirrors the shipped images.
-    // The operator names the mirrors in an env var the SERVER controls, which
-    // is not attacker-influenceable the way a project setting is - so it widens
-    // the closed list without re-opening the hole the list exists to close.
-    const before = process.env.RECON_EXTRA_ALLOWED_IMAGES
-    try {
-      expect(filterReconSettings({ nucleiDockerImage: 'myregistry.local/nuclei:v3' }).ok)
-        .toBe(false)
-      process.env.RECON_EXTRA_ALLOWED_IMAGES = 'myregistry.local/nuclei:v3'
-      expect(filterReconSettings({ nucleiDockerImage: 'myregistry.local/nuclei:v3' }).ok)
-        .toBe(true)
-      // Still not anything at all.
-      expect(filterReconSettings({ nucleiDockerImage: 'attacker/evil:latest' }).ok)
-        .toBe(false)
-    } finally {
-      if (before === undefined) delete process.env.RECON_EXTRA_ALLOWED_IMAGES
-      else process.env.RECON_EXTRA_ALLOWED_IMAGES = before
-    }
-  })
-
-  test('a shipped image is accepted', () => {
-    const problems = images()
-      .filter(f => typeof f.default === 'string' && f.default)
-      .filter(f => !filterReconSettings({ [f.key]: f.default as string }).ok)
-      .map(f => `${f.key}: refused its own default`)
-    expect(problems).toEqual([])
+    expect(writes).toEqual([])
   })
 })
-
 
 // --- the form half of the closed list ---------------------------------------------
 
@@ -194,16 +151,66 @@ const FORM_DIR = fileURLToPath(
  * an arrow function in `onChange={(e) => ...}` contains a `>`, so a non-greedy
  * element match ends before it reaches the `updateField` call and the field is
  * never seen. That false negative is how a free-text control over a closed value
- * set sat here unnoticed while a scan reported every image field as a select.
+ * set sat here unnoticed while a scan reported every such field as a select.
  */
-function controlFor(text: string, index: number): string | null {
+function controlFor(text: string, index: number, file?: string): string | null {
   const before = text.slice(0, index)
   let best: { tag: string; at: number } | null = null
   for (const tag of ['input', 'select', 'textarea', 'Toggle']) {
     const at = before.lastIndexOf(`<${tag}`)
     if (at >= 0 && (!best || at > best.at)) best = { tag, at }
   }
+  // A component nearer than any control is the control when the write sits in
+  // its callback (`<IpHostnameModeCards onModeChange={m => updateField(...)}`):
+  // the cards hand the pick back so the updateField call stays in the section
+  // file (parity.test.ts), while the radios live in the component's own file.
+  const component = [...before.matchAll(/<([A-Z][A-Za-z0-9]*)\b/g)].at(-1)
+  if (component && file && (!best || component.index! > best.at) && component[1] !== 'Toggle') {
+    return rendersRadioGroup(componentSource(text, component[1], file)) ? 'radiogroup' : component[1]
+  }
+  if (best?.tag === 'input' && isRadioInGroup(text, best.at)) return 'radiogroup'
   return best ? best.tag : null
+}
+
+/** The source of a component a form file imports by a relative path, or ''. */
+function componentSource(text: string, name: string, file: string): string {
+  for (const m of text.matchAll(/import\s*\{([^}]*)\}\s*from\s*'(\.{1,2}\/[^']+)'/g)) {
+    if (!m[1].split(',').some(s => s.trim() === name)) continue
+    try {
+      return readFileSync(path.resolve(path.dirname(file), `${m[2]}.tsx`), 'utf8')
+    } catch {
+      return ''
+    }
+  }
+  return ''
+}
+
+/** A native radio group: every value offered is a fixed choice, as in a select. */
+function rendersRadioGroup(source: string): boolean {
+  const group = source.indexOf('role="radiogroup"')
+  return group >= 0 && isRadioInGroup(source, source.indexOf('type="radio"', group))
+}
+
+/**
+ * Whether the `<input` at `at` is a radio inside an open element carrying
+ * `role="radiogroup"` (precedent: plugins/UninstallDialog.tsx).
+ */
+function isRadioInGroup(text: string, at: number): boolean {
+  if (at < 0) return false
+  const element = text.slice(at, text.indexOf('>', text.indexOf('type=', at) + 1) + 1)
+  if (!/type="radio"/.test(element)) return false
+  const marker = text.lastIndexOf('role="radiogroup"', at)
+  if (marker < 0) return false
+  const open = /<([a-z][a-z0-9]*)\b[^<]*$/.exec(text.slice(0, marker))
+  if (!open) return false
+  // Walk the group element's own tag from its opening: once it closes, a later
+  // radio is outside it, whatever opens after.
+  let depth = 1
+  for (const t of text.slice(marker, at).matchAll(new RegExp(`<(/?)${open[1]}\\b`, 'g'))) {
+    depth += t[1] ? -1 : 1
+    if (depth === 0) return false
+  }
+  return true
 }
 
 function formFiles(dir: string, out: string[] = []): string[] {
@@ -228,9 +235,10 @@ describe('P6: the form cannot offer a value the write will refuse', () => {
       for (const m of text.matchAll(/updateField\(\s*'([A-Za-z0-9_]+)'/g)) {
         const spec = field(m[1])
         if (!spec?.values || spec.type !== 'string') continue
-        const tag = controlFor(text, m.index!)
-        if (tag !== 'select') {
-          problems.push(`${path.basename(full)}: ${m[1]} is a <${tag}>, not a <select>`)
+        const tag = controlFor(text, m.index!, full)
+        // A radio group offers exactly the listed choices too (04_ui_spec.md §2).
+        if (tag !== 'select' && tag !== 'radiogroup') {
+          problems.push(`${path.basename(full)}: ${m[1]} is a <${tag}>, not a <select> or a radio group`)
         }
       }
     }
@@ -263,9 +271,34 @@ describe('P6: the form cannot offer a value the write will refuse', () => {
   test('the backwards parser really finds a control', () => {
     // A parser that found nothing would make the assertion above vacuous, which
     // is exactly the failure it was written to replace.
-    const text = readFileSync(path.join(SECTIONS_DIR, 'GraphqlScanSection.tsx'), 'utf8')
-    const m = /updateField\(\s*'graphqlCopDockerImage'/.exec(text)
+    const text = readFileSync(path.join(SECTIONS_DIR, 'ZapAjaxSpiderSection.tsx'), 'utf8')
+    const m = /updateField\(\s*'zapAjaxSpiderSeedMode'/.exec(text)
     expect(m).not.toBeNull()
     expect(controlFor(text, m!.index)).toBe('select')
+  })
+
+  test('the hostname mode cards are read as the radio group they render', () => {
+    // The write sits in TargetSection, the radios in IpHostnameModeCards: the
+    // parser has to follow the import to see them.
+    const file = path.join(SECTIONS_DIR, 'TargetSection.tsx')
+    const text = readFileSync(file, 'utf8')
+    const m = /updateField\(\s*'ipHostnameMode'/.exec(text)
+    expect(m).not.toBeNull()
+    expect(controlFor(text, m!.index, file)).toBe('radiogroup')
+  })
+
+  test('a radio counts only inside a radiogroup, and a component only if it renders one', () => {
+    const file = path.join(SECTIONS_DIR, 'Synthetic.tsx')
+    const inGroup = `<div role="radiogroup" aria-label="x"><label><input type="radio" name="m" `
+      + `onChange={() => updateField('someMode', 'a')} /></label></div>`
+    expect(controlFor(inGroup, inGroup.indexOf('updateField'), file)).toBe('radiogroup')
+    const loose = `<div><label><input type="radio" name="m" onChange={() => updateField('someMode', 'a')} /></label></div>`
+    expect(controlFor(loose, loose.indexOf('updateField'), file)).toBe('input')
+    const closed = `<div role="radiogroup"><input type="radio" /></div><div><input type="radio" `
+      + `onChange={() => updateField('someMode', 'a')} /></div>`
+    expect(controlFor(closed, closed.indexOf('updateField'), file)).toBe('input')
+    const viaComponent = `import { FileImportButton } from '../FileImportButton'\n`
+      + `<FileImportButton onImport={(v) => updateField('someMode', v[0])} />`
+    expect(controlFor(viaComponent, viaComponent.indexOf('updateField'), file)).toBe('FileImportButton')
   })
 })

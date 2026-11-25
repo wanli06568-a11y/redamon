@@ -129,6 +129,10 @@ Configured **per-user** in the webapp UI (`/settings`), not in `.env`.
 
 OpenAI-compatible (Ollama) providers expose an optional reasoning control in **Global Settings → LLM Providers**. The webapp persists the enabled state and selected `low`, `medium`, `high`, or `max` effort per provider. When enabled, the agent forwards the value as `reasoning_effort` through the OpenAI-compatible chat-completions API; when disabled it sends nothing, preserving the model's default. `max` is available for models that support it, while models with binary thinking may treat effort levels identically. Enabling reasoning on a model without the thinking capability makes the endpoint reject the request with a 400 (`"<model>" does not support thinking`); `retry_llm_call` self-heals this by dropping `reasoning_effort` and retrying once, so a misconfigured provider degrades gracefully instead of failing every call.
 
+**Agent in the Loop** (`loop/mcp`) is not a provider: with `AGENT_IN_THE_LOOP_ENABLED=true` it appears in the chat model picker, and every model call of a chat run becomes a step that the person's own agent (Claude Code, Codex) answers over the MCP server. It needs no provider key and works only in chat runs; every other model picker hides it and every builder outside a chat run refuses it (`loop_model_not_supported_here`). Rules for new model call sites: the `agent-in-the-loop` skill; setup: the wiki page `Agent-in-the-Loop`.
+
+Turning it off is the switch alone. Before **reverting** its code, reset every project and user row still on a `loop/` model first (the SQL block under "Turning it off for good" in [README.MCP.SERVER.md](README.MCP.SERVER.md#9-agent-in-the-loop)), or `parse_model_provider` would route `loop/mcp` to OpenAI with the user's key.
+
 ### Infrastructure
 
 | Technology | Role | Official Docs |
@@ -190,7 +194,8 @@ settings fetch.
 |---------|--------|---------|
 | **`redamon`** (`redamon-network`) | bridge (default) | Inter-service communication for webapp, agent, worker, databases |
 | **`orchestrator-net`** (`redamon-orchestrator-net`) | bridge | **Isolation network** for the privileged recon-orchestrator. Shared only with the webapp (multi-homed) and the on-demand Ollama judge, so a compromised worker cannot reach the orchestration API. |
-| **`pentest-net`** | 172.28.0.0/16 | Isolated scanning network — Kali sandbox, MCP tools, and target containers (guinea pigs) |
+| **`pentest-net`** (`<project>_pentest-net`) | 172.28.0.0/16 | Isolated scanning network — the capture proxy and target containers (guinea pigs). No default compose service sits on it, so `redamon.sh` creates it as compose would (`_ensure_pentest_net`, in install, up, up dev and update) and purge removes it |
+| **`redamon-sbx-<key>`** | one `/28` of `10.214.0.0/16` each | One per person and view, created and removed at run time by the recon orchestrator (`recon_orchestrator/sandbox_manager.py`): that person's Kali sandbox instances, the agent (alias `agent`) and the capture proxy, both attached with packet forwarding off. Not internal: the tools need NAT egress. A lab is connected to it by hand with `docker network connect` ([README.KALI_SANDBOX.md](README.KALI_SANDBOX.md)) |
 | **`codefix-net`** (`redamon-codefix-net`) | bridge, auto subnet | CodeFix build sandboxes only: NAT egress so builds can fetch dependencies, and no RedAmon service on it. The orchestrator creates it on demand |
 | **`plugins-net`** (`redamon-plugins-net`) | bridge, `internal` | Plugin platform only: the plugin runner and the plugin-gateway proxy. No route out |
 | **`plugins-edge`** (`redamon-plugins-edge`) | bridge, `internal` | Plugin platform only: the plugin-gateway proxy and the webapp, which joins it through `docker-compose.plugins.yml` |
@@ -198,9 +203,10 @@ settings fetch.
 > **Worker isolation.** The `recon-orchestrator` holds the Docker socket and is
 > the privileged component. It is **not** on `redamon`; it sits alone on
 > `orchestrator-net` with only the webapp and the Ollama judge, and its host port
-> is bound to `127.0.0.1`. The `kali-sandbox` worker therefore has no path to it
-> (DNS `NXDOMAIN` + the gateway back-door is closed). The worker is not given the
-> `INTERNAL_API_KEY`, so a compromised worker holds no master credential. The
+> is bound to `127.0.0.1`. A Kali sandbox, which sits only on its own
+> `redamon-sbx-<key>` network, therefore has no path to it (DNS `NXDOMAIN` + the
+> gateway back-door is closed). A sandbox is not given the `INTERNAL_API_KEY` or any
+> other service key, so a compromised sandbox holds no master credential. The
 > recon containers the orchestrator spawns receive a filtering broker socket
 > (not the raw Docker socket), so they can only create the known tool images and
 > cannot mount the host filesystem or run privileged.
@@ -225,7 +231,7 @@ Every service in `docker-compose.yml`; host ports are the defaults of their `${.
 | `kb-refresh` | redamon-kb-refresh | — | Opt-in knowledge-base refresher on the agent image (profile: kb-refresh) |
 | `recon-orchestrator` | redamon-recon-orchestrator | 8010 (127.0.0.1) | Spawns the recon, GVM, GitHub-hunt, TruffleHog, supply-chain and AI-surface containers via Docker SDK |
 | `docker-broker` | redamon-docker-broker | internal | Filtering Docker socket proxy the spawned recon containers get instead of the raw socket |
-| `kali-sandbox` | redamon-kali | 8000, 8002–8005 (127.0.0.1) | The five MCP tool servers (network-recon, nuclei, metasploit, nmap, playwright; `SERVERS` in `mcp/servers/run_servers.py`); also the progress streams (8013, 8014), ngrok API (4040), tunnel manager (8015) and terminal (8016) on 127.0.0.1, and 4444 open for direct reverse shells |
+| `kali-sandbox` | (profile: tools; image `redamon-kali-sandbox:latest`) | — | The Kali image, built, never started by compose. The recon orchestrator starts one container from it per person and view, `redamon-kali-<key>-<instance>`, on that person's own network: the five MCP tool servers (network-recon, nuclei, metasploit, nmap, playwright; `SERVERS` in `mcp/servers/run_servers.py`) on 8000 and 8002–8005, the progress streams (8013, 8014), the tunnel manager (8015), the terminal (8016), ngrok's API (4040, loopback) and the reverse-shell listener. None is published, except one port per sandbox from `KALI_SANDBOX_PORT_POOL` when set ([README.KALI_SANDBOX.md](README.KALI_SANDBOX.md)) |
 | `postgres` | redamon-postgres | 5432 (127.0.0.1) | PostgreSQL database |
 | `neo4j` | redamon-neo4j | 7474, 7687 (127.0.0.1) | Neo4j graph database |
 | `gvmd` | redamon-gvm-gvmd | internal | GVM daemon (vulnerability scanner) |
@@ -282,6 +288,7 @@ redamon/
 │   │   ├── guardrail.py            #     Soft (LLM) scope guardrail — prevents scanning unauthorized targets
 │   │   ├── hard_guardrail.py       #     Deterministic, non-disableable target blocklist
 │   │   ├── roe_gate.py             #     RoE + recon-budget gate every executor path asks before a tool runs
+│   │   ├── web_sources.py          #     Pure web helpers shared by Tradecraft and URL import (links, GitHub URLs, sitemaps, HTML/PDF text)
 │   │   ├── chat_persistence.py     #     Saves conversation history to PostgreSQL via webapp API
 │   │   ├── report_summarizer.py    #     Generates pentest report summaries from agent sessions
 │   │   ├── streaming.py            #     WebSocket event emission (status, thoughts, tool output)
@@ -291,6 +298,26 @@ redamon/
 │   │   ├── config.py               #     Orchestrator configuration constants
 │   │   ├── json_utils.py           #     JSON serialization helpers
 │   │   └── debug.py                #     Debug utilities
+│   ├── tradecraft/                 #   Tradecraft: an account's library of knowledge sites (README.TRADECRAFT.md)
+│   │   ├── api.py                  #     Master-key /tradecraft/v2/* routes: jobs, Check URL, focus preview, Read now, convert
+│   │   ├── jobs.py                 #     Ingestion job runner: per-owner queues, 2 per copy, leases, cancel by flag
+│   │   ├── ingest/                 #     The pipeline's stages: fetch, detect, map builders, crawl, focus, store, cards, tags…
+│   │   ├── store.py, db.py         #     The page store: keyed raw SQL on its own Postgres pool of 5
+│   │   ├── runtime.py, overlay.py  #     A run's catalog binding and its registry entries
+│   │   ├── agent_tools.py          #     tradecraft_search, tradecraft_lookup, tradecraft_ask
+│   │   ├── library/                #     Search, reading by section, page IDs, coverage map, hints
+│   │   ├── librarian/              #     The librarian sub-graph and its checks
+│   │   ├── convert.py              #     Converts 1.x resources without crawling
+│   │   └── net.py, clock.py        #     The only web boundary and the only clock (tests swap both)
+│   ├── workspace_import/           #   Folder/archive uploads and URL imports into the Agent Workspace
+│   │   ├── extract.py              #     safe_extract: hand-written extraction, real-byte caps, no links or devices
+│   │   ├── staging.py              #     /workspace/.staging op dirs, disk-reservation ledger, boot swap recovery
+│   │   ├── place.py                #     Atomic placement: Keep both / Replace (crash-safe swap) / Fail
+│   │   ├── busy.py                 #     Paths a running import will replace; drawer and fs_* writes refuse them
+│   │   ├── executor.py             #     Bounded thread pool for import CPU/disk work (never the default pool)
+│   │   ├── downloads.py            #     Streaming file and archive downloads (attachment + nosniff)
+│   │   ├── http_routes.py          #     Master-key /workspace/* routes of the package (job status, ...)
+│   │   └── errors.py / limits.py   #     Failure codes with fixed sentences; env caps and the URL-import switch
 │   ├── cypherfix_triage/           #   Vulnerability triage agent
 │   │   ├── orchestrator.py         #     Hybrid orchestrator: static Cypher + ReAct analysis
 │   │   ├── state.py                #     TriageFinding, RemediationDraft, TriageState
@@ -489,7 +516,7 @@ The agent is an autonomous AI pentester built on **LangGraph** implementing the 
 
 The orchestrator is built as a LangGraph graph with these nodes:
 
-- **`initialize_node`** — Sets up the LLM, loads project settings, establishes MCP connections to the Kali sandbox.
+- **`initialize_node`** — Sets up the LLM and loads project settings. The Kali MCP servers are reached only when a tool first needs them, in the sandbox of the run's person.
 - **`think_node`** — LLM reasoning step. Outputs either a tool call, a multi-step plan, or a text response.
 - **`execute_tool_node`** — Runs the selected tool and records the result. Supports parallel execution of independent tools via `asyncio.gather()`.
 - **`execute_plan_node`** — Executes a multi-step plan the LLM has produced.
@@ -512,7 +539,7 @@ Phase transitions happen automatically — the agent classifies its own actions 
 
 **Tool execution:**
 
-- **MCP tools** — Security tools (Network Recon, Nuclei, Metasploit, Nmap, Playwright) run in the `kali-sandbox` container and are accessed via the MCP protocol through `langchain-mcp-adapters`. Each server has its own URL in the agent's environment (`MCP_NETWORK_RECON_URL` is `http://kali-sandbox:8000/sse`, and so on for `MCP_NUCLEI_URL`, `MCP_METASPLOIT_URL`, `MCP_NMAP_URL`, `MCP_PLAYWRIGHT_URL`).
+- **MCP tools** — Security tools (Network Recon, Nuclei, Metasploit, Nmap, Playwright) run in the Kali sandbox of the person the run belongs to (the run's actor, never the project's owner) and are accessed via the MCP protocol through `langchain-mcp-adapters`. `agentic/sandbox_router.py` asks the webapp gateway for that person's sandbox (the orchestrator starts it on first need), takes a lease for the run, and keeps one MCP client per sandbox instance with that instance's own address and bearer token. See [README.KALI_SANDBOX.md](README.KALI_SANDBOX.md).
 - **Native tools** — Neo4j Cypher queries (text-to-Cypher via LLM), Tavily web search, Shodan API, and Google Dork are implemented directly in Python within `tools.py`.
 
 **WebSocket streaming:**
@@ -652,7 +679,7 @@ All REST endpoints live in `webapp/src/app/api/`. The main route groups:
 | Agent | `http://agent:8080` |
 | Recon Orchestrator | `http://recon-orchestrator:8010` (reachable **only from the webapp** — on `orchestrator-net`, not `redamon`) |
 | Webapp | `http://webapp:3000` (the orchestrator reaches it via its own `WEBAPP_API_URL` for RoE/guardrail pre-flight) |
-| Kali Sandbox (MCP) | `http://kali-sandbox:8000/sse` (requires `Authorization: Bearer $MCP_AUTH_TOKEN`) |
+| Kali Sandbox (MCP) | `http://redamon-kali-<key>-<instance>:8000/sse` and the other server ports, one container per person, resolvable only on that person's `redamon-sbx-<key>` network; each instance checks its own random bearer token. The agent gets both from the webapp gateway |
 | Neo4j | `bolt://neo4j:7687` |
 | PostgreSQL | `postgresql://redamon:<POSTGRES_PASSWORD>@postgres:5432/redamon` (password from `.env`, generated on fresh install) |
 | Plugin runner | `http://plugin-gateway:7072` (`PLUGIN_RUNNER_URL`: the supervisor, through the proxy, over `plugins-edge`) |
@@ -672,7 +699,7 @@ plugins volume and serves the Gateway. When the runner is down, actions answer
 |------|---------|
 | Catalog and downloads | `catalog.ts` (Ed25519 signature over the exact bytes; the highest serial is kept in `plugin_platform_state`; a catalog never expires), `keyring.ts` (the official public keys, plus `PLUGINS_EXTRA_TRUSTED_KEYS`), `fetchRemote.ts` (https only, `PLUGINS_DOWNLOAD_HOSTS` on every redirect hop) |
 | Archives and the volume | `archive.ts` (strict ustar reader), `installChecks.ts` (checksum, manifest, screens, in memory), `staging.ts` (the plugins volume layout) |
-| Plugin Manager | `lifecycle.ts`, `lifecycleRoutes.ts` (admin role read from the database), `registry.ts` (`plugin_installs`, the source of truth), `migrations.ts`, `reconcile.ts`, `runnerClient.ts` |
+| Plugin Manager | `lifecycle.ts`, `lifecycleRoutes.ts` (`platform:plugins`, asked of the account read from the database), `registry.ts` (`plugin_installs`, the source of truth), `migrations.ts`, `reconcile.ts`, `runnerClient.ts` |
 | Gateway | `gateway.ts`, `callToken.ts`, `permissions.ts`, `dataStore.ts`, `transcript.ts` + `redact.ts` (masked session reads), `llmBudget.ts`, `jobs.ts` |
 | Skill-text overrides | `overrides.ts`, `overrideOps.ts`, `overrideDelivery.ts` (approved versions into the agent's settings payload), `skillPartsRegistry.ts`, `reviewModel.ts`, `riskFlags.ts`, `textDiff.ts` |
 | Contract | `schemas/` (zod manifest, screen and catalog schemas; `schemas/json/` is generated by `npm run plugins:schemas`), `extensionPoints.ts`, `contributions.ts`, `platformVersion.ts` |
@@ -739,7 +766,7 @@ cp docker-compose.dev.yml docker-compose.override.yml
 docker compose --profile tools build
 
 # Start core services (without GVM):
-docker compose up -d postgres neo4j recon-orchestrator kali-sandbox agent webapp
+docker compose up -d postgres neo4j recon-orchestrator agent webapp
 
 # Or start all services (with GVM):
 docker compose up -d
@@ -769,18 +796,19 @@ This is the most important table for day-to-day development. It tells you exactl
 
 | What you changed | Action needed | Why |
 |---|---|---|
-| `webapp/src/**`, `webapp/server_actions/**` | Dev mode (`./redamon.sh up dev`): **nothing**. Otherwise `docker compose build webapp && docker compose up -d webapp` | `docker-compose.dev.yml` mounts `./webapp` and runs `next dev` (fast refresh); the default stack runs a built image with no source mount, and `./redamon.sh update` rebuilds it for any `webapp/` change |
+| `webapp/src/**`, `webapp/server_actions/**` | Dev mode (`./redamon.sh up dev`): **nothing**. Otherwise `docker compose build webapp && docker compose up -d webapp` | `docker-compose.dev.yml` mounts `./webapp` and runs `next dev` (fast refresh); the default stack runs a built image with no source mount, and `./redamon.sh update` rebuilds it for any `webapp/` change and for a `VERSION` bump (the image bakes the version it reports as a build argument) |
 | `agentic/**/*.py` | `docker compose build agent && docker compose up -d agent` | Source code is baked into the image; rebuild is required |
 | `recon_orchestrator/**/*.py` | `docker compose restart recon-orchestrator` | The source is mounted (`./recon_orchestrator:/app`) but uvicorn runs without `--reload` (`recon_orchestrator/Dockerfile`), so the process keeps the old code until it restarts; `update` restarts it |
 | `recon/**/*.py` | **Nothing** for the next scan; `docker compose restart recon-orchestrator` for `recon/project_settings.py` or `recon/settings_registry.py` | Each scan container gets the host's `recon/` bind-mounted; the orchestrator imports those two files for `/defaults`. `update` also rebuilds the recon image, whose baked copy runs where the orchestrator cannot resolve the host path (Docker Desktop / WSL2) |
-| `recon_settings/**` | `python3 recon_settings/build.py`, then rebuild the agent and the webapp, `docker compose --profile tools build recon`, and `docker compose restart recon-orchestrator` | `build.py` rewrites the generated copies (one under `webapp/`). The agent bakes `recon_settings/` and refuses every RoE upload with a 503 once its registry digest differs; the recon image bakes a fallback copy; the orchestrator loads its read-only mount at start. `update` does all of it |
-| `mcp/servers/**/*.py` | `docker compose restart kali-sandbox` | Mounted over the baked copy (`./mcp/servers:/opt/mcp_servers`); the servers load their modules at startup |
-| `mcp/kali-sandbox/**`, `mcp/requirements.txt` | `docker compose build kali-sandbox && docker compose up -d kali-sandbox` | Baked into the kali image (pip constraints, the adkc helpers, the motd, the entrypoint); `update` rebuilds it |
-| `graph_db/**/*.py` | `docker compose build agent && docker compose up -d agent`, `docker compose restart recon-orchestrator`, and `docker compose restart kali-sandbox` for `resource_governor.py` | The agent image bakes its own copy: every agent graph read and the Mute Rules preview and apply run from it. The orchestrator imports `Neo4jClient` from its read-only mount, and kali's terminal server imports `graph_db.resource_governor` from its mount. Scan containers get `graph_db` bind-mounted. `update` rebuilds the agent, restarts the orchestrator and rebuilds the recon, vuln-scanner and github-secret-hunter images (their baked copy is the fallback), but does not restart kali |
+| `recon_settings/**` | `python3 recon_settings/build.py`, then rebuild the agent and the webapp, `docker compose --profile tools build recon ai-attack-surface`, and `docker compose restart recon-orchestrator` | `build.py` rewrites the generated copies (one under `webapp/`). The agent bakes `recon_settings/` and refuses every RoE upload with a 503 once its registry digest differs; the recon image bakes a fallback copy; the ai-attack-surface image bakes the only copy its target loader reads (the IP-mode hostname rule), since its spawn mounts no `recon_settings/` (`scanners/ai_attack_surface_scan/Dockerfile`); the orchestrator loads its read-only mount at start. `update` does all of it |
+| `mcp/servers/**/*.py` | **Nothing** | Every Kali sandbox mounts them read-only at `/opt/mcp_servers` and its servers load their modules at startup. The orchestrator fingerprints the folder (the `redamon.sandbox.servers` label): at its next idle check (every 60 s) a running sandbox on older server code is marked draining, stops once its leases end, and the next use starts a new instance on the new code |
+| `mcp/kali-sandbox/**`, `mcp/requirements.txt` | `docker compose --profile tools build kali-sandbox` | Baked into the kali image `redamon-kali-sandbox:latest` (pip constraints, the adkc helpers, the motd, the entrypoint); a running sandbox on an older image id drains onto the new one the same way. `update` rebuilds it |
+| `graph_db/**/*.py` | `docker compose build agent && docker compose up -d agent` and `docker compose restart recon-orchestrator` | The agent image bakes its own copy: every agent graph read and the Mute Rules preview and apply run from it. The orchestrator imports `Neo4jClient` from its read-only mount, and kali's terminal server imports `graph_db.resource_governor` from each sandbox's read-only `/opt/graph_db` mount when the sandbox starts, so a running sandbox loads a change at its next start (after it stops idle, or a Stop in the admin Operations view). Scan containers get `graph_db` bind-mounted. `update` rebuilds the agent, restarts the orchestrator and rebuilds the recon, vuln-scanner and github-secret-hunter images (their baked copy is the fallback) |
 | `graph_db/node_filters/catalog.yaml` | `python3 graph_db/node_filters/build.py`, then rebuild the agent | The Mute Rules catalog is compiled into `graph_db/node_filters/catalog.json` (the engine) and `webapp/src/lib/nodeFilters/catalog.json` (the page). Editing the YAML alone changes nothing, and the unit gate's `build.py --check` fails on a stale copy |
 | `services/knowledge_base/**` | `docker compose build agent && docker compose up -d agent` (only `docker compose restart agent` for `kb_config.yaml`) | The package is COPY-baked into the agent image; `kb_config.yaml` is mounted over it. A running `kb-refresh` (same image) is not recreated by `update`: `docker compose --profile kb-refresh up -d kb-refresh` |
 | `services/docker_broker/**` | `docker compose build docker-broker && docker compose up -d docker-broker` | `broker.py` is baked into the image; `update` rebuilds it |
-| `scanners/{gvm_scan,github_secret_hunt,trufflehog_scan,supply_chain_scan,ai_attack_surface_scan}/**/*.py` | **Nothing** for the next scan | The orchestrator bind-mounts each folder into the scan container it spawns. A `Dockerfile` or requirements change needs `docker compose --profile tools build <service>` (`vuln-scanner`, `github-secret-hunter`, `trufflehog-scanner`, `supply-chain`, `ai-attack-surface`); `update` rebuilds the first three on any change in their folder, the last two only on those files |
+| `scanners/{gvm_scan,github_secret_hunt,trufflehog_scan,supply_chain_scan,ai_attack_surface_scan}/**/*.py` | **Nothing** for the next scan; `docker compose restart recon-orchestrator` too for a `.py` file at the top of `trufflehog_scan/` | The orchestrator bind-mounts each folder into the scan container it spawns. A `Dockerfile` or requirements change needs `docker compose --profile tools build <service>` (`vuln-scanner`, `github-secret-hunter`, `trufflehog-scanner`, `supply-chain`, `ai-attack-surface`); `update` rebuilds the first three on any change in their folder, the last two only on those files. The orchestrator also imports the TruffleHog source registry (`trufflehog_scan/{sources,findings}.py`, through `recon_orchestrator/trufflehog_registry.py`) from its own read-only mount and keeps it cached: it validates a TruffleHog start, gates its credentials and redacts its findings with it. So `update` also restarts the orchestrator when a `.py` file at the top of `trufflehog_scan/` changes, and `tests/redamon_update_map_test.sh` derives that from the imports |
+| `scanners/supply_chain_common/**` | **Nothing** for the next scan; recreate a running traffic-ingest (`update` does: it reconciles a running capture pair on every run) | Bind-mounted into the supply-chain scan and analyzer containers the orchestrator spawns, and into traffic-ingest by `docker-compose.yml`, which imports `supply_chain_common.intel` once at start |
 | `scanners/{baddns_scan,wcvs,codefix_sandbox,supply_chain_analyzer}/**` | `docker compose --profile tools build <service>` (`baddns-scanner`, `wcvs`, `codefix-sandbox`, `supply-chain-analyzer`) | Build-only images with their code baked in, run per scan; `update` rebuilds the one whose folder changed |
 | `scanners/capture_proxy/**`, `recon_orchestrator/{hard_guardrail,ip_denylist}.py` | `docker compose --profile capture build capture-proxy` | Both capture services run that image, which the orchestrator starts on demand and never builds; it also bakes the two orchestrator guard files. `update` rebuilds it and moves a running proxy onto it |
 | `webapp/package.json` (new dep) | `docker compose build webapp && docker compose up -d webapp` | New npm packages require image rebuild |
@@ -809,7 +837,9 @@ docker compose logs --tail=200 agent            # Last 200 lines
 # ─── Shell Access ────────────────────────────────────────────────────────
 docker compose exec agent bash                  # Shell into agent container
 docker compose exec webapp sh                   # Shell into webapp (Alpine, no bash)
-docker compose exec kali-sandbox bash           # Shell into Kali sandbox
+docker ps --filter label=redamon.sandbox=1 \
+  --format '{{.Names}}  {{.Label "redamon.sandbox.user"}}'  # Kali sandboxes and their person
+docker exec -it redamon-kali-<key>-<instance> bash  # Shell into one person's Kali sandbox
 docker compose exec postgres psql -U redamon    # PostgreSQL interactive shell
 
 # ─── Rebuild ─────────────────────────────────────────────────────────────
@@ -835,7 +865,6 @@ docker compose exec postgres psql -U redamon -c "SELECT * FROM \"Project\" LIMIT
 # ─── Service Management ─────────────────────────────────────────────────
 docker compose ps                               # Check all container statuses
 docker compose build agent && docker compose up -d agent  # Rebuild agent (code baked into image)
-docker compose restart kali-sandbox              # Restart kali-sandbox (code volume-mounted)
 docker compose down && docker compose up -d     # Full restart (preserves data)
 docker compose down -v && docker compose up -d  # DANGER: deletes ALL data (volumes)
 
@@ -1096,7 +1125,7 @@ ps aux | grep uvicorn
 |---------|-------|-----|
 | Container keeps restarting | Missing Python package or import error | Check logs: `docker compose logs agent --tail=50`, then fix the import and rebuild if needed |
 | WebSocket connection refused | Agent not ready yet | Wait a few seconds; check logs for "Uvicorn running" |
-| Tool execution timeout | MCP server (Kali sandbox) not responding | `docker compose restart kali-sandbox`, then `docker compose restart agent` |
+| Tool execution timeout | MCP server in the person's Kali sandbox not responding | Find it with `docker ps --filter label=redamon.sandbox.user=<user-id>` and read `docker logs <container>`; stop it in the admin **Operations** view (Kali sandboxes, **Stop**), and the next Kali call starts a new one |
 | "Settings fetch failed" | Webapp not reachable from agent | Ensure webapp is running: `docker compose ps webapp` |
 | LLM API error (401/429) | Invalid or rate-limited API key | Check/update API key in webapp `/settings` |
 
@@ -1169,11 +1198,13 @@ You do not write a `.env` by hand: `./redamon.sh install` creates it with the ge
 
 ### Variables in `docker-compose.yml` (with defaults)
 
-These use Docker Compose's `${VAR:-default}` syntax. Override them in `.env` if needed. The table is a selection, the variables a developer meets first. Every variable the stack reads is in [`.env.example`](../../.env.example), with its comment, and `tests/test_env_example_keys.py` checks that each one is forwarded by a compose file or read by `redamon.sh`.
+These use Docker Compose's `${VAR:-default}` syntax. Override them in `.env` if needed. The table is a selection, the variables a developer meets first. [`.env.example`](../../.env.example) holds the optional knobs an operator tunes, each with its comment (the memory governor and resource caps, the KB embedding API, the RBAC switches, the inbound MCP server, Agent in the Loop, the plugin platform and more), and names the generated secrets in its header; `tests/test_env_example_keys.py` checks that each key it sets is forwarded by a compose file or read by `redamon.sh`. It is not the full list: the compose files (`docker-compose.yml`, `docker-compose.dev.yml`, `docker-compose.plugins.yml`) read over a hundred more `${VAR}` names, among them every variable in the table below, internal defaults, per-service caps and lab hooks. Each of those has its fallback in the compose file, which is where to look one up, except `POSTGRES_PASSWORD` and `NEO4J_PASSWORD`, which have none and which `redamon.sh` generates.
 
 > **Secrets are auto-generated on install (since 5.3.1).** `redamon.sh` writes
-> strong random values for `POSTGRES_PASSWORD`, `NEO4J_PASSWORD` and
-> `MCP_AUTH_TOKEN` into `.env` on a **fresh** install (and warns, without
+> strong random values for `POSTGRES_PASSWORD`, `NEO4J_PASSWORD`,
+> `MCP_AUTH_TOKEN` and `TUNNEL_AUTH_TOKEN` into `.env` on a **fresh** install (the
+> last two are read by nothing, since every Kali sandbox gets its own random pair; they
+> stay because the single-host deploy's secrets gate checks them) (and warns, without
 > changing anything, if an existing DB volume is still on the old default). The
 > `${VAR:-default}` fallbacks below are only used when the variable is left
 > unset — they are **not** the value a normal install runs with.
@@ -1187,13 +1218,76 @@ These use Docker Compose's `${VAR:-default}` syntax. Override them in `.env` if 
 | `POSTGRES_PASSWORD` | *(required, no fallback; Postgres refuses to start if unset)* | PostgreSQL password, **auto-generated on fresh install** |
 | `POSTGRES_DB` | `redamon` | PostgreSQL database name |
 | `NEO4J_PASSWORD` | *(required, no fallback; Neo4j refuses to start if unset)* | Neo4j password, **auto-generated on fresh install** |
-| `MCP_AUTH_TOKEN` | *(required; empty ⇒ MCP servers fail closed / reject)* | Bearer token the agent presents to the Kali MCP servers, **auto-generated on fresh install** |
+| `MCP_AUTH_TOKEN` | *(empty)* | **Auto-generated on fresh install** and read by nothing (the agent's compose environment blanks it): each Kali sandbox has its own random bearer token, which the agent gets from the webapp gateway. Kept for the single-host deploy's secrets gate |
 | `POSTGRES_PORT` | `5432` | Host port for PostgreSQL (bound to `127.0.0.1`) |
 | `NEO4J_HTTP_PORT` | `7474` | Host port for Neo4j Browser UI (bound to `127.0.0.1`) |
 | `NEO4J_BOLT_PORT` | `7687` | Host port for Neo4j Bolt protocol (bound to `127.0.0.1`) |
 | `WEBAPP_PORT` | `3000` | Host port for the webapp |
 | `AGENT_PORT` | `8090` | Host port for the agent API (maps to internal :8080) |
 | `RECON_ORCH_PORT` | `8010` | Host port for the recon orchestrator |
+
+### RBAC feature switches (webapp)
+
+Read only by [`webapp/src/lib/authz/flags.ts`](../../webapp/src/lib/authz/flags.ts). Each defaults to `false` in `docker-compose.yml`, but `./redamon.sh` install, update and up write the five `RBAC_*_ENABLED` switches `true` into `.env` when the line is missing or blank (`ensure_auth_secrets`) and never change a value already there, so a stack it manages runs with all five on until the operator writes `false`. Sharing still waits for Root's sharing policy, which is off until Root turns it on. `true`, `1` or `yes` turn a switch on, and any other value reads off. A switch whose requirement is off reads off too, with one `[rbac]` warning per webapp process. Recreate the webapp after a change (`./redamon.sh up`).
+
+After turning `RBAC_PERMISSIONS_ENABLED` on or off, also run `docker compose restart agent`, or have everyone reload their open chat tabs. An agent chat socket keeps the approval permissions its ticket carried when it opened (the `cap` claim, [README.SECURITY_POSTURE.md](README.SECURITY_POSTURE.md) §9). Recreating the webapp does not close it, because the browser talks to the agent directly. Until a tab reconnects, its phase approvals and dangerous-tool confirmations follow the switch it opened under. The restart closes every chat socket and stops the runs in progress, so do it when no run matters.
+
+| Variable | Default | Turns on | Requires |
+|----------|---------|----------|----------|
+| `REDAMON_SHARED_TOOLS_COMPAT` | `false` | The pre-upgrade behaviour of the five shared tools for accounts created before the upgrade (escape hatch) | none |
+| `RBAC_IDENTITY_ENABLED` | `true` (written by `redamon.sh`) | Root powers and protections, account status and disable, invites and reset links, must-change password, instance settings, email step-up, session lifetimes | none |
+| `RBAC_PERMISSIONS_ENABLED` | `true` (written by `redamon.sh`) | Stored permission sets, overrides and profiles, the assignment UI, impersonation rules | `RBAC_IDENTITY_ENABLED` |
+| `RBAC_SHARING_ENABLED` | `true` (written by `redamon.sh`) | Project collaborators, the share dialog, Shared with me, the activity feed, oversight | `RBAC_PERMISSIONS_ENABLED` |
+| `RBAC_SHARING_WRITE_ENABLED` | `true` (written by `redamon.sh`) | Read + Write sharing and its toggles, consent, transfer, the deletion wizard, conversation sharing | `RBAC_SHARING_ENABLED` |
+| `RBAC_GOVERNANCE_ENABLED` | `true` (written by `redamon.sh`) | The IAM console, quotas, per-plugin allowlists, device sessions, instance providers | `RBAC_PERMISSIONS_ENABLED` |
+
+`RBAC_IDENTITY_ENABLED` turns on Root, account status, invites and reset links, forced password changes, the password policy, email step-up, the session lifetimes and the instance settings (the tunnel and TrafficMind as one row). Its data is ready before it is turned on: the boot backfills `backfill-rbac-instance-settings.mjs` (copies the tunnel and capture values in force from the account rows, again at every boot while the switch is off) and `backfill-rbac-root.mjs` (picks an unconfirmed Root among the admins with a password) run whatever the switch, after `db push` in both startup lists, never fatal. Three things also run whatever the switch: the session-version comparison (only the host commands raise the version while it is off), the enable route, and the same-origin JSON check of the identity routes. `./redamon.sh update` confirms Root only with it on in `.env`; `./redamon.sh set-root <email>` works either way. Turning it off again is the roll-back: the account rows are the truth again, and an account disabled meanwhile stays disabled until an admin enables it (the enable route works with the switch off) or a host reset re-enables it.
+
+`RBAC_PERMISSIONS_ENABLED` turns on the stored permissions: the member permission sets, the overrides and the admin profiles count, the management routes (`/api/admin/permission-sets`, `/api/admin/admin-profiles`, `/api/users/[id]/permissions`) answer instead of 404, the Users page offers **Permissions**, invites and creates accept `sets`, MCP tokens are capped by their owner's permissions, and act-as follows the impersonation rules (reason, duration, password, banner, never-list). With it off every account resolves to its account type's default, which is exactly the behaviour before the switch, so the route checks (every route asks `can()` whatever the switch) answer as before: the live matrix's `baseline p1 p2` files give the same results with it on and off while every member is on *Default member*. Its one boot step, `backfill-rbac-legacy-overrides.mjs` (after `backfill-rbac-root.mjs` in both startup lists), runs only with it on: it turns the legacy grants an admin kept into 90-day overrides and lets the undecided ones lapse, once, under the legacy-grant lock. Turning it off is the roll-back: the rows stay and are ignored, and the legacy grants count again.
+
+`RBAC_SHARING_ENABLED` turns on read sharing, and a share counts only while Root's instance sharing policy is on too (`instance_settings.sharing_policy`, `{}` by default, which reads as off). Only the confirmed Root changes the policy, with Root's password: on the IAM console's Instance page, which needs `RBAC_GOVERNANCE_ENABLED` as well, or without that switch through the route behind it, `PUT /api/admin/instance-settings` with `{"sharingPolicy": {"enabled": true}, "stepUpPassword": "<Root's password>"}` from a browser tab signed in as Root (the developer console's `fetch`; the route is same-origin and takes the policy's settings by name). On an instance whose Root is unconfirmed a test window sets it by SQL, `UPDATE instance_settings SET sharing_policy = '{"enabled":true}'`, and puts `{}` back after. With either off no share or break-glass row is read: the share routes, the activity feed, the oversight list and break-glass answer 404 and every project is its owner's only (with the switch off `/api/projects/[id]/my-access` answers 404 too and no project read carries `myAccess`). Its data is additive (`project_collaborators`, `project_break_glass`, and `include_shared_projects` / `project_allowlist` on `mcp_access_tokens` at their defaults). Turning it off is the roll-back: every project is private again and the shares wait for the next time. With sharing in force every admin holding `projects:oversee` (*Full admin*, *Security auditor*) reads every project, audited. The expiry sweep runs from the recon orchestrator's reaper every `RBAC_SWEEP_INTERVAL` seconds (300; forwarded by `docker-compose.yml`, so a change needs the orchestrator recreated) and reads nothing of a part whose switch is off.
+
+`RBAC_SHARING_WRITE_ENABLED` turns on Read + Write sharing. A write share counts only while sharing is in force and Root's policy allows write as well (`maxLevel`, which reads as `write` when the policy leaves it out: with this switch on, `{"enabled":true}` is write sharing in force, and `{"enabled":true,"maxLevel":"read"}` keeps every share at Read). It opens the share dialog's write presets and toggles, the owner's consent (`/api/projects/[id]/access-policy`), conversation sharing and the owner's *Co-owners can read every session of this project*, ownership transfer, and the user-deletion wizard with its deletion plan (offers and Root's forced transfers also need write sharing in force); with it off those routes answer 404, a share stored at Read + Write reads as Read, and deleting a user tears every project down as before. On an instance whose Root is unconfirmed a test window sets the policy by SQL with `maxLevel` written out, `UPDATE instance_settings SET sharing_policy = '{"enabled":true,"maxLevel":"write"}'`, and puts `{}` back after. Its data is additive: `project_access_policies`, `conversation_shares`, `project_transfers`, the nullable `conversations.former_author_id` / `former_author_label` and `scan_schedules.paused_reason`, created by the boot's schema push whatever the switch. Rebuild the agent and the webapp from the same HEAD (every ticket names the project's owner as `ten` and the agent checks it against Postgres at connect, the agent re-checks each answer through `/api/internal/agent/authorize-decision`, and an ownership transfer uses the agent's `POST /graph/retenant` and `GET /agent-sessions/project-work`), then restart the recon orchestrator after the webapp (scan starts carry `actor_user_id`, on which it admits and caps a scan; without one it admits on the tenant, as before). Turning it off is the roll-back: write shares read as Read again (their toggles are kept), the routes above answer 404, a completed transfer stays, and conversations that passed to a project's owner when their author was deleted stay with the owner, read-only.
+
+`RBAC_GOVERNANCE_ENABLED` turns on the IAM console (`/admin`; `/settings/users` sends a user-directory reader there), quotas, per-plugin allowlists, device sessions (a `user_sessions` row and a `sid` claim per sign-in) and the instance LLM providers, and lets Root's audit retention delete. Its data is additive: `user_sessions`, `plugin_access_rules`, `instance_llm_providers`, `permission_set_providers`, `quota_usage`, and `instance_settings.byo_llm_forbidden` (false) and `audit_retention_pending` (null), created by the boot's schema push whatever the switch. Rebuild the webapp and the agent from the same HEAD (the agent routes `instance/` model ids, enforces the daily budget in `agentic/llm_budget.py`, and answers the operations view's `/agent-sessions/all` and the run quota's `/agent-sessions/count`), then restart the recon orchestrator after the webapp (its admission applies the actor's scan quota). With the switch on, the expiry sweep runs two more parts: `devices` (sessions revoked or expired 30 days ago) and `auditRetention` (a due retention change comes into force, then older `audit_log` rows go, except those the code reads back). Turning it off is the roll-back: the console answers 404, quotas and plugin rules are ignored and kept, no device session is written or checked (existing rows wait, unswept, until it is on again; tokens carrying `sid` stay valid), retention stops deleting and a waiting change keeps waiting, and the instance providers are neither offered nor resolved: a project whose model is an `instance/` id fails its runs with `instance_provider_unavailable`, never routed to another provider, until its owner picks another model. `AUDIT_FORWARD` (below) is independent of it.
+
+`RBAC_AUTHZ_CACHE_MS` (blank = `5000`, `0` = no cache, at most `60000`) bounds how long a webapp process keeps an account it read (role, status, session version) while `RBAC_IDENTITY_ENABLED` is on. A change made through the webapp drops the account in the process that made it; another copy, or a host command, sees it within this bound. Sign-in, step-up, user administration, act-as, MCP token minting and WebSocket tickets always read the database. With the identity switch off nothing is cached.
+
+`REDAMON_SHARED_TOOLS_COMPAT` is not a feature switch but the escape hatch of the hardening: the five shared tools (the Kali terminal, every user's shell sessions, the reverse-shell tunnel, the instance-wide emergency stop, every Nuclei template) are an admin's, and members who existed before the upgrade keep the terminal, the sessions and (if they had configured one) the tunnel as legacy grants an admin reviews on the Users page. Set to `true`, it gives all five back to every account created before the upgrade's cutoff (the `system.rbac_legacy_grants_cutoff` audit row, read once per webapp process); accounts created later are never covered. While it is on, admins see a red banner, and each use logs `[rbac] shared-tools compat used` and writes an `rbac.compat_used` audit row. Only `sharedToolAccess` in [`webapp/src/lib/authz/sharedTools.ts`](../../webapp/src/lib/authz/sharedTools.ts) decides with it; `/api/auth/me` passes it to the banner (`webapp/src/lib/authz/sharedToolsCompat.test.ts` fails on any other reader).
+
+#### Downgrading to 7.7.2
+
+A switch turned off is the roll-back inside the release; going back to 7.7.2 is not one. The 7.7.2 boot runs `prisma db push --accept-data-loss` against its own schema, so it drops every table and column added since, with their data: 16 tables and 28 columns, listed with what each holds in `DOWNGRADE_TABLES` and `DOWNGRADE_COLUMNS` of [`webapp/scripts/rbac-upgrade-preview.mjs`](../../webapp/scripts/rbac-upgrade-preview.mjs). `webapp/scripts/rbac-upgrade-preview.test.ts` pins both lists to `schema.prisma` minus the 7.7.2 snapshot (`webapp/src/lib/authz/__fixtures__/schema-7.7.2-fields.json`), so a change that adds a table or a column adds it there too, with its default and what a downgrade loses. On 7.7.2 shares are gone (projects private again: fail closed), sets, overrides and admin profiles are gone (everyone gets their account type's full rights: fail open), disabled and invited accounts still cannot sign in but lose the held password, revoked sessions are valid again until `AUTH_SECRET` changes, and an `instance/` model id would reach OpenAI with the owner's key.
+
+`docker compose exec webapp node scripts/rbac-upgrade-preview.mjs --downgrade` is the read-only report on the running install (every table and column with its rows, the accounts whose rights change, the accounts that cannot sign in, the revoked sessions, the projects on an instance model, the backup command; exit 10 when something would be lost). `--downgrade-sql` prints the statements that reset the `instance/` model ids, without reading the database. The operator's procedure is on the wiki page [Deploying-to-a-Server](https://github.com/samugit83/redamon/wiki/Deploying-to-a-Server#going-back-to-772-after-the-rbac-release): back up, switches off, report, reset the model ids, a new `AUTH_SECRET` when a session was revoked, then check out 7.7.2 and `./redamon.sh install` (`update` would pull the newest release again). Upgrading again recreates the defaults, because every RBAC backfill skips only when its marker and its data are both there and the downgrade leaves the marker: Root is chosen again (unconfirmed), the instance settings are copied again from the account rows, legacy grants are derived again minus those an admin removed, and a disabled or invited account comes back active without a password (`./redamon.sh reset-password`). `bash tests/rbac_upgrade_live.sh downgrade` runs the whole path against the pinned `redamon-webapp:rbac-7.7.2` image.
+
+### Audit forwarding (webapp)
+
+`AUDIT_FORWARD` (default `off` in `docker-compose.yml`, read by [`webapp/src/lib/auditForward.ts`](../../webapp/src/lib/auditForward.ts), independent of the RBAC switches). Set to `stdout`, the webapp prints every row it writes to `audit_log`, `act_as_audit` and `fireteam_settings_audit` once, as one line: `[audit-forward] {"table":"audit_log","id":...,"createdAt":...,"action":...}`, the row as stored. Ship the webapp container's log to a store the database cannot rewrite, and a row edited or deleted later no longer matches its copy (tamper evidence). A row written in a transaction is printed only after that transaction commits, so a refused change leaves no line. `off`, blank or any other value prints nothing (another value logs one `[audit-forward]` warning). The short `[audit] <action> ...` line every row already prints stays. Recreate the webapp after a change (`./redamon.sh up`).
+
+What is not forwarded: the rows the host scripts write with their own database client (`webapp/scripts/*.mjs`: every `backfill-*.mjs`, `set-root.mjs`, `create-admin.mjs`, `reset-password.mjs`) and `tooling/scripts/engagement_derivation_migrate.py`; they stay in the database and in the boot or command output. A failed print never fails the write: it logs an `[audit-forward]` error and the row stands. A new audit writer goes through `auditForward.ts`, and a transaction that writes a row runs in `auditedTransaction`: `webapp/src/lib/auditWriters.static.test.ts` fails otherwise.
+
+### Model provider rate limits (agent)
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `LLM_RATE_LIMIT_MAX_WAIT_S` | `120` | Seconds one model call waits, in total, for a provider's rate limit (HTTP 429) to clear before it gives up. Limits are counted per minute, so keep it above 60; `0` fails at the first 429. A 429 that waiting cannot fix (no credit, a daily quota, one request over the limit) is never waited for. See README.AGENTIC_SYSTEM, *Model Provider Errors and Rate Limits*. |
+
+### Agent Workspace uploads and URL import (agent)
+
+Read by the agent with safe fallbacks: a size or count that is not a positive integer falls back to its default, so a typo can never disable a cap. Every one has a compose default; `.env` needs none of them.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `WORKSPACE_IMPORT_MAX_BYTES` | `2147483648` (2 GiB) | Cap per upload or import: the download and the extracted total each |
+| `WORKSPACE_IMPORT_MAX_ENTRIES` | `50000` | Entries per extraction or import |
+| `WORKSPACE_IMPORT_MIN_FREE_BYTES` | `1073741824` (1 GiB) | Headroom on top of the scan floor: the free disk left after an operation must be `JOB_QUEUE_MIN_FREE_DISK` + this |
+| `JOB_QUEUE_MIN_FREE_DISK` | `10737418240` (10 GiB) | The recon scan dispatcher's disk floor, also given to the agent so imports never take the disk below it (`0` turns that floor off, as it does for the dispatcher) |
+| `WORKSPACE_IMPORT_MAX_JOBS` | `4` | Upload commits and URL imports running at once, across projects (they take no governed background-job slot) |
+| `WORKSPACE_IMPORT_WORKERS` | `2` | Threads of the import pool (extraction, hashing, archive builds); work beyond them waits as `queued` |
+| `WORKSPACE_UPLOAD_CHUNK_BYTES` | `8388608` (8 MiB) | Chunk size of an upload session; keep it well under the web app's 60 MB request cap (`proxyClientMaxBodySize` in `webapp/next.config.ts`) |
+| `WORKSPACE_UPLOAD_SESSION_IDLE_SEC` | `3600` | An upload session idle longer than this is deleted |
+| `WORKSPACE_URL_IMPORT_ENABLED` | `true` | Kill switch for import from a URL; any value but `true`/`1`/`yes` turns it off (the import routes answer 403 `import_disabled`). Folder and archive upload have no switch |
 
 > The MCP servers listen on fixed container ports (8000, 8002–8005, from `SERVERS` in
 > `mcp/servers/run_servers.py`). Their host ports, bound to `127.0.0.1`, come from
@@ -1231,7 +1325,7 @@ All deep-dive documentation lives in the `docs/readmes/` folder alongside this f
 | [README.AGENTIC_SYSTEM.md](README.AGENTIC_SYSTEM.md) | Full pentest agent architecture: ReAct loop, LangGraph state machine, WebSocket protocol, tool specs, multi-objective support, RoE guardrails, EvoGraph attack chains, prompt token optimization |
 | [README.CYPHERFIX_AGENTS.md](README.CYPHERFIX_AGENTS.md) | Triage + CodeFix agents: hybrid architecture, prioritization algorithm, 11 code tools, diff approval flow, GitHub PR integration, WebSocket protocols |
 | [README.KBASE.md](README.KBASE.md) | The Knowledge Base: offline retrieval (FAISS + Neo4j) over curated security datasets, ahead of web search |
-| [README.TRADECRAFT.md](README.TRADECRAFT.md) | Tradecraft Lookup: how a knowledge resource a user adds reaches the agent during a session |
+| [README.TRADECRAFT.md](README.TRADECRAFT.md) | Tradecraft: an account's library of knowledge sites, from ingestion to the agent's search, reads, librarian and hints |
 
 ### Reconnaissance and scanning
 
@@ -1258,6 +1352,7 @@ All deep-dive documentation lives in the `docs/readmes/` folder alongside this f
 | Document | What it covers |
 |----------|----------------|
 | [README.MCP.md](README.MCP.md) | The five MCP tool servers in the Kali sandbox (Network Recon, Nuclei, Metasploit, Nmap, Playwright) |
+| [README.KALI_SANDBOX.md](README.KALI_SANDBOX.md) | The per-person Kali sandboxes: contract, mounts, network, memory admission, lifecycle, leases, the orchestrator, gateway and agent routes |
 | [README.MCP.SERVER.md](README.MCP.SERVER.md) | RedAmon as an inbound MCP server: external agents connecting with a personal access token |
 | [README.WEBAPP.md](README.WEBAPP.md) | Webapp architecture, component tree, page structure |
 | [README.GRAPH_DB.md](README.GRAPH_DB.md) | Neo4j graph utilities |

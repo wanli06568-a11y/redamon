@@ -12,19 +12,17 @@ Endpoints:
 """
 
 import asyncio
-import base64
 import json
 import logging
 import os
 import re
-import shlex
 import time
 from contextlib import asynccontextmanager
-from typing import Any, List, Literal, Optional
+from typing import Annotated, Any, List, Literal, Optional
 
 import httpx
 import websockets
-from fastapi import Depends, FastAPI, File, Form, Query, UploadFile, WebSocket
+from fastapi import Depends, FastAPI, File, Form, Query, Request, UploadFile, WebSocket
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -34,18 +32,42 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from llm_guard import (master_key_is_weak, require_configured_master_auth,
                        require_internal_auth, require_internal_auth_only,
-                       require_master_internal_auth)
+                       require_master_auth_route_refuses_weak,
+                       require_master_internal_auth, require_master_or_job_credential,
+                       require_master_or_run_credential, run_credential_claims,
+                       scan_job_ids, set_run_liveness)
+from kali_auth import note_kali_refusal
+import sandbox_contract
+import sandbox_router
+import sandbox_runs
+import tools
+from sandbox_http import SandboxAnswerRefused, read_answer
 from logging_config import setup_logging
+from agent_in_the_loop import is_loop_llm, is_loop_model, loop_enabled
+from agent_in_the_loop.broker import get_broker
+from agent_in_the_loop.errors import LoopModelNotSupportedHere
+from agent_in_the_loop.routes import router as loop_router
 from orchestrator import AgentOrchestrator
+from project_settings import DEFAULT_AGENT_SETTINGS as _DEFAULT_AGENT_SETTINGS
 from orchestrator_helpers import normalize_content
 from plugin_api import router as plugin_router
+from tradecraft.api import router as tradecraft_v2_router
+from tradecraft.jobs import recover_on_boot as tradecraft_recover_on_boot
 from prompt_safety import wrap_untrusted, UNTRUSTED_OUTPUT_GUIDANCE
 from startup_guard import check_single_worker
-from utils import get_session_count
-from websocket_api import WebSocketManager, websocket_endpoint, MessageType
+from utils import forget_tunnel_status, get_session_count
+from websocket_api import (WebSocketManager, websocket_endpoint, MessageType,
+                           CLOSE_SCOPES, PROXIED_SOCKETS, SOCKET_KINDS, close_sockets,
+                           subscribe_sandbox_status, unsubscribe_sandbox_status)
+import sandbox_hold
 import workspace_fs
 import job_runner
 import ws_job_emitter
+from workspace_import import downloads as _ws_downloads
+from workspace_import import staging as _ws_staging
+from workspace_import import upload_sessions as _ws_upload_sessions
+from workspace_import.errors import ImportFailure, error_body
+from workspace_import.http_routes import reset_project_imports, router as workspace_import_router
 
 # Initialize logging with file rotation
 setup_logging(log_level=logging.INFO, log_to_console=True, log_to_file=True)
@@ -86,6 +108,10 @@ async def lifespan(app: FastAPI):
 
     # Initialize WebSocket manager
     ws_manager = WebSocketManager()
+    # The drawer hears its run's Kali sandbox starting or unavailable, and live sessions or
+    # an active tunnel hold their sandbox (group 1). Neither waits on the gateway here.
+    subscribe_sandbox_status(ws_manager)
+    sandbox_hold.start()
 
     # Background job recovery: flip any meta files marked 'running' on disk
     # (from a previous agent process that died mid-job) to 'interrupted' so
@@ -93,6 +119,13 @@ async def lifespan(app: FastAPI):
     # tasks are gone by definition - this is a state-only fixup.
     reg = job_runner.get_registry()
     reg.recover_on_boot()
+    await tradecraft_recover_on_boot()
+
+    # No upload or import survives a restart. First put back any folder a
+    # Re-sync was swapping when the process died, then empty the staging area.
+    _ws_staging.recover_swaps()
+    _ws_staging.sweep_all()
+    idle_upload_sweeper = asyncio.create_task(_ws_upload_sessions.sweep_idle_forever())
 
     # Wire the JobRegistry to push job_update events through the WS manager
     # so the frontend drawer sees status changes in real time. The emitter
@@ -127,6 +160,10 @@ async def lifespan(app: FastAPI):
     yield
 
     logger.info("Shutting down RedAmon Agent API...")
+    idle_upload_sweeper.cancel()
+    await sandbox_hold.stop()
+    unsubscribe_sandbox_status()
+    await sandbox_router.shutdown()
     if orchestrator:
         await orchestrator.close()
 
@@ -173,6 +210,16 @@ async def _request_validation_error(request, exc: RequestValidationError):
 
 # Plugin platform: the overridable built-in skill parts and their validator.
 app.include_router(plugin_router)
+# Workspace folder/archive upload sessions and URL imports.
+app.include_router(workspace_import_router)
+# Agent in the Loop: drivers claim and answer model-call steps (via the webapp).
+app.include_router(loop_router)
+# AI Navigator: the read-only docs and project-data chat (navigator/api.py).
+from navigator.api import router as navigator_router  # noqa: E402
+from navigator import runs as navigator_runs  # noqa: E402
+app.include_router(navigator_router)
+# Tradecraft 2.0: ingestion jobs, Check URL, preview, read now (master internal key).
+app.include_router(tradecraft_v2_router)
 
 
 # =============================================================================
@@ -189,6 +236,9 @@ class HealthResponse(BaseModel):
     fireteam_enabled: bool = False
     persistent_checkpointer: bool = False
     active_waves: int = 0
+    # Only the switch: /health is unauthenticated and the agent port is
+    # published, so loop activity counts live on the master-key /loop/stats.
+    loop_enabled: bool = False
 
 
 # =============================================================================
@@ -212,7 +262,10 @@ class GuardrailRequest(BaseModel):
     user_id: str = ""
 
 
-@app.post("/guardrail/check-target", tags=["Guardrail"], dependencies=[Depends(require_internal_auth)])
+# The routes only the webapp calls take the MASTER key, fail-closed (NF-01): the scanner
+# key sits in every target-facing scan container and opens only the scan routes. A billed
+# route keeps require_internal_auth behind it for the LLM rate limit and daily cap.
+@app.post("/guardrail/check-target", tags=["Guardrail"], dependencies=[Depends(require_configured_master_auth), Depends(require_internal_auth)])
 async def check_target_guardrail(body: GuardrailRequest):
     """
     Check if a target domain or IP list is safe to scan.
@@ -225,7 +278,6 @@ async def check_target_guardrail(body: GuardrailRequest):
     """
     from orchestrator_helpers.hard_guardrail import is_hard_blocked
     from orchestrator_helpers.guardrail import check_target_allowed
-    from project_settings import DEFAULT_AGENT_SETTINGS
 
     # Hard guardrail: deterministic, non-disableable. Checks EVERY domain the
     # caller named: a Domain-batch create sends its roots in target_domains and
@@ -239,69 +291,22 @@ async def check_target_guardrail(body: GuardrailRequest):
     if not orchestrator or not orchestrator._initialized:
         return {"allowed": True, "reason": "Agent not initialized, guardrail skipped"}
 
-    # Ensure LLM is set up
-    if not orchestrator.llm:
-        if body.project_id:
-            try:
-                orchestrator._apply_project_settings(body.project_id)
-            except Exception as e:
-                logger.warning(f"Guardrail: failed to load project settings: {e}")
-        # Still no LLM? Bootstrap with default model + user's API keys from DB
-        if not orchestrator.llm:
-            try:
-                from orchestrator_helpers.llm_setup import setup_llm, _resolve_provider_key
-                import requests as _requests
-
-                model_name = DEFAULT_AGENT_SETTINGS['OPENAI_MODEL']
-                user_providers = []
-
-                # Fetch user's LLM providers from DB (needed for API keys)
-                if body.user_id:
-                    webapp_url = os.environ.get('WEBAPP_API_URL', 'http://webapp:3000')
-                    try:
-                        resp = _requests.get(
-                            f"{webapp_url.rstrip('/')}/api/users/{body.user_id}/llm-providers?internal=true",
-                            headers={"X-Internal-Key": os.environ.get("INTERNAL_API_KEY", "")},
-                            timeout=10,
-                        )
-                        resp.raise_for_status()
-                        user_providers = resp.json()
-                    except Exception as e:
-                        logger.warning(f"Guardrail: failed to fetch user LLM providers: {e}")
-
-                openai_p = _resolve_provider_key(user_providers, "openai")
-                anthropic_p = _resolve_provider_key(user_providers, "anthropic")
-                openrouter_p = _resolve_provider_key(user_providers, "openrouter")
-                deepseek_p = _resolve_provider_key(user_providers, "deepseek")
-                gemini_p = _resolve_provider_key(user_providers, "gemini")
-                glm_p = _resolve_provider_key(user_providers, "glm")
-                kimi_p = _resolve_provider_key(user_providers, "kimi")
-                qwen_p = _resolve_provider_key(user_providers, "qwen")
-                xai_p = _resolve_provider_key(user_providers, "xai")
-                mistral_p = _resolve_provider_key(user_providers, "mistral")
-
-                orchestrator.llm = setup_llm(
-                    model_name,
-                    openai_api_key=(openai_p or {}).get("apiKey"),
-                    anthropic_api_key=(anthropic_p or {}).get("apiKey"),
-                    openrouter_api_key=(openrouter_p or {}).get("apiKey"),
-                    deepseek_api_key=(deepseek_p or {}).get("apiKey"),
-                    gemini_api_key=(gemini_p or {}).get("apiKey"),
-                    glm_api_key=(glm_p or {}).get("apiKey"),
-                    kimi_api_key=(kimi_p or {}).get("apiKey"),
-                    qwen_api_key=(qwen_p or {}).get("apiKey"),
-                    xai_api_key=(xai_p or {}).get("apiKey"),
-                    mistral_api_key=(mistral_p or {}).get("apiKey"),
-                )
-                orchestrator.model_name = model_name
-                logger.info(f"Guardrail: bootstrapped LLM with default model {model_name}")
-            except Exception as e:
-                logger.warning(f"Guardrail: failed to bootstrap default LLM: {e}")
-                return {"allowed": True, "reason": "LLM not configured, guardrail skipped"}
+    # The named user's own client (RBAC T17): the default model on their own keys,
+    # never the client or model of whichever project loaded last, and nothing is
+    # written for the next run. Built off the event loop: the provider fetch blocks.
+    try:
+        llm = await asyncio.to_thread(_build_llm_for_user, body.user_id or None, purpose="guardrail")
+    except LoopModelNotSupportedHere:
+        llm = None
+    except Exception as e:
+        logger.warning(f"Guardrail: no model for the user ({e.__class__.__name__})")
+        llm = None
+    if llm is None or is_loop_llm(llm):
+        return {"allowed": True, "reason": "LLM not configured, guardrail skipped"}
 
     try:
         result = await check_target_allowed(
-            orchestrator.llm,
+            llm,
             target_domain=body.target_domain,
             target_ips=body.target_ips,
             target_domains=body.target_domains,
@@ -517,8 +522,17 @@ def _feature_request_error(model: str, user_id: Optional[str]) -> Optional[JSONR
     return None
 
 
+def _loop_model_refusal(model: str) -> JSONResponse:
+    """400 for a loop model on a path with no chat run (no driver can answer)."""
+    from agent_in_the_loop.errors import LoopModelNotSupportedHere
+    return _feature_error(LoopModelNotSupportedHere.code, model, 400,
+                          LoopModelNotSupportedHere.message)
+
+
 async def _build_feature_llm(feature: str, model: str, user_id: str):
     """(llm, None), or (None, the coded JSONResponse to return)."""
+    if is_loop_model(model):
+        return None, _loop_model_refusal(model)
     try:
         providers = await asyncio.to_thread(fetch_user_providers, user_id)
     except ProvidersUnreachable as exc:
@@ -635,7 +649,9 @@ def _build_llm_with_model_for_user(model_name: str, user_id: Optional[str]):
     import os
     import requests as requests_mod
     from orchestrator_helpers.llm_setup import setup_llm, _resolve_provider_key
+    from agent_in_the_loop.errors import refuse_loop_model
 
+    refuse_loop_model(model_name)
     user_providers: list = []
     if user_id:
         webapp_url = os.environ.get('WEBAPP_URL', 'http://webapp:3000')
@@ -685,22 +701,25 @@ def _build_llm_with_model_for_user(model_name: str, user_id: Optional[str]):
     )
 
 
-@app.post("/llm/ffuf-extensions", tags=["LLM"], dependencies=[Depends(require_internal_auth)])
-async def llm_ffuf_extensions(body: FfufExtensionsRequest):
+@app.post("/llm/ffuf-extensions", tags=["LLM"], dependencies=[Depends(require_master_or_job_credential)])
+async def llm_ffuf_extensions(body: FfufExtensionsRequest, cred: Optional[dict] = Depends(require_master_or_job_credential)):
     """Suggest FFuf file extensions for a target based on its response headers.
 
     Called by the recon container's AI planner when FFUF_AI_EXTENSIONS is on.
     Reuses the same per-user LLM provider resolution as the agent itself.
     """
+    user_id, _ = scan_job_ids(cred, body.user_id, body.project_id)
     import json as json_mod
 
     logger.info(
         "ffuf-extensions: url=%s model=%s user=%s headers=%d-keys",
-        body.url, body.model, body.user_id, len(body.headers or {}),
+        body.url, body.model, user_id, len(body.headers or {}),
     )
 
     try:
-        llm = _build_llm_with_model_for_user(body.model, body.user_id)
+        llm = _build_llm_with_model_for_user(body.model, user_id)
+    except LoopModelNotSupportedHere:
+        return _loop_model_refusal(body.model)
     except Exception as e:
         logger.error(f"ffuf-extensions: cannot set up LLM: {e}")
         return JSONResponse(content={"error": f"LLM not configured: {e}"}, status_code=503)
@@ -783,23 +802,26 @@ Respond with ONLY a JSON object of this exact shape, no prose:
 {"tags": ["tag1", "tag2", ...]}"""
 
 
-@app.post("/llm/nuclei-tags", tags=["LLM"], dependencies=[Depends(require_internal_auth)])
-async def llm_nuclei_tags(body: NucleiTagsRequest):
+@app.post("/llm/nuclei-tags", tags=["LLM"], dependencies=[Depends(require_master_or_job_credential)])
+async def llm_nuclei_tags(body: NucleiTagsRequest, cred: Optional[dict] = Depends(require_master_or_job_credential)):
     """Suggest Nuclei tags for a vuln scan based on tech fingerprint.
 
     Called by the recon container's AI planner when NUCLEI_AI_TAGS is on.
     Reuses the same per-user LLM provider resolution as the agent itself.
     """
+    user_id, _ = scan_job_ids(cred, body.user_id, body.project_id)
     import json as json_mod
 
     logger.info(
         "nuclei-tags: model=%s user=%s techs=%d servers=%d candidates=%d",
-        body.model, body.user_id, len(body.technologies or []),
+        body.model, user_id, len(body.technologies or []),
         len(body.servers or []), len(body.candidates or []),
     )
 
     try:
-        llm = _build_llm_with_model_for_user(body.model, body.user_id)
+        llm = _build_llm_with_model_for_user(body.model, user_id)
+    except LoopModelNotSupportedHere:
+        return _loop_model_refusal(body.model)
     except Exception as e:
         logger.error(f"nuclei-tags: cannot set up LLM: {e}")
         return JSONResponse(content={"error": f"LLM not configured: {e}"}, status_code=503)
@@ -895,23 +917,26 @@ Respond with ONLY a JSON object of this exact shape, no prose:
 {"waf_detected": true|false, "waf_type": "cloudflare"|null, "confidence": 0..100, "reasoning": "..."}"""
 
 
-@app.post("/llm/waf-classify", tags=["LLM"], dependencies=[Depends(require_internal_auth)])
-async def llm_waf_classify(body: WafClassifyRequest):
+@app.post("/llm/waf-classify", tags=["LLM"], dependencies=[Depends(require_master_or_job_credential)])
+async def llm_waf_classify(body: WafClassifyRequest, cred: Optional[dict] = Depends(require_master_or_job_credential)):
     """Classify whether a response came through a WAF/CDN.
 
     Called by the recon container's WAF AI classifier when WAF_AI_CLASSIFIER is on.
     Reuses the same per-user LLM provider resolution as the agent itself.
     """
+    user_id, _ = scan_job_ids(cred, body.user_id, body.project_id)
     import json as json_mod
 
     logger.info(
         "waf-classify: url=%s status=%d model=%s user=%s headers=%d body=%dB rt=%dms",
-        body.url, body.status_code, body.model, body.user_id,
+        body.url, body.status_code, body.model, user_id,
         len(body.headers or {}), len(body.body_sample or ''), body.response_time_ms,
     )
 
     try:
-        llm = _build_llm_with_model_for_user(body.model, body.user_id)
+        llm = _build_llm_with_model_for_user(body.model, user_id)
+    except LoopModelNotSupportedHere:
+        return _loop_model_refusal(body.model)
     except Exception as e:
         logger.error(f"waf-classify: cannot set up LLM: {e}")
         return JSONResponse(content={"error": f"LLM not configured: {e}"}, status_code=503)
@@ -1021,8 +1046,8 @@ Respond with ONLY a JSON object of this exact shape, no prose:
 {"is_blocked": true|false, "confidence": 0..100, "reason": "..."}"""
 
 
-@app.post("/llm/nuclei-fp-filter", tags=["LLM"], dependencies=[Depends(require_internal_auth)])
-async def llm_nuclei_fp_filter(body: NucleiFpFilterRequest):
+@app.post("/llm/nuclei-fp-filter", tags=["LLM"], dependencies=[Depends(require_master_or_job_credential)])
+async def llm_nuclei_fp_filter(body: NucleiFpFilterRequest, cred: Optional[dict] = Depends(require_master_or_job_credential)):
     """Classify whether a Nuclei response is a WAF/rate-limit block page
     rather than a real vulnerability hit.
 
@@ -1030,16 +1055,19 @@ async def llm_nuclei_fp_filter(body: NucleiFpFilterRequest):
     NUCLEI_AI_RESPONSE_FILTER is on. Reuses the same per-user LLM provider
     resolution as the agent itself.
     """
+    user_id, _ = scan_job_ids(cred, body.user_id, body.project_id)
     import json as json_mod
 
     logger.info(
         "nuclei-fp-filter: template=%s tags=%s status=%s body=%dB model=%s user=%s",
         body.template_id, body.tags, body.status_line[:60],
-        len(body.response_sample or ''), body.model, body.user_id,
+        len(body.response_sample or ''), body.model, user_id,
     )
 
     try:
-        llm = _build_llm_with_model_for_user(body.model, body.user_id)
+        llm = _build_llm_with_model_for_user(body.model, user_id)
+    except LoopModelNotSupportedHere:
+        return _loop_model_refusal(body.model)
     except Exception as e:
         logger.error(f"nuclei-fp-filter: cannot set up LLM: {e}")
         return JSONResponse(content={"error": f"LLM not configured: {e}"}, status_code=503)
@@ -1155,24 +1183,27 @@ Respond with ONLY a JSON object of this exact shape, no prose:
 {"is_waf_block": true|false, "confidence": 0..100, "reason": "..."}"""
 
 
-@app.post("/llm/takeover-classify", tags=["LLM"], dependencies=[Depends(require_internal_auth)])
-async def llm_takeover_classify(body: TakeoverClassifyRequest):
+@app.post("/llm/takeover-classify", tags=["LLM"], dependencies=[Depends(require_master_or_job_credential)])
+async def llm_takeover_classify(body: TakeoverClassifyRequest, cred: Optional[dict] = Depends(require_master_or_job_credential)):
     """Disambiguate a takeover finding from a WAF block masquerading as one.
 
     Called by the recon container's takeover scanner when
     TAKEOVER_AI_CLASSIFIER is on. Reuses the same per-user LLM provider
     resolution as the agent itself.
     """
+    user_id, _ = scan_job_ids(cred, body.user_id, body.project_id)
     import json as json_mod
 
     logger.info(
         "takeover-classify: host=%s provider=%s status=%d body=%dB model=%s user=%s",
         body.hostname, body.expected_provider, body.status_code,
-        len(body.response_sample or ''), body.model, body.user_id,
+        len(body.response_sample or ''), body.model, user_id,
     )
 
     try:
-        llm = _build_llm_with_model_for_user(body.model, body.user_id)
+        llm = _build_llm_with_model_for_user(body.model, user_id)
+    except LoopModelNotSupportedHere:
+        return _loop_model_refusal(body.model)
     except Exception as e:
         logger.error(f"takeover-classify: cannot set up LLM: {e}")
         return JSONResponse(content={"error": f"LLM not configured: {e}"}, status_code=503)
@@ -1248,8 +1279,8 @@ class _JevPreambleError(Exception):
         self.response = response
 
 
-async def _jev_preamble(user_id: str, project_id: str) -> str:
-    """Return the project owner's Jev token, or raise `_JevPreambleError`.
+async def _jev_preamble(user_id: str, project_id: str):
+    """Return the selected immutable Jev provider, or raise `_JevPreambleError`.
 
     Order matters: the caller's ids are validated, the project is bound to its owner
     (fail closed), and only then is the token loaded, so a mismatched project never
@@ -1265,7 +1296,7 @@ async def _jev_preamble(user_id: str, project_id: str) -> str:
 
     # Owner binding, fail closed: the project must belong to this user.
     try:
-        await jev_client.verify_owner(project_id, user_id)
+        selected_id = await jev_client.selected_provider_id(project_id, user_id)
     except jev_client.JevError as e:
         status = 403 if e.error_type == "jev_forbidden" else 503
         raise _JevPreambleError(JSONResponse(
@@ -1275,10 +1306,10 @@ async def _jev_preamble(user_id: str, project_id: str) -> str:
         providers = await asyncio.to_thread(fetch_user_providers, user_id)
     except ProvidersUnreachable:
         raise _JevPreambleError(_jev_failure(jev_client.JevError("jev_unavailable")))
-    key = jev_client.pick_jev_key(providers)
-    if not key:
-        raise _JevPreambleError(_jev_failure(jev_client.JevError("jev_not_configured")))
-    return key
+    try:
+        return jev_client.resolve_provider(providers, selected_id, user_id)
+    except jev_client.JevError as e:
+        raise _JevPreambleError(_jev_failure(e))
 
 
 def _log_jev(endpoint: str, user_id: str, project_id: str, n_questions: int,
@@ -1287,6 +1318,12 @@ def _log_jev(endpoint: str, user_id: str, project_id: str, n_questions: int,
         "jev %s: user=%s project=%s questions=%d model=%s latency=%dms %s",
         endpoint, user_id, project_id, n_questions, model, latency_ms, outcome,
     )
+
+
+def _scan_ids(cred, body) -> tuple:
+    """The (user, project) a /jev/* call acts for: its job credential's, else the body's."""
+    user_id, project_id = scan_job_ids(cred, body.user_id, body.project_id)
+    return user_id or "", project_id or ""
 
 
 async def _run_jev(endpoint: str, user_id: str, project_id: str, n_questions: int, coro):
@@ -1306,55 +1343,57 @@ async def _run_jev(endpoint: str, user_id: str, project_id: str, n_questions: in
         result = await coro(key)
     except jev_hooks.JevError as e:
         _log_jev(endpoint, user_id, project_id, n_questions, jev_hooks.JEV_MODEL,
-                 int((_time.monotonic() - started) * 1000), f"error_type={e.error_type}")
+                 int((_time.monotonic() - started) * 1000),
+                 f"backend={key.provider_type} error_type={e.error_type}")
         return _jev_failure(e)
     except Exception as e:                                        # noqa: BLE001
         # Anything unclassified still has to be a fixed 503 that recon's breaker can
         # name. The class is logged, never the message: it can carry request state.
         _log_jev(endpoint, user_id, project_id, n_questions, jev_hooks.JEV_MODEL,
-                 int((_time.monotonic() - started) * 1000), f"error={type(e).__name__}")
+                 int((_time.monotonic() - started) * 1000),
+                 f"backend={key.provider_type} error={type(e).__name__}")
         return _jev_failure(jev_hooks.JevError("jev_bad_response"))
     _log_jev(endpoint, user_id, project_id, n_questions, jev_hooks.JEV_MODEL,
-             int((_time.monotonic() - started) * 1000), "ok")
+             int((_time.monotonic() - started) * 1000), f"backend={key.provider_type} ok")
     return result
 
 
-@app.post("/jev/ffuf-extensions", tags=["LLM"], dependencies=[Depends(require_internal_auth)])
-async def jev_ffuf_extensions(body: FfufExtensionsRequest):
+@app.post("/jev/ffuf-extensions", tags=["LLM"], dependencies=[Depends(require_master_or_job_credential)])
+async def jev_ffuf_extensions(body: FfufExtensionsRequest, cred: Optional[dict] = Depends(require_master_or_job_credential)):
     import jev_hooks
     return await _run_jev(
-        "ffuf-extensions", body.user_id or "", body.project_id or "",
+        "ffuf-extensions", *_scan_ids(cred, body),
         len(jev_hooks.FFUF_JEV_CATALOG),
         lambda key: jev_hooks.ffuf_extensions(key, body.url, body.headers or {}, body.max_extensions),
     )
 
 
-@app.post("/jev/nuclei-tags", tags=["LLM"], dependencies=[Depends(require_internal_auth)])
-async def jev_nuclei_tags(body: NucleiTagsRequest):
+@app.post("/jev/nuclei-tags", tags=["LLM"], dependencies=[Depends(require_master_or_job_credential)])
+async def jev_nuclei_tags(body: NucleiTagsRequest, cred: Optional[dict] = Depends(require_master_or_job_credential)):
     import jev_hooks
     return await _run_jev(
-        "nuclei-tags", body.user_id or "", body.project_id or "",
+        "nuclei-tags", *_scan_ids(cred, body),
         len(body.candidates or []),
         lambda key: jev_hooks.nuclei_tags(key, body.technologies, body.servers,
                                           body.candidates, body.max_tags),
     )
 
 
-@app.post("/jev/waf-classify", tags=["LLM"], dependencies=[Depends(require_internal_auth)])
-async def jev_waf_classify(body: WafClassifyRequest):
+@app.post("/jev/waf-classify", tags=["LLM"], dependencies=[Depends(require_master_or_job_credential)])
+async def jev_waf_classify(body: WafClassifyRequest, cred: Optional[dict] = Depends(require_master_or_job_credential)):
     import jev_hooks
     return await _run_jev(
-        "waf-classify", body.user_id or "", body.project_id or "", 2,
+        "waf-classify", *_scan_ids(cred, body), 2,
         lambda key: jev_hooks.waf_classify(key, body.url, body.status_code, body.headers or {},
                                            body.body_sample, body.response_time_ms),
     )
 
 
-@app.post("/jev/takeover-classify", tags=["LLM"], dependencies=[Depends(require_internal_auth)])
-async def jev_takeover_classify(body: TakeoverClassifyRequest):
+@app.post("/jev/takeover-classify", tags=["LLM"], dependencies=[Depends(require_master_or_job_credential)])
+async def jev_takeover_classify(body: TakeoverClassifyRequest, cred: Optional[dict] = Depends(require_master_or_job_credential)):
     import jev_hooks
     return await _run_jev(
-        "takeover-classify", body.user_id or "", body.project_id or "", 1,
+        "takeover-classify", *_scan_ids(cred, body), 1,
         lambda key: jev_hooks.takeover_classify(key, body.hostname, body.expected_provider,
                                                 body.status_code, body.headers or {},
                                                 body.response_sample),
@@ -1502,87 +1541,197 @@ class RouteExposureAssessRequest(BaseModel):
     project_id: Optional[str] = None
 
 
-@app.post("/jev/ffuf-base-paths", tags=["LLM"], dependencies=[Depends(require_internal_auth)])
-async def jev_ffuf_base_paths(body: FfufBasePathsRequest):
+@app.post("/jev/ffuf-base-paths", tags=["LLM"], dependencies=[Depends(require_master_or_job_credential)])
+async def jev_ffuf_base_paths(body: FfufBasePathsRequest, cred: Optional[dict] = Depends(require_master_or_job_credential)):
     import jev_hooks
     return await _run_jev(
-        "ffuf-base-paths", body.user_id or "", body.project_id or "", len(body.candidates),
+        "ffuf-base-paths", *_scan_ids(cred, body), len(body.candidates),
         lambda key: jev_hooks.ffuf_base_paths(key, body.candidates, body.cap),
     )
 
 
-@app.post("/jev/page-type", tags=["LLM"], dependencies=[Depends(require_internal_auth)])
-async def jev_page_type(body: PageTypeRequest):
+@app.post("/jev/page-type", tags=["LLM"], dependencies=[Depends(require_master_or_job_credential)])
+async def jev_page_type(body: PageTypeRequest, cred: Optional[dict] = Depends(require_master_or_job_credential)):
     import jev_hooks
     return await _run_jev(
-        "page-type", body.user_id or "", body.project_id or "",
+        "page-type", *_scan_ids(cred, body),
         len(body.pages) * len(jev_hooks.PAGE_CLASSES),
         lambda key: jev_hooks.page_type(key, [p.model_dump() for p in body.pages]),
     )
 
 
-@app.post("/jev/tool-health", tags=["LLM"], dependencies=[Depends(require_internal_auth)])
-async def jev_tool_health(body: ToolHealthRequest):
+@app.post("/jev/tool-health", tags=["LLM"], dependencies=[Depends(require_master_or_job_credential)])
+async def jev_tool_health(body: ToolHealthRequest, cred: Optional[dict] = Depends(require_master_or_job_credential)):
     import jev_hooks
     return await _run_jev(
-        "tool-health", body.user_id or "", body.project_id or "", 1,
+        "tool-health", *_scan_ids(cred, body), 1,
         lambda key: jev_hooks.tool_health(key, body.tool, body.return_code, body.elapsed_s,
                                           body.seed_count, body.stderr),
     )
 
 
-@app.post("/jev/crawl-seed-order", tags=["LLM"], dependencies=[Depends(require_internal_auth)])
-async def jev_crawl_seed_order(body: CrawlSeedOrderRequest):
+@app.post("/jev/crawl-seed-order", tags=["LLM"], dependencies=[Depends(require_master_or_job_credential)])
+async def jev_crawl_seed_order(body: CrawlSeedOrderRequest, cred: Optional[dict] = Depends(require_master_or_job_credential)):
     import jev_hooks
     return await _run_jev(
-        "crawl-seed-order", body.user_id or "", body.project_id or "", len(body.hosts),
+        "crawl-seed-order", *_scan_ids(cred, body), len(body.hosts),
         lambda key: jev_hooks.crawl_seed_order(key, [h.model_dump() for h in body.hosts]),
     )
 
 
-@app.post("/jev/serialized-classify", tags=["LLM"], dependencies=[Depends(require_internal_auth)])
-async def jev_serialized_classify(body: SerializedClassifyRequest):
+@app.post("/jev/serialized-classify", tags=["LLM"], dependencies=[Depends(require_master_or_job_credential)])
+async def jev_serialized_classify(body: SerializedClassifyRequest, cred: Optional[dict] = Depends(require_master_or_job_credential)):
     import jev_hooks
     return await _run_jev(
-        "serialized-classify", body.user_id or "", body.project_id or "",
+        "serialized-classify", *_scan_ids(cred, body),
         len(body.blobs) * 2,
         lambda key: jev_hooks.serialized_classify(key, [b.model_dump() for b in body.blobs]),
     )
 
 
-@app.post("/jev/route-privacy-rank", tags=["LLM"], dependencies=[Depends(require_internal_auth)])
-async def jev_route_privacy_rank(body: RoutePrivacyRankRequest):
+@app.post("/jev/route-privacy-rank", tags=["LLM"], dependencies=[Depends(require_master_or_job_credential)])
+async def jev_route_privacy_rank(body: RoutePrivacyRankRequest, cred: Optional[dict] = Depends(require_master_or_job_credential)):
     import jev_hooks
     return await _run_jev(
-        "route-privacy-rank", body.user_id or "", body.project_id or "", len(body.routes),
+        "route-privacy-rank", *_scan_ids(cred, body), len(body.routes),
         lambda key: jev_hooks.route_privacy_rank(key, [r.model_dump() for r in body.routes]),
     )
 
 
-@app.post("/jev/route-exposure-assess", tags=["LLM"], dependencies=[Depends(require_internal_auth)])
-async def jev_route_exposure_assess(body: RouteExposureAssessRequest):
+@app.post("/jev/route-exposure-assess", tags=["LLM"], dependencies=[Depends(require_master_or_job_credential)])
+async def jev_route_exposure_assess(body: RouteExposureAssessRequest, cred: Optional[dict] = Depends(require_master_or_job_credential)):
     import jev_hooks
     return await _run_jev(
-        "route-exposure-assess", body.user_id or "", body.project_id or "",
+        "route-exposure-assess", *_scan_ids(cred, body),
         len(body.candidates) * 2,
         lambda key: jev_hooks.route_exposure_assess(key, [c.model_dump() for c in body.candidates]),
     )
 
 
-@app.post("/emergency-stop-all", tags=["System"], dependencies=[Depends(require_internal_auth_only)])
+@app.post("/emergency-stop-all", tags=["System"], dependencies=[Depends(require_configured_master_auth)])
 async def emergency_stop_all():
-    """Emergency stop: cancel every running agent task immediately."""
+    """Emergency stop: cancel every running agent task immediately.
+
+    Every running Kali sandbox is first asked to kill the processes of the agent's runs,
+    each bounded (a hung one never holds the stop): before the runs are cancelled,
+    since a run's sandbox handles go when it ends. The webapp stops the sandboxes
+    themselves only after this answers, so no live run's retry starts one again."""
+    navigator_stopped = navigator_runs.stop_all()
+    # Marked first: a call in flight that finds its sandbox gone once the webapp stops it
+    # must fail, not start a new sandbox and send its command again.
+    sandbox_router.note_stop_requested_all()
+    try:
+        sandboxes = await sandbox_runs.stop_all_runs()
+        logger.warning(f"Emergency stop: {sandboxes.get('answered', 0)} of {sandboxes.get('asked', 0)} "
+                       f"Kali sandbox(es) asked stopped the runs' processes")
+    except Exception as exc:  # noqa: BLE001 - the runs are cancelled whatever the sandboxes say
+        logger.warning(f"Emergency stop: the sandboxes were not asked ({type(exc).__name__})")
+    jobs = await _cancel_sandbox_jobs(None)
     if not ws_manager:
-        return JSONResponse(content={"stopped": 0}, status_code=503)
+        return JSONResponse(content={"stopped": 0, "navigator": navigator_stopped, "jobs": jobs},
+                            status_code=503)
     stopped = await ws_manager.stop_all()
-    logger.warning(f"Emergency stop: cancelled {stopped} agent task(s)")
-    return {"stopped": stopped}
+    logger.warning(f"Emergency stop: cancelled {stopped} agent task(s), {jobs} Kali background "
+                   f"job(s), {navigator_stopped} AI Navigator run(s)")
+    return {"stopped": stopped, "navigator": navigator_stopped, "jobs": jobs}
+
+
+async def _cancel_sandbox_jobs(user_id: Optional[str]) -> int:
+    """The background jobs running in Kali sandboxes (MCP kali_exec commands, job_spawn
+    of a Kali tool): every person's, or one person's. Never raises: a stop goes on."""
+    try:
+        return await job_runner.get_registry().cancel_sandbox_jobs(user_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"Emergency stop: background jobs not cancelled ({type(exc).__name__})")
+        return 0
 
 
 class SessionStopRequest(BaseModel):
-    user_id: str
+    # The session's person (the ticket's `sub`, the Conversation's author). Absent: every
+    # run of that project and session, whoever's (purge-orphan-chains knows the chain's
+    # session but not its person, since a chain names the project's owner).
+    user_id: Optional[str] = None
     project_id: str
     session_id: str
+
+
+class StopForRequest(BaseModel):
+    user_id: str = Field(..., min_length=1)
+    # None is every project; an empty list is refused, so a caller's bug never
+    # reads as either.
+    project_ids: Optional[List[Annotated[str, Field(min_length=1)]]] = Field(None, min_length=1)
+    # Also the runs `user_id` started while acting as someone else (keyed by that
+    # person): the presser's own emergency stop. An access change leaves it off.
+    include_acting: bool = False
+
+
+@app.post("/agent-sessions/stop-for", tags=["Sessions"],
+          dependencies=[Depends(require_configured_master_auth)])
+async def stop_agent_sessions_for(body: StopForRequest):
+    """Stop the running agent runs of ONE user (optionally only in `project_ids`).
+
+    A member's emergency stop: the webapp calls it with the signed-in member, so
+    the shared instance's other runs keep going. A run is the user's when its
+    session key names them (the effective user: an admin's act-as run is the
+    member's). Each run's in-flight tool tasks are cancelled with it. CypherFix
+    triage and CodeFix runs are not agent runs and are not reached.
+    """
+    jobs = 0
+    if body.project_ids is None:
+        # The person's emergency stop (every project): their sandboxes stop next, so their
+        # Kali background jobs end now and nothing in flight starts a sandbox again.
+        sandbox_router.note_stop_requested(body.user_id)
+        jobs = await _cancel_sandbox_jobs(body.user_id)
+    if not ws_manager:
+        return JSONResponse(content={"stopped": 0, "jobs": jobs}, status_code=503)
+    stopped = await ws_manager.stop_for_user(body.user_id, body.project_ids,
+                                             include_acting=body.include_acting)
+    logger.warning("[rbac] stop-for user=%s projects=%s stopped=%d jobs=%d", body.user_id,
+                   "all" if body.project_ids is None else len(body.project_ids), stopped, jobs)
+    return {"stopped": stopped, "jobs": jobs}
+
+
+class WsCloseRequest(BaseModel):
+    user_id: Optional[str] = None
+    project_id: Optional[str] = None
+    kinds: List[Literal[SOCKET_KINDS]] = Field(..., min_length=1)
+    scope: Literal[CLOSE_SCOPES] = "access"
+    actor_id: Optional[str] = None
+
+
+@app.post("/ws/close", tags=["Sessions"],
+          dependencies=[Depends(require_configured_master_auth)])
+async def close_open_sockets(body: WsCloseRequest):
+    """Close the open sockets of `kinds` that belong to a user and/or a project.
+
+    A ticket is checked only when its socket opens, so ending someone's access
+    must also end the sockets they hold open; the webapp calls this when an
+    admin removes a member's Kali terminal grant.
+    Closing an `agent` socket also stops its run. A user or a project is
+    required, so a caller's bug never closes every socket of the instance.
+
+    `scope` says what ended for `user_id`, which decides an admin's act-as
+    sockets: `access` (default), something the user's own access gave, such as
+    a legacy grant, leaves open the sockets an admin opened acting as the user;
+    `account` (a disabled or deleted account, revoked sessions) closes them too,
+    as does a `project_id` (the user's access to that project ended). `act_as`
+    (one impersonation ended) closes only what admin `actor_id` opened acting as
+    `user_id`, and needs both. An agent from before `act_as` answers 422 to it, so
+    a newer webapp never closes the member's own sockets by mistake.
+    """
+    if not body.user_id and not body.project_id:
+        return JSONResponse(status_code=400, content={"error": "user_id or project_id is required"})
+    if body.scope == "act_as" and not (body.user_id and body.actor_id):
+        return JSONResponse(status_code=400, content={"error": "the act_as scope needs user_id and actor_id"})
+    if body.scope != "act_as" and body.actor_id is not None:
+        return JSONResponse(status_code=400, content={"error": "actor_id belongs to the act_as scope"})
+    result = await close_sockets(ws_manager, PROXIED_SOCKETS, kinds=list(dict.fromkeys(body.kinds)),
+                                 user_id=body.user_id or None, project_id=body.project_id or None,
+                                 scope=body.scope, actor_id=body.actor_id or None)
+    logger.warning("[rbac] ws close user=%s project=%s actor=%s kinds=%s scope=%s closed=%d stopped_runs=%d",
+                   body.user_id or "-", body.project_id or "-", body.actor_id or "-", ",".join(body.kinds),
+                   body.scope, result["closed"], result["stopped_runs"])
+    return result
 
 
 @app.post("/agent-session/stop", tags=["Sessions"],
@@ -1592,9 +1741,15 @@ async def stop_agent_session(body: SessionStopRequest):
 
     Called when a conversation is deleted so its agent loop stops instead of
     continuing to run headlessly and re-seeding the Neo4j attack-chain graph.
+    Without `user_id`, the session's runs in that project whoever's (an orphan chain).
     """
     if not ws_manager:
         return JSONResponse(content={"stopped": False}, status_code=503)
+    if not body.user_id:
+        stopped = await ws_manager.stop_project_session(body.project_id, body.session_id)
+        logger.info(f"Agent session stop requested for *:{body.project_id}:{body.session_id}: "
+                    f"cancelled={stopped}")
+        return {"stopped": stopped}
     session_key = f"{body.user_id}:{body.project_id}:{body.session_id}"
     stopped = await ws_manager.stop_session(session_key)
     logger.info(f"Agent session stop requested for {session_key}: cancelled={stopped}")
@@ -1614,7 +1769,127 @@ async def live_agent_sessions(project_id: str):
     """
     if not ws_manager:
         return JSONResponse(content={"error": "agent not ready"}, status_code=503)
-    return {"project_id": project_id, "session_ids": ws_manager.live_session_ids(project_id)}
+    answer = {"project_id": project_id, "session_ids": ws_manager.live_session_ids(project_id)}
+    # Agent in the Loop runs only: what the run waits for, so a refused preset
+    # or scan can say "waiting for the external agent" (states, never ids of steps).
+    loop_states = get_broker().loop_states_for_project(project_id)
+    if loop_states:
+        answer["loop_states"] = loop_states
+    return answer
+
+
+@app.get("/agent-sessions/all", tags=["Sessions"], dependencies=[Depends(require_configured_master_auth)])
+async def all_agent_sessions():
+    """Every agent session of the instance, for the admin operations view (step 6.5).
+
+    Each one's person, project and session, whether a run is in progress, whether a
+    socket is open, and the admin behind an act-as run (WebSocketManager.all_sessions).
+    Master key only and fail-closed: it names every user's sessions, and a session id
+    is what /agent-session/stop needs. 503 when the manager is not up.
+    """
+    if not ws_manager:
+        return JSONResponse(content={"error": "agent not ready"}, status_code=503)
+    return {"sessions": ws_manager.all_sessions()}
+
+
+@app.get("/agent-sessions/count", tags=["Sessions"], dependencies=[Depends(require_configured_master_auth)])
+async def count_agent_sessions(user_id: str = Query(..., min_length=1)):
+    """How many of one person's agent runs are in progress, for the agent-run quota
+    (step 6.8): the webapp asks it before minting an agent ticket. Master key only and
+    fail-closed; 503 when the manager is not up, so the caller never reads it as zero.
+    """
+    if not ws_manager:
+        return JSONResponse(content={"error": "agent not ready"}, status_code=503)
+    return {"user_id": user_id, "count": ws_manager.live_run_count(user_id)}
+
+
+def _project_work(project_id: str) -> dict:
+    """What this agent runs on one project now: agent runs (whoever's), the project's
+    triage run and its CodeFix runs. Each keeps the tenant it started with, so an
+    ownership transfer must wait for them. A CodeFix run lives only as its open socket."""
+    from cypherfix_triage.websocket_handler import _active_run
+    return {
+        "session_ids": ws_manager.live_session_ids(project_id),
+        "codefix_sockets": len(PROXIED_SOCKETS.matching(kinds=("cypherfix-codefix",), project_id=project_id)),
+        "triage_run": _active_run(project_id) is not None,
+    }
+
+
+@app.get("/agent-sessions/project-work", tags=["Sessions"], dependencies=[Depends(require_master_internal_auth)])
+async def project_agent_work(project_id: str = Query(..., min_length=1)):
+    """The agent runs, CodeFix runs and triage run of one project, for the webapp's
+    ownership-transfer check (step 5.12). Master key only; 503 while the manager is
+    not up, so the caller never reads it as idle."""
+    if not ws_manager:
+        return JSONResponse(content={"error": "agent not ready"}, status_code=503)
+    return {"project_id": project_id, **_project_work(project_id)}
+
+
+class GraphRetenantRequest(BaseModel):
+    project_id: str
+    from_user_id: str
+    to_user_id: str
+
+
+#: The answer for each way the mixin's re-tenant can end short (RetenantError.code).
+_RETENANT_ANSWERS = {
+    "retenant_invalid": (400, "The re-tenant was refused: its arguments are invalid."),
+    "retenant_conflict": (409, "Nodes the new owner already holds in this project collide with the project's "
+                               "own; nothing was moved."),
+    "retenant_failed": (500, "The re-tenant failed and was run back: the graph is as it was."),
+    "retenant_rollback_failed": (500, "The re-tenant failed and could not be run back: the project's graph is "
+                                      "split between the two owners. The same call again completes it."),
+}
+
+
+@app.post("/graph/retenant", tags=["Graph"], dependencies=[Depends(require_master_internal_auth)])
+async def graph_retenant(body: GraphRetenantRequest):
+    """Move one project's graph from its old owner to its new one (RBAC step 5.12).
+
+    The webapp calls it while it holds the project lock (no new scan, ticket or
+    settings write) and after it found no live work, then moves the project in
+    Postgres; the reverse call runs the move back when that fails. Idempotent
+    (TenancyMixin.retenant_project): a repeated call moves what is left.
+
+    Refused (409 `project_busy`) while this agent runs anything on the project: such
+    a run writes under the tenant it started with. Scans are the webapp's check (the
+    orchestrator's status), since the agent does not see them.
+    """
+    for value in (body.project_id, body.from_user_id, body.to_user_id):
+        if not _RUN_ID_RE.fullmatch(value or ""):
+            return JSONResponse(status_code=400, content={"error": "invalid project or user id", "code": "retenant_invalid"})
+    if not ws_manager:
+        return JSONResponse(status_code=503, content={
+            "error": "The agent is not ready, so its live runs cannot be checked.", "code": "agent_not_ready"})
+    work = _project_work(body.project_id)
+    busy = [name for name, live in (("agent_run", work["session_ids"]), ("triage_run", work["triage_run"]),
+                                    ("codefix_run", work["codefix_sockets"])) if live]
+    if busy:
+        logger.warning("[rbac] retenant refused project=%s: live %s", body.project_id, ",".join(busy))
+        return JSONResponse(status_code=409, content={
+            "error": "The agent is running work on this project; it keeps the old owner until it ends.",
+            "code": "project_busy", "busy": busy})
+
+    from graph_db.mixins.tenancy_mixin import RetenantError
+    try:
+        result = await asyncio.to_thread(
+            lambda: _triage_graph_client().retenant_project(body.project_id, body.from_user_id, body.to_user_id))
+    except RetenantError as exc:
+        status, sentence = _RETENANT_ANSWERS.get(exc.code, (500, "The re-tenant failed."))
+        if status >= 500:
+            logger.error("[rbac] retenant %s project=%s", exc.code, body.project_id)
+        answer = {"error": sentence, "code": exc.code}
+        if exc.conflicts:
+            answer["conflicts"] = exc.conflicts
+        if exc.moved:
+            answer["moved"] = exc.moved
+        return JSONResponse(status_code=status, content=answer)
+    except Exception as exc:
+        # Raised before the mixin's first write (the client or the preflight): nothing moved.
+        logger.error("[rbac] retenant graph_unavailable project=%s: %s", body.project_id, type(exc).__name__)
+        return JSONResponse(status_code=503, content={
+            "error": "The graph database could not be reached; nothing was moved.", "code": "graph_unavailable"})
+    return result
 
 
 @app.get("/health", response_model=HealthResponse, tags=["System"])
@@ -1651,6 +1926,7 @@ async def health():
         fireteam_enabled=bool(get_setting("FIRETEAM_ENABLED", False)),
         persistent_checkpointer=bool(get_setting("PERSISTENT_CHECKPOINTER", False)),
         active_waves=active_waves,
+        loop_enabled=loop_enabled(),
     )
 
 
@@ -1668,22 +1944,8 @@ async def get_host_ip():
 
 
 # =============================================================================
-# TRADECRAFT — Verify endpoint for the per-user knowledge resource catalog
+# Out-of-run model clients (the guardrail)
 # =============================================================================
-
-class TradecraftVerifyRequest(BaseModel):
-    url: str
-    user_id: Optional[str] = None      # used to load the user's LLM provider keys
-    github_token: Optional[str] = None
-    force: bool = False
-    # Per-resource model override. When set, the verify endpoint builds a
-    # provider-agnostic LLM for THIS model (resolving the user's provider
-    # keys) instead of reusing orchestrator.llm. Decouples tradecraft
-    # ingestion from the agent's current chat model and from project-load
-    # order (fixes the "agent reverted to default Anthropic after restart"
-    # 401 path).
-    model: Optional[str] = None
-
 
 def _pick_custom_provider(user_providers: list, model_name: str) -> Optional[dict]:
     """Return the custom-provider record that should serve this request, if any.
@@ -1698,10 +1960,17 @@ def _pick_custom_provider(user_providers: list, model_name: str) -> Optional[dic
     return custom_provider_or_fallback(user_providers, model_name)
 
 
-def _build_llm_for_user(user_id: Optional[str]):
+# The model of a user's out-of-run client (the guardrail). Never get_settings()['OPENAI_MODEL']:
+# outside a run that is whichever project any owner loaded last, possibly a loop model or a
+# provider this user has no key for, and the check would then be skipped.
+DEFAULT_OUT_OF_RUN_MODEL = _DEFAULT_AGENT_SETTINGS.get('OPENAI_MODEL', 'claude-opus-4-6')
+
+
+def _build_llm_for_user(user_id: Optional[str], purpose: str = "out-of-run client"):
     """Build an LLM for a non-project endpoint by loading the user's providers
-    via the internal webapp API. Falls back to env-based providers when user_id
-    is missing or the lookup fails.
+    via the internal webapp API: the default model on the user's own keys. Falls
+    back to env-based providers when user_id is missing or the lookup fails.
+    Blocking (an HTTP fetch): an async route calls it through asyncio.to_thread.
 
     When the user has only a custom (OpenAI-compatible / bedrock_custom /
     ollama_local) provider configured, this honors it instead of falling back
@@ -1711,11 +1980,10 @@ def _build_llm_for_user(user_id: Optional[str]):
     import os
     import requests
     from orchestrator_helpers.llm_setup import setup_llm, _resolve_provider_key
-    from project_settings import DEFAULT_AGENT_SETTINGS, get_settings
+    from agent_in_the_loop.errors import refuse_loop_model
 
-    model_name = (get_settings() or {}).get(
-        'OPENAI_MODEL', DEFAULT_AGENT_SETTINGS.get('OPENAI_MODEL', 'claude-opus-4-6')
-    )
+    model_name = DEFAULT_OUT_OF_RUN_MODEL
+    refuse_loop_model(model_name)
     user_providers: list = []
     if user_id:
         webapp_url = os.environ.get('WEBAPP_URL', 'http://webapp:3000')
@@ -1729,13 +1997,13 @@ def _build_llm_for_user(user_id: Optional[str]):
             resp.raise_for_status()
             user_providers = resp.json() or []
         except Exception as e:
-            logger.warning(f"tradecraft verify: failed to fetch user LLM providers: {e}")
+            logger.warning(f"{purpose}: failed to fetch user LLM providers: {e}")
 
     custom_provider = _pick_custom_provider(user_providers, model_name)
     if custom_provider:
         custom_model = f"custom/{custom_provider.get('id', '')}"
         logger.info(
-            f"tradecraft verify: using custom provider id={custom_provider.get('id')} "
+            f"{purpose}: using custom provider id={custom_provider.get('id')} "
             f"type={custom_provider.get('providerType')}"
         )
         return setup_llm(custom_model, custom_llm_config=custom_provider)
@@ -1770,88 +2038,15 @@ def _build_llm_for_user(user_id: Optional[str]):
     )
 
 
-# Authenticated because it fetches a caller-chosen URL from inside the agent's
-# network and spends the named user's LLM keys (CVE-2026-111323).
-@app.post("/tradecraft/verify", tags=["Tradecraft"], dependencies=[Depends(require_internal_auth)])
-async def tradecraft_verify(body: TradecraftVerifyRequest):
-    """
-    Fetch a tradecraft resource URL, detect its type, build a sitemap, and
-    LLM-summarize its scope. Called by the webapp `/api/users/{id}/tradecraft-resources/{rid}/verify` route.
-    """
-    from orchestrator_helpers.tradecraft_lookup import verify_resource
-    from project_settings import DEFAULT_AGENT_SETTINGS
-
-    if not orchestrator or not orchestrator._initialized:
-        return JSONResponse(
-            {"error": "Agent not initialized"}, status_code=503
-        )
-    # SSRF / scheme validation runs BEFORE LLM setup so a private-IP probe
-    # never wakes the LLM client. verify_resource also re-validates internally,
-    # but failing fast here keeps the path symmetric with the webapp guard.
-    from orchestrator_helpers.tradecraft_lookup import validate_url
-    ok, err = validate_url(body.url)
-    if not ok:
-        return {
-            "summary": "",
-            "resource_type": "agentic-crawl",
-            "sitemap": {},
-            "crawl_stopped_because": "",
-            "crawl_stats": {},
-            "last_error": err,
-        }
-    # Resolve the LLM used for crawl decisions + summary:
-    #   1. If the request specifies a per-resource model, build a provider-
-    #      agnostic LLM for THAT model from the user's saved providers.
-    #      (Same path the 5 recon AI classifiers use.) This is the normal
-    #      path — the webapp always sends a model now that the field is
-    #      required at create/edit time.
-    #   2. Otherwise (back-compat for direct API callers and old rows
-    #      written before this column existed), prefer the orchestrator's
-    #      loaded LLM, then fall back to _build_llm_for_user.
-    try:
-        if body.model:
-            llm = _build_llm_with_model_for_user(body.model, body.user_id)
-        elif orchestrator.llm is not None:
-            llm = orchestrator.llm
-        else:
-            llm = _build_llm_for_user(body.user_id)
-    except Exception as e:
-        logger.error(f"tradecraft verify: cannot set up LLM: {e}")
-        return JSONResponse(
-            {"error": f"LLM not configured: {e}"}, status_code=503
-        )
-    bounds = {
-        "max_pages": DEFAULT_AGENT_SETTINGS.get("TRADECRAFT_CRAWL_MAX_PAGES", 30),
-        "max_llm_calls": DEFAULT_AGENT_SETTINGS.get("TRADECRAFT_CRAWL_MAX_LLM_CALLS", 20),
-        "time_budget_sec": DEFAULT_AGENT_SETTINGS.get("TRADECRAFT_CRAWL_TIME_BUDGET_SEC", 180),
-        "max_depth": DEFAULT_AGENT_SETTINGS.get("TRADECRAFT_CRAWL_MAX_DEPTH", 3),
-    }
-    mcp_manager = getattr(orchestrator, "_mcp_manager", None)
-    try:
-        result = await verify_resource(
-            body.url,
-            github_token=body.github_token or "",
-            force=body.force,
-            llm=llm,
-            mcp_manager=mcp_manager,
-            bounds=bounds,
-        )
-        return result
-    except Exception as exc:
-        logger.error(f"tradecraft verify failed: {exc}")
-        return JSONResponse(
-            {"error": str(exc)}, status_code=500
-        )
-
-
-@app.get("/mcp/manifest", tags=["MCP"], dependencies=[Depends(require_internal_auth_only)])
+@app.get("/mcp/manifest", tags=["MCP"], dependencies=[Depends(require_configured_master_auth)])
 async def get_mcp_manifest():
     """
     Return the current MCP server manifest as seen by the agent.
 
-    Combines the 5 system MCP servers (shipped with the product) and any
-    user-managed servers loaded from the most recent project session. Auth
-    tokens are NOT exposed — only env-var references.
+    The user-managed servers loaded from the most recent project session (the five
+    system servers run in each person's Kali sandbox and are reached through the
+    sandbox router, never listed here). Auth tokens are NOT exposed — only env-var
+    references.
     """
     import mcp_registry
     return {
@@ -1862,31 +2057,57 @@ async def get_mcp_manifest():
     }
 
 
-@app.post("/mcp/reload", tags=["MCP"], dependencies=[Depends(require_internal_auth_only)])
+@app.post("/mcp/reload", tags=["MCP"], dependencies=[Depends(require_configured_master_auth)])
 async def reload_mcp_manifest(payload: dict = None):
     """
-    Re-merge system + user MCP servers and reconnect the MCP client.
+    Reload the user MCP servers and reconnect their MCP client.
 
     Called by the webapp after a user adds/edits/deletes an MCP server.
-    Body (optional): {"userMcpServers": [...]} — when omitted, uses the
-    most recent cached project settings.
+    Body (optional): {"ownerId": "<user id>", "userMcpServers": [...]}; when the
+    list is omitted (an administrator's reload) the loaded set is reloaded.
+
+    The agent holds one user MCP toolset (RBAC OQ-41): a new set while another
+    owner's run on a different set is live is deferred, 202 `mcp_toolset_busy`,
+    and loads at the owner's next run start (mcp_toolset_guard).
     """
     if orchestrator is None:
         return JSONResponse({"error": "orchestrator not ready"}, status_code=503)
 
+    from mcp_toolset_guard import (
+        MCP_RELOAD_DEFERRED_MESSAGE, MCP_TOOLSET_BUSY, McpToolsetBusy, toolset_guard,
+    )
+
     user_servers_raw = None
+    owner_id = None
     if isinstance(payload, dict):
         user_servers_raw = payload.get("userMcpServers")
+        owner = payload.get("ownerId")
+        owner_id = owner if isinstance(owner, str) and owner else None
+
+    deferred = JSONResponse(
+        {"deferred": True, "code": MCP_TOOLSET_BUSY, "message": MCP_RELOAD_DEFERRED_MESSAGE},
+        status_code=202,
+    )
+    guard = toolset_guard()
+    wanted = user_servers_raw if user_servers_raw is not None else (guard.loaded_servers or [])
+    if not guard.admit_reload(owner_id, wanted):
+        return deferred
 
     try:
-        result = await orchestrator.reload_mcp_manifests(user_servers_raw)
+        # Asked again when its turn comes: a run admitted meanwhile holds its own set.
+        result = await orchestrator.reload_mcp_manifests(user_servers_raw, owner_id)
+        if isinstance(result, dict) and result.get("loaded") is False:
+            # The save stands; the person learns no user MCP tool is loaded now.
+            return JSONResponse({**result, "code": "mcp_toolset_load_failed"}, status_code=502)
         return result
+    except McpToolsetBusy:
+        return deferred
     except Exception as exc:
         logger.exception(f"/mcp/reload failed: {exc}")
         return JSONResponse({"error": str(exc)}, status_code=500)
 
 
-@app.post("/mcp/test", tags=["MCP"], dependencies=[Depends(require_internal_auth_only)])
+@app.post("/mcp/test", tags=["MCP"], dependencies=[Depends(require_configured_master_auth)])
 async def test_mcp_server(server: dict):
     """
     Test connectivity to a single MCP server draft (NOT yet persisted).
@@ -1908,6 +2129,34 @@ async def test_mcp_server(server: dict):
             "elapsed_ms": int((time.monotonic() - started) * 1000),
             "discovered_tools": [],
             "error": f"schema validation failed: {exc}",
+            "warnings": [],
+        }
+
+    # A draft is always a user's server, so it never names one of the agent's own
+    # variables as its bearer (OQ-R1): `INTERNAL_API_KEY` would go to the draft's URL.
+    if srv_obj.auth and srv_obj.auth.token_env_var:
+        logger.warning(f"[rbac] mcp token_env_var refused server={srv_obj.id} via=test")
+        return {
+            "ok": False,
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+            "discovered_tools": [],
+            "error": mcp_registry.TOKEN_ENV_VAR_REFUSED_MESSAGE,
+            "code": mcp_registry.TOKEN_ENV_VAR_REFUSED,
+            "warnings": [],
+        }
+
+    # The agent sits on every person's Kali sandbox network, where ngrok's API and the
+    # reverse-shell listener check nothing: a draft naming a sandbox address is refused
+    # before any connection (the connection itself is guarded too, for names that
+    # resolve there).
+    refusal = await asyncio.to_thread(mcp_registry.sandbox_address_refusal, srv_obj)
+    if refusal is not None:
+        return {
+            "ok": False,
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+            "discovered_tools": [],
+            "error": refusal.message,
+            "code": refusal.code,
             "warnings": [],
         }
 
@@ -1966,12 +2215,27 @@ async def test_mcp_server(server: dict):
         """
         if srv_obj.transport != "stdio" or not srv_obj.command:
             return None
+        import shutil
         import subprocess
-        spawn_env = {**os.environ, **(srv_obj.env or {})}
+        # Started exactly as the client spawn is: the server's own env and nothing
+        # of the agent's (NF-14), under the unprivileged uid (GHSA-8whg-rvcr-r88r).
+        launcher, launch_args = mcp_registry.stdio_launch(srv_obj)
+        spawn_path = mcp_registry.stdio_spawn_env(srv_obj).get("PATH")
+        # The launcher always exists, so a missing command would surface only as
+        # the launcher's exit code; name it the way a person can act on. A path
+        # (`./server.sh`) resolves against the server's cwd, so only a bare name
+        # is looked up here.
+        if "/" not in srv_obj.command and \
+                shutil.which(srv_obj.command, path=spawn_path) is None:
+            return (
+                f"command not found: '{srv_obj.command}'. Is it installed in "
+                f"the agent container? (e.g. for npx-based MCPs ensure node, "
+                f"for uvx ensure uv)"
+            )
         try:
             proc = subprocess.Popen(
-                [srv_obj.command, *list(srv_obj.args or [])],
-                env=spawn_env,
+                [launcher, *launch_args],
+                env={},
                 cwd=srv_obj.cwd or None,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -2191,7 +2455,7 @@ class ModelsRequest(BaseModel):
     providers: list[dict] | None = None
 
 
-@app.post("/models", tags=["System"], dependencies=[Depends(require_internal_auth)])
+@app.post("/models", tags=["System"], dependencies=[Depends(require_configured_master_auth), Depends(require_internal_auth)])
 async def get_models(body: ModelsRequest | None = None):
     """
     Fetch available AI models from all configured providers.
@@ -2305,7 +2569,7 @@ _JEV_TEST_ERRORS = {
 }
 
 
-@app.post("/llm-provider/test", tags=["System"], dependencies=[Depends(require_internal_auth)])
+@app.post("/llm-provider/test", tags=["System"], dependencies=[Depends(require_configured_master_auth), Depends(require_internal_auth)])
 async def test_llm_provider(body: LlmProviderTestRequest):
     """Test an LLM provider config by sending a simple message."""
     from orchestrator_helpers.llm_setup import setup_llm
@@ -2318,8 +2582,8 @@ async def test_llm_provider(body: LlmProviderTestRequest):
         elif ptype == "anthropic":
             # Connection check uses a current, valid alias (no date suffix).
             # Dated snapshots like claude-sonnet-4-20250514 are deprecated and 404
-            # once retired. claude-opus-4-6 still accepts the temperature param.
-            llm = setup_llm("claude-opus-4-6", anthropic_api_key=body.apiKey)
+            # once retired.
+            llm = setup_llm("claude-opus-5", anthropic_api_key=body.apiKey)
         elif ptype == "openrouter":
             llm = setup_llm("openrouter/openai/gpt-4o-mini", openrouter_api_key=body.apiKey)
         elif ptype == "deepseek":
@@ -2441,23 +2705,18 @@ async def test_llm_provider(body: LlmProviderTestRequest):
                 "custom/provider-test",
                 custom_llm_config=body.model_dump(),
             )
-        elif ptype == "jev":
-            # Not a chat provider: listing models proves the key without
-            # spending credit, and the key only ever goes to api.typesafe.ai.
+        elif ptype in {"jev", "jev_openrouter"}:
+            # Not a chat provider: a free key and model check, never a billed
+            # call, and the key only ever goes to its backend's fixed origin.
             import jev_client
             try:
-                await jev_client.list_models(body.apiKey)
+                provider = jev_client.JevProvider(ptype, body.apiKey)
+                return await jev_client.test_provider(provider)
             except jev_client.JevError as e:
+                error = _JEV_TEST_ERRORS.get(e.error_type, e.message) if ptype == "jev" else e.message
                 return JSONResponse(
-                    content={"success": False,
-                             "error": _JEV_TEST_ERRORS.get(e.error_type, e.message)},
-                    status_code=400,
+                    content={"success": False, "error": error}, status_code=400,
                 )
-            return {
-                "success": True,
-                "model": jev_client.JEV_MODEL,
-                "response_text": f"TypeSafe accepted the key (model {jev_client.JEV_MODEL}).",
-            }
         else:
             return JSONResponse(
                 content={"success": False, "error": f"Unknown provider type: {ptype}"},
@@ -2467,9 +2726,10 @@ async def test_llm_provider(body: LlmProviderTestRequest):
         from orchestrator_helpers.llm_retry import retry_llm_call
         # Same self-heal as the agent loop: a model that rejects `temperature` or
         # `reasoning_effort` is retried once without it instead of failing the test.
+        # A test button answers at once, so a rate limit is reported, not waited out.
         response = await retry_llm_call(
             llm, [HumanMessage(content="Say hello in one sentence.")],
-            label="provider-test", max_attempts=1,
+            label="provider-test", max_attempts=1, rate_limit_budget_s=0,
         )
         from orchestrator_helpers import normalize_content
         text = normalize_content(response.content).strip()
@@ -2487,96 +2747,34 @@ async def test_llm_provider(body: LlmProviderTestRequest):
         )
 
 
-@app.get("/files", tags=["Files"], dependencies=[Depends(require_internal_auth_only)])
+@app.get("/files", tags=["Files"], dependencies=[Depends(require_configured_master_auth)])
 async def download_file(
-    path: str = Query(..., description="File path inside kali-sandbox (must be under /tmp/)"),
+    projectId: str = Query("", description="Project whose workspace holds the file"),
+    path: str = Query(..., description="/workspace/<projectId>/... or a workspace-relative path"),
 ):
     """
-    Download a file from kali-sandbox via the kali_shell MCP tool.
+    Download a file the agent wrote into a project's workspace (a chat download card).
 
-    Reads the file using base64 encoding through the existing MCP tool,
-    decodes it, and returns the binary content.
-    Security: Only paths under /tmp/ are allowed.
+    Only that project's workspace is served: a path anywhere else (the shared
+    sandbox's /tmp, another project's workspace, a `..` segment, a symlink out of
+    the workspace) answers 403, a missing file or anything but a regular file 404.
+    The bytes come from the bind mount through the descriptor that was checked
+    (open_download_for_project), never through a shell. The projectId is not an
+    authorization: the webapp checks the caller may read the project, then calls
+    with the master key.
     """
-    # Security: restrict to /tmp/ paths and prevent directory traversal
-    if not path.startswith("/tmp/"):
-        return Response(content="Forbidden: only /tmp/ paths allowed", status_code=403)
-    normalized = os.path.normpath(path)
-    if not normalized.startswith("/tmp/"):
-        return Response(content="Forbidden: path traversal detected", status_code=403)
-
-    # The file is read INSIDE kali-sandbox via kali_shell, which runs the command
-    # through `bash -c`, so `normalized` is interpolated into a shell string.
-    # `os.path.normpath` collapses `.`/`..`/`//` but does NOT strip shell
-    # metacharacters (`;`, `|`, `` ` ``, `$(...)`), so a path like `/tmp/x; id`
-    # would inject a second command. Quote it so it is always a single literal
-    # argument. This is the actual injection fix; the `/tmp/` prefix check above
-    # is not sufficient on its own.
-    safe_path = shlex.quote(normalized)
-
-    if not orchestrator or not orchestrator.tool_executor:
-        return Response(content="Agent not initialized", status_code=503)
-
+    if not projectId:
+        return Response(content="projectId required", status_code=400)
+    relative = workspace_fs.sandbox_workspace_relative(projectId, path)
+    if relative is None:
+        return Response(content="Forbidden: the file is outside this project's workspace", status_code=403)
     try:
-        # Check file exists first
-        check_result = await orchestrator.tool_executor.execute(
-            "kali_shell",
-            {"command": f"test -f {safe_path} && stat -c '%s' {safe_path}"},
-            "informational",
-            skip_phase_check=True,
-        )
-        if not check_result.get("success") or not check_result.get("output", "").strip():
+        fd, size, mime, filename = workspace_fs.open_download_for_project(projectId, relative)
+    except ValueError as e:
+        if str(e).startswith("not a file"):
             return Response(content="File not found", status_code=404)
-
-        # Read file as base64
-        b64_result = await orchestrator.tool_executor.execute(
-            "kali_shell",
-            {"command": f"base64 -w0 {safe_path}"},
-            "informational",
-            skip_phase_check=True,
-        )
-        if not b64_result.get("success"):
-            return Response(
-                content=f"Error reading file: {b64_result.get('error', 'unknown')}",
-                status_code=500,
-            )
-
-        b64_str = (b64_result.get("output") or "").strip()
-        file_bytes = base64.b64decode(b64_str)
-        filename = os.path.basename(normalized)
-
-        # Content type mapping for common payload/document types
-        ext = os.path.splitext(filename)[1].lower()
-        content_types = {
-            ".exe": "application/x-msdownload",
-            ".elf": "application/x-elf",
-            ".pdf": "application/pdf",
-            ".docm": "application/vnd.ms-word.document.macroEnabled.12",
-            ".xlsm": "application/vnd.ms-excel.sheet.macroEnabled.12",
-            ".apk": "application/vnd.android.package-archive",
-            ".war": "application/x-webarchive",
-            ".ps1": "text/plain",
-            ".py": "text/plain",
-            ".sh": "text/plain",
-            ".hta": "text/html",
-            ".lnk": "application/x-ms-shortcut",
-            ".rtf": "application/rtf",
-            ".vba": "text/plain",
-            ".macho": "application/x-mach-binary",
-        }
-        content_type = content_types.get(ext, "application/octet-stream")
-
-        return Response(
-            content=file_bytes,
-            media_type=content_type,
-            headers={
-                "Content-Disposition": f'attachment; filename="{filename}"',
-                "Content-Length": str(len(file_bytes)),
-            },
-        )
-    except Exception as e:
-        logger.error(f"File download error: {e}")
-        return Response(content=f"Error reading file: {str(e)}", status_code=500)
+        return Response(content="Forbidden: the file is outside this project's workspace", status_code=403)
+    return _ws_downloads.stream_fd(fd, size, mime, filename)
 
 
 # =============================================================================
@@ -2595,13 +2793,19 @@ async def download_file(
 async def workspace_list(
     projectId: str = Query(..., description="Project UUID"),
     path: str = Query(".", description="Subdir relative to /workspace/<projectId>/"),
+    limit: int = Query(2000, ge=1, le=10000, description="Entries returned at most"),
 ):
-    """Directory listing as structured JSON for the drawer Files tab."""
+    """Directory listing as structured JSON for the drawer Files tab.
+
+    Capped: the drawer polls this every 5 s and an imported folder can hold
+    tens of thousands of entries. `total` and `truncated` say what was left out.
+    """
     if not projectId:
         return JSONResponse(content={"error": "projectId required"}, status_code=400)
     try:
-        entries = workspace_fs.list_dir_for_project(projectId, path)
-        return {"projectId": projectId, "path": path, "entries": entries}
+        entries, total = workspace_fs.list_dir_page(projectId, path, limit)
+        return {"projectId": projectId, "path": path, "entries": entries,
+                "total": total, "truncated": total > len(entries)}
     except ValueError as e:
         return JSONResponse(content={"error": str(e)}, status_code=400)
     except Exception as e:
@@ -2636,25 +2840,21 @@ async def workspace_download(
     projectId: str = Query(...),
     path: str = Query(...),
 ):
-    """Stream file bytes directly from the bind-mount (no kali_shell round-trip)."""
+    """Stream file bytes directly from the bind-mount (no kali_shell round-trip).
+
+    Streams the descriptor that was checked (open_download_for_project), never
+    a path reopened later, and always as an attachment with nosniff.
+    """
     if not projectId:
         return Response(content="projectId required", status_code=400)
     try:
-        content_bytes, mime = workspace_fs.download_for_project(projectId, path)
+        fd, size, mime, filename = workspace_fs.open_download_for_project(projectId, path)
     except ValueError as e:
         return Response(content=str(e), status_code=400)
     except Exception as e:
         logger.error(f"/workspace/download failed: {e}")
         return Response(content=str(e), status_code=500)
-    filename = os.path.basename(path) or "download"
-    return Response(
-        content=content_bytes,
-        media_type=mime,
-        headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
-            "Content-Length": str(len(content_bytes)),
-        },
-    )
+    return _ws_downloads.stream_fd(fd, size, mime, filename)
 
 
 class WorkspaceRenameRequest(BaseModel):
@@ -2672,6 +2872,8 @@ async def workspace_rename(req: WorkspaceRenameRequest):
     try:
         new_path = workspace_fs.rename_for_project(req.projectId, req.path, req.newName)
         return {"projectId": req.projectId, "path": new_path}
+    except ImportFailure as e:
+        return JSONResponse(content=error_body(e.code, jobId=e.detail), status_code=e.status)
     except ValueError as e:
         return JSONResponse(content={"error": str(e)}, status_code=400)
     except Exception as e:
@@ -2692,6 +2894,8 @@ async def workspace_delete(
     try:
         workspace_fs.delete_for_project(projectId, path, recursive)
         return {"projectId": projectId, "path": path, "deleted": True}
+    except ImportFailure as e:
+        return JSONResponse(content=error_body(e.code, jobId=e.detail), status_code=e.status)
     except ValueError as e:
         return JSONResponse(content={"error": str(e)}, status_code=400)
     except Exception as e:
@@ -2710,6 +2914,8 @@ async def workspace_reset(req: WorkspaceResetRequest):
     if not req.projectId:
         return JSONResponse(content={"error": "projectId required"}, status_code=400)
     try:
+        workspace_fs._validate_project_id(req.projectId)
+        await reset_project_imports(req.projectId)
         summary = workspace_fs.reset_for_project(req.projectId)
         return {"projectId": req.projectId, **summary}
     except ValueError as e:
@@ -2724,12 +2930,18 @@ async def workspace_reset(req: WorkspaceResetRequest):
 async def workspace_jobs_list(
     projectId: str = Query(...),
     active: Optional[bool] = Query(None, description="True=running only, False=terminal only, omit for all"),
+    userId: Optional[str] = Query(None, description="The viewer: another person's jobs are left out"),
 ):
-    """List background jobs for the drawer Jobs tab."""
+    """List background jobs for the drawer Jobs tab. With `userId`, a job another person
+    started (their chat's job_spawn, their MCP kali_exec) is left out; without it the list
+    is the project's, as before owners were kept."""
     if not projectId:
         return JSONResponse(content={"error": "projectId required"}, status_code=400)
     reg = job_runner.get_registry()
-    return {"projectId": projectId, "jobs": reg.list(projectId, active=active)}
+    rows = await reg.list_async(projectId, active=active)
+    if userId is not None:
+        rows = [r for r in rows if not job_runner.owned_by_another(r, userId)]
+    return {"projectId": projectId, "jobs": rows}
 
 
 @app.post("/workspace/jobs/{job_id}/cancel", tags=["Workspace"],
@@ -2737,11 +2949,15 @@ async def workspace_jobs_list(
 async def workspace_job_cancel(
     job_id: str,
     projectId: str = Query(...),
+    userId: Optional[str] = Query(None, description="The viewer: another person's job is unknown"),
 ):
-    """Cancel a running background job."""
+    """Cancel a running background job. With `userId`, a job another person started is
+    the same "unknown job" as one that does not exist."""
     if not projectId:
         return JSONResponse(content={"error": "projectId required"}, status_code=400)
     reg = job_runner.get_registry()
+    if userId is not None and job_runner.owned_by_another(reg.status(projectId, job_id), userId):
+        return {"error": f"unknown job {job_id}"}
     result = await reg.cancel(projectId, job_id)
     return result
 
@@ -2767,6 +2983,8 @@ async def workspace_upload(
             projectId, path, file_bytes, file.filename or "uploaded", overwrite=overwrite,
         )
         return {"projectId": projectId, "path": new_path, "size": len(file_bytes)}
+    except ImportFailure as e:
+        return JSONResponse(content=error_body(e.code, jobId=e.detail), status_code=e.status)
     except FileExistsError as e:
         return JSONResponse(
             content={"error": str(e), "code": "exists"}, status_code=409,
@@ -2792,6 +3010,8 @@ async def workspace_mkdir(req: WorkspaceMkdirRequest):
     try:
         new_path = workspace_fs.mkdir_for_project(req.projectId, req.path)
         return {"projectId": req.projectId, "path": new_path}
+    except ImportFailure as e:
+        return JSONResponse(content=error_body(e.code, jobId=e.detail), status_code=e.status)
     except ValueError as e:
         return JSONResponse(content={"error": str(e)}, status_code=400)
     except Exception as e:
@@ -2817,22 +3037,18 @@ async def workspace_bulk_archive(req: WorkspaceBulkArchiveRequest):
     if not req.projectId:
         return Response(content="projectId required", status_code=400)
     try:
-        archive_bytes, filename = workspace_fs.bulk_archive_for_project(
-            req.projectId, req.paths, format=req.format, archive_name=req.archiveName,
+        resolved, filename = workspace_fs.prepare_bulk_archive(
+            req.projectId, req.paths, req.format, req.archiveName,
         )
     except ValueError as e:
         return Response(content=str(e), status_code=400)
     except Exception as e:
         logger.error(f"/workspace/bulk-archive failed: {e}")
         return Response(content=str(e), status_code=500)
-    mime = "application/gzip" if req.format == "tar.gz" else "application/zip"
-    return Response(
-        content=archive_bytes,
-        media_type=mime,
-        headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
-            "Content-Length": str(len(archive_bytes)),
-        },
+    return await _ws_downloads.archive_response(
+        req.projectId, resolved,
+        lambda f: workspace_fs.write_bulk_archive(f, resolved, req.format),
+        filename, req.format,
     )
 
 
@@ -2847,22 +3063,16 @@ async def workspace_archive_download(
     if not projectId:
         return Response(content="projectId required", status_code=400)
     try:
-        archive_bytes, filename = workspace_fs.archive_dir_for_project(
-            projectId, path, format=format,
-        )
+        src, name, filename = workspace_fs.prepare_dir_archive(projectId, path, format)
     except ValueError as e:
         return Response(content=str(e), status_code=400)
     except Exception as e:
         logger.error(f"/workspace/archive-download failed: {e}")
         return Response(content=str(e), status_code=500)
-    mime = "application/gzip" if format == "tar.gz" else "application/zip"
-    return Response(
-        content=archive_bytes,
-        media_type=mime,
-        headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
-            "Content-Length": str(len(archive_bytes)),
-        },
+    return await _ws_downloads.archive_response(
+        projectId, [src],
+        lambda f: workspace_fs.write_dir_archive(f, src, name, format),
+        filename, format,
     )
 
 
@@ -2895,7 +3105,8 @@ async def workspace_properties(
     if not projectId:
         return JSONResponse(content={"error": "projectId required"}, status_code=400)
     try:
-        return workspace_fs.properties_for_project(projectId, path)
+        # Off the event loop: the popover hashes the file (up to 256 MiB).
+        return await workspace_fs._off_loop(workspace_fs.properties_for_project, projectId, path)
     except ValueError as e:
         return JSONResponse(content={"error": str(e)}, status_code=400)
     except Exception as e:
@@ -3074,112 +3285,472 @@ async def generate_skill_metadata(body: SkillMetadataRequest):
 
 
 # =============================================================================
-# SESSION MANAGEMENT PROXY — proxies to kali-sandbox:8013 session endpoints
+# SESSION MANAGEMENT PROXY — the Kali sandboxes' Metasploit session managers (:8013)
 # =============================================================================
+# Every running sandbox has its own console (group 1, B.12), which numbers its sessions
+# from 1, so the list asks every sandbox and a drive names its instance (`?sandbox=`).
 
-# Derive base URL from existing progress URL (already in docker-compose)
-_SESSION_BASE = os.environ.get(
-    "MCP_METASPLOIT_PROGRESS_URL", "http://kali-sandbox:8013/progress"
-).rsplit("/progress", 1)[0]
+#: Replaced by the tests with an httpx.MockTransport; None is httpx's own.
+_sandbox_transport: Optional[httpx.AsyncBaseTransport] = None
+#: Each sandbox the list asks gets this long; one that does not answer is named.
+_SESSIONS_FANOUT_S = sandbox_contract.FANOUT_TIMEOUT_S
+_SESSION_DRIVE_S = {"interact": 40.0, "kill": 15.0, "map": 5.0}
+#: An interact answer carries a command's output; everything else stays small.
+_INTERACT_MAX_BYTES = 4 * 1024 * 1024
+#: Rows taken from one sandbox's answer, per list: a hostile sandbox can answer thousands.
+_SESSION_ROWS_MAX = 500
+_SESSION_LISTS = ("sessions", "jobs", "non_msf_sessions")
+# The session manager's ids (mcp/servers/metasploit_server.py): an integer for a
+# Metasploit session or job, `raw-<milliseconds>` for a listener. They go into a URL.
+_SESSION_NUMBER_ID = re.compile(r"[0-9]{1,10}")
+_SESSION_LISTENER_ID = re.compile(r"raw-[0-9]{1,20}")
+# The agent's own tags on a per-user row, named as the webapp reads them
+# (SANDBOX_PERSON_FIELD, SANDBOX_VIEW_FIELD in webapp/src/lib/authz/agentSessionsAccess.ts).
+_SANDBOX_PERSON_FIELD = "sandbox_user"
+_SANDBOX_VIEW_FIELD = "sandbox_view"
 
 
-@app.get("/tunnel-status", tags=["System"])
-async def get_tunnel_status():
-    """Return live status of ngrok and chisel tunnels."""
-    from utils import _query_ngrok_tunnel, _query_chisel_tunnel
+def _session_reply(status: int, data) -> JSONResponse:
+    """The session manager's answer, except its 401: passed on as a 401 it would read as
+    the webapp's key being refused, so it becomes a 502 that names the agent's bearer."""
+    if status == 401:
+        logger.error("[rbac] a sandbox's session manager refused the agent's bearer (the "
+                     "instance token the orchestrator issued)")
+        return JSONResponse(
+            content={"error": "Session manager refused the agent's credential",
+                     "code": "session_manager_unauthorized"},
+            status_code=502)
+    return JSONResponse(content=data, status_code=status)
 
-    # Always try to query both — they return None gracefully if not running
-    ngrok_info = _query_ngrok_tunnel()
-    chisel_info = _query_chisel_tunnel()
 
-    return {
-        "ngrok": {"active": True, "host": ngrok_info["host"], "port": ngrok_info["port"]} if ngrok_info else {"active": False},
-        "chisel": {"active": True, "host": chisel_info["host"], "port": chisel_info["port"], "srvPort": chisel_info["srv_port"]} if chisel_info else {"active": False},
-    }
+def _sandbox_client(timeout: float) -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=timeout, transport=_sandbox_transport)
+
+
+def _session_row_id_ok(list_name: str, row_id) -> bool:
+    if list_name == "non_msf_sessions":
+        return isinstance(row_id, str) and _SESSION_LISTENER_ID.fullmatch(row_id) is not None
+    if isinstance(row_id, bool):
+        return False
+    if isinstance(row_id, int):
+        return 0 <= row_id < 10 ** 10
+    return isinstance(row_id, str) and _SESSION_NUMBER_ID.fullmatch(row_id) is not None
+
+
+def _tagged_session_rows(data, instance: str, handle) -> Optional[dict]:
+    """One sandbox's lists, each row tagged AFTER the sandbox's own fields: its instance
+    and the person and view of the agent's handle (a sandbox cannot claim another's).
+    Rows of another id shape are dropped, and each list is capped. None for an answer
+    that is not the session manager's shape."""
+    if not isinstance(data, dict):
+        return None
+    lists = {}
+    for name in _SESSION_LISTS:
+        items = data.get(name)
+        if items is None:
+            items = []
+        if not isinstance(items, list):
+            return None
+        rows = []
+        for row in items:
+            if len(rows) >= _SESSION_ROWS_MAX:
+                break
+            if not isinstance(row, dict) or not _session_row_id_ok(name, row.get("id")):
+                continue
+            own = {k: v for k, v in row.items() if k not in (_SANDBOX_PERSON_FIELD, _SANDBOX_VIEW_FIELD)}
+            rows.append({**own, "sandbox": instance,
+                         _SANDBOX_PERSON_FIELD: handle.user_id, _SANDBOX_VIEW_FIELD: handle.view})
+        lists[name] = rows
+    # Whether this sandbox's console is running the agent's command right now: per
+    # instance, as each person has their own console.
+    lists["busy"] = data.get("agent_busy") is True
+    return lists
+
+
+async def _sandbox_sessions(handle):
+    """(instance, lists) from one sandbox's session manager, lists None when it did not
+    answer in time, answered outside its shape or is gone."""
+    instance = handle.instance
+    try:
+        url = sandbox_router.url_for(handle, "sessions", "/sessions")
+        headers = sandbox_router.headers_for(handle)
+        async with _sandbox_client(_SESSIONS_FANOUT_S) as client:
+            answer = await asyncio.wait_for(
+                read_answer(client, "GET", url, headers=headers, deadline_s=_SESSIONS_FANOUT_S),
+                timeout=_SESSIONS_FANOUT_S + 0.5)
+        if answer.status != 200:
+            note_kali_refusal(answer.status, f"the session list of {instance}")
+            return instance, None
+        return instance, _tagged_session_rows(answer.json(), instance, handle)
+    except Exception as exc:  # noqa: BLE001 - a deadline, a refused answer, bad JSON, a stopped sandbox
+        logger.info("[sandbox] the session list of %s was not read: %s", instance, type(exc).__name__)
+        return instance, None
+
+
+def _sandbox_list_unavailable() -> JSONResponse:
+    return JSONResponse(status_code=503, content={
+        "error": "The Kali sandbox list could not be read", "code": "sandbox_list_unavailable"})
 
 
 @app.get("/sessions", tags=["Sessions"],
          dependencies=[Depends(require_configured_master_auth)])
 async def get_sessions():
-    """List all active Metasploit sessions, background jobs, and non-MSF sessions."""
+    """List all active Metasploit sessions, background jobs, and non-MSF sessions of
+    every running sandbox, asked at once, each row tagged with its `sandbox` instance
+    and its person and view; the instances that did not answer in time are named in
+    `unavailable`, and never delay the others."""
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(f"{_SESSION_BASE}/sessions")
-            return JSONResponse(content=resp.json(), status_code=resp.status_code)
-    except httpx.TimeoutException:
-        return JSONResponse(content={"error": "Session manager timeout"}, status_code=504)
-    except Exception as e:
-        logger.error(f"Session proxy error: {e}")
-        return JSONResponse(content={"error": str(e)}, status_code=502)
+        handles = await sandbox_router.running_sandboxes()
+    except sandbox_router.SandboxUnavailable:
+        return _sandbox_list_unavailable()
+
+    answers = await asyncio.gather(*(_sandbox_sessions(h) for h in handles))
+    merged = {name: [] for name in _SESSION_LISTS}
+    unavailable = []
+    busy = []
+    for instance, lists in answers:
+        if lists is None:
+            unavailable.append(instance)
+            continue
+        for name in _SESSION_LISTS:
+            merged[name].extend(lists[name])
+        if lists.get("busy"):
+            busy.append(instance)
+    if unavailable:
+        logger.warning("[sandbox] %d sandbox(es) did not answer the session list", len(unavailable))
+    return JSONResponse(content={**merged, "unavailable": unavailable, "busy": busy})
+
+
+async def _session_target(sandbox: Optional[str], person: Optional[str], view: Optional[str]):
+    """Where a drive goes: (url_for(path), headers, handle) or the route's refusal.
+
+    The instance is required and looked up among the running sandboxes by person and
+    instance (and view when named), never by the instance alone: ids are unique per
+    person only, so a match of two is refused."""
+    if sandbox is None:
+        return JSONResponse(status_code=400, content={
+            "error": "Name the Kali sandbox the session runs in (?sandbox=)", "code": "sandbox_required"})
+    if (not sandbox_contract.valid_instance(sandbox)
+            or (person is not None and not sandbox_contract.valid_user_id(person))
+            or (view is not None and view not in sandbox_contract.VIEWS)):
+        return JSONResponse(status_code=400, content={
+            "error": "sandbox must name a Kali sandbox instance", "code": "invalid_sandbox"})
+    try:
+        handles = await sandbox_router.running_sandboxes()
+    except sandbox_router.SandboxUnavailable:
+        return _sandbox_list_unavailable()
+    matches = [h for h in handles if h.instance == sandbox
+               and (person is None or h.user_id == person) and (view is None or h.view == view)]
+    if not matches:
+        return JSONResponse(status_code=404, content={
+            "error": "No such Kali sandbox", "code": sandbox_contract.ERR_UNKNOWN_INSTANCE})
+    if len(matches) > 1:
+        return JSONResponse(status_code=409, content={
+            "error": "More than one Kali sandbox has this instance id: name its person (?sandbox_user=)",
+            "code": "sandbox_ambiguous"})
+    handle = matches[0]
+    return (lambda path: sandbox_router.url_for(handle, "sessions", path),
+            sandbox_router.headers_for(handle), handle)
+
+
+async def _session_drive(path: str, *, budget: str, body=None, sandbox=None, person=None, view=None,
+                         timeout_error: Optional[str] = None, label: str = "Session proxy"):
+    """One POST to the session manager of the sandbox the drive names, its answer read
+    bounded; an interaction holds a short `interact` lease on that very instance (no
+    ensure: a drive never starts a sandbox)."""
+    target = await _session_target(sandbox, person, view)
+    if isinstance(target, JSONResponse):
+        return target
+    url, headers, handle = target
+    timeout = _SESSION_DRIVE_S[budget]
+    leased = await sandbox_router.lease_listed(handle, "interact") if budget == "interact" else None
+    try:
+        async with _sandbox_client(timeout) as client:
+            answer = await read_answer(
+                client, "POST", url(path), headers=headers, json=body, deadline_s=timeout,
+                max_bytes=_INTERACT_MAX_BYTES if budget == "interact" else 1024 * 1024)
+        try:
+            data = answer.json()
+        except ValueError:
+            return JSONResponse(content={"error": "The session manager's answer is not JSON"}, status_code=502)
+        return _session_reply(answer.status, data)
+    except (SandboxAnswerRefused, httpx.TimeoutException) as exc:
+        if isinstance(exc, httpx.TimeoutException) or exc.reason == "deadline":
+            return JSONResponse(content={"error": timeout_error or "Session manager timeout"}, status_code=504)
+        logger.warning(f"{label}: the answer was refused ({exc.reason})")
+        return JSONResponse(content={"error": "The session manager's answer was refused"}, status_code=502)
+    except Exception as exc:  # noqa: BLE001
+        logger.error(f"{label} error: {type(exc).__name__}")
+        return JSONResponse(content={"error": f"Session manager unreachable ({type(exc).__name__})"},
+                            status_code=502)
+    finally:
+        if leased is not None:
+            await sandbox_router.release(leased)
+
+
+_SandboxParam = Annotated[Optional[str], Query(max_length=16)]
+_PersonParam = Annotated[Optional[str], Query(max_length=64)]
+_ViewParam = Annotated[Optional[str], Query(max_length=16)]
 
 
 @app.post("/sessions/{session_id}/interact", tags=["Sessions"],
           dependencies=[Depends(require_configured_master_auth)])
-async def interact_session(session_id: int, body: dict):
+async def interact_session(session_id: int, body: dict, sandbox: _SandboxParam = None,
+                           sandbox_user: _PersonParam = None, sandbox_view: _ViewParam = None):
     """Send a command to a specific Metasploit session."""
-    try:
-        async with httpx.AsyncClient(timeout=40.0) as client:
-            resp = await client.post(
-                f"{_SESSION_BASE}/sessions/{session_id}/interact", json=body
-            )
-            return JSONResponse(content=resp.json(), status_code=resp.status_code)
-    except httpx.TimeoutException:
-        return JSONResponse(content={"error": "Session interaction timeout"}, status_code=504)
-    except Exception as e:
-        logger.error(f"Session interact proxy error: {e}")
-        return JSONResponse(content={"error": str(e)}, status_code=502)
+    return await _session_drive(f"/sessions/{session_id}/interact", budget="interact", body=body,
+                                sandbox=sandbox, person=sandbox_user, view=sandbox_view,
+                                timeout_error="Session interaction timeout",
+                                label="Session interact proxy")
 
 
 @app.post("/sessions/{session_id}/kill", tags=["Sessions"],
           dependencies=[Depends(require_configured_master_auth)])
-async def kill_session(session_id: int):
+async def kill_session(session_id: int, sandbox: _SandboxParam = None,
+                       sandbox_user: _PersonParam = None, sandbox_view: _ViewParam = None):
     """Kill a specific Metasploit session."""
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.post(f"{_SESSION_BASE}/sessions/{session_id}/kill")
-            return JSONResponse(content=resp.json(), status_code=resp.status_code)
-    except Exception as e:
-        logger.error(f"Session kill proxy error: {e}")
-        return JSONResponse(content={"error": str(e)}, status_code=502)
+    return await _session_drive(f"/sessions/{session_id}/kill", budget="kill", sandbox=sandbox,
+                                person=sandbox_user, view=sandbox_view, label="Session kill proxy")
 
 
 @app.post("/jobs/{job_id}/kill", tags=["Sessions"],
           dependencies=[Depends(require_configured_master_auth)])
-async def kill_job(job_id: int):
+async def kill_job(job_id: int, sandbox: _SandboxParam = None,
+                   sandbox_user: _PersonParam = None, sandbox_view: _ViewParam = None):
     """Kill a background Metasploit job."""
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.post(f"{_SESSION_BASE}/jobs/{job_id}/kill")
-            return JSONResponse(content=resp.json(), status_code=resp.status_code)
-    except Exception as e:
-        logger.error(f"Job kill proxy error: {e}")
-        return JSONResponse(content={"error": str(e)}, status_code=502)
+    return await _session_drive(f"/jobs/{job_id}/kill", budget="kill", sandbox=sandbox,
+                                person=sandbox_user, view=sandbox_view, label="Job kill proxy")
 
 
 @app.post("/session-chat-map", tags=["Sessions"],
           dependencies=[Depends(require_configured_master_auth)])
-async def session_chat_map(body: dict):
+async def session_chat_map(body: dict, sandbox: _SandboxParam = None,
+                           sandbox_user: _PersonParam = None, sandbox_view: _ViewParam = None):
     """Register a mapping between a Metasploit session ID and agent chat session ID."""
-    try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.post(f"{_SESSION_BASE}/session-chat-map", json=body)
-            return JSONResponse(content=resp.json(), status_code=resp.status_code)
-    except Exception as e:
-        logger.error(f"Session chat map proxy error: {e}")
-        return JSONResponse(content={"error": str(e)}, status_code=502)
+    return await _session_drive("/session-chat-map", budget="map", body=body, sandbox=sandbox,
+                                person=sandbox_user, view=sandbox_view, label="Session chat map proxy")
 
 
 @app.post("/non-msf-sessions", tags=["Sessions"],
           dependencies=[Depends(require_configured_master_auth)])
-async def register_non_msf_session(body: dict):
+async def register_non_msf_session(body: dict, sandbox: _SandboxParam = None,
+                                   sandbox_user: _PersonParam = None, sandbox_view: _ViewParam = None):
     """Register a non-Metasploit session (netcat, socat, etc.)."""
+    return await _session_drive("/non-msf-sessions", budget="map", body=body, sandbox=sandbox,
+                                person=sandbox_user, view=sandbox_view,
+                                label="Non-MSF session register proxy")
+
+
+# =============================================================================
+# PER-USER KALI SANDBOXES — tunnel status, tunnel push, forget a person (B.12)
+# =============================================================================
+
+_TUNNEL_INACTIVE = {"ngrok": {"active": False, "status": "off"}, "chisel": {"active": False, "status": "off"}}
+#: The tunnel manager's reason after "error: " is the sandbox root's text: it reaches the
+#: webapp printable and short.
+_TUNNEL_REASON_MAX = 160
+_TUNNEL_CONFIGURE_PATH = "/tunnel/configure"
+#: The tunnel manager stops the old tunnels (up to ~8 s) before it starts new ones.
+_TUNNEL_PUSH_S = 20.0
+_TUNNEL_ANSWER_MAX_BYTES = 64 * 1024
+_TUNNEL_FIELDS = ("ngrokAuthtoken", "chiselServerUrl", "chiselAuth")
+_TUNNEL_FIELD_MAX = 4096
+
+
+def _tunnel_status_text(value) -> Optional[str]:
+    """The manager's tunnel status, bounded: "on", "connecting", "off" or "error: <reason>";
+    None for anything else."""
+    if value in ("on", "connecting", "off"):
+        return value
+    if not isinstance(value, str) or not value.startswith("error"):
+        return None
+    reason = "".join(ch for ch in value[len("error"):].lstrip(": ") if ch.isprintable()).strip()
+    return f"error: {reason[:_TUNNEL_REASON_MAX]}" if reason else "error"
+
+
+def _tunnel_answer(data) -> dict:
+    """The webapp's view of one instance's tunnels. `active` is the manager's own (its
+    process runs: personTunnelRuns reads it so, and a tunnel still connecting or failing
+    must not read as switched off); `status` says whether it forwards, and host/port come
+    only while it does. A manager older than `status` answers as before. The prompts read
+    the same answer through utils.tunnels_from_status: a tunnel only while "on"."""
+    from utils import tunnels_from_status
+
+    endpoints = dict(zip(("ngrok", "chisel"), tunnels_from_status(data)))
+    answer = {}
+    for name in ("ngrok", "chisel"):
+        value = data.get(name) if isinstance(data, dict) else None
+        value = value if isinstance(value, dict) else {}
+        endpoint = endpoints[name]
+        if "status" not in value:
+            answer[name] = ({"active": True, "host": endpoint["host"], "port": endpoint["port"]}
+                            if endpoint else {"active": False})
+            continue
+        entry = {"active": value.get("active") is True,
+                 "status": _tunnel_status_text(value.get("status")) or "error: unreadable status"}
+        if entry["status"] == "on":
+            if endpoint:
+                entry.update(host=endpoint["host"], port=endpoint["port"])
+            else:
+                entry["status"] = "error: unreadable endpoint"
+        answer[name] = entry
+    return answer
+
+
+async def _tunnel_manager_call(handle, method: str, path: str, body=None,
+                               timeout: float = sandbox_contract.FANOUT_TIMEOUT_S):
+    """One call to an instance's tunnel manager (8015), its answer read bounded. The
+    handle's tunnel token when it has one (an `ensure` answer), else the instance's MCP
+    token, which a per-user sandbox's tunnel manager takes only to read the status or to
+    stop the tunnels: the gateway's list carries no tunnel token."""
+    headers = sandbox_router.headers_for(handle, "tunnel") or sandbox_router.headers_for(handle)
+    async with _sandbox_client(timeout) as client:
+        return await read_answer(client, method, sandbox_router.url_for(handle, "tunnel", path),
+                                 headers=headers, json=body, max_bytes=_TUNNEL_ANSWER_MAX_BYTES,
+                                 deadline_s=timeout)
+
+
+@app.get("/tunnel-status", tags=["System"])
+async def get_tunnel_status(request: Request,
+                            user_id: Annotated[Optional[str], Query(max_length=64)] = None):
+    """Live status of one person's ngrok and chisel tunnels: the master key and
+    `?user_id=`, answered with that person's own view's current instance's tunnels, and
+    inactive when none runs. A read never starts a sandbox: the graph page polls it.
+
+    The key is checked first: an unauthenticated caller never makes the agent ask the
+    webapp and the orchestrator anything."""
+    await require_master_internal_auth(request)
+    if not sandbox_contract.valid_user_id(user_id or ""):
+        return JSONResponse(status_code=400, content={
+            "error": "user_id is required", "code": sandbox_contract.ERR_INVALID_USER_ID})
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.post(f"{_SESSION_BASE}/non-msf-sessions", json=body)
-            return JSONResponse(content=resp.json(), status_code=resp.status_code)
-    except Exception as e:
-        logger.error(f"Non-MSF session register proxy error: {e}")
-        return JSONResponse(content={"error": str(e)}, status_code=502)
+        handles = await sandbox_router.running_sandboxes()
+    except sandbox_router.SandboxUnavailable:
+        return _sandbox_list_unavailable()
+    current = [h for h in handles if h.user_id == user_id and h.view == sandbox_contract.VIEW_OWN
+               and h.state == "running"]
+    if not current:
+        return dict(_TUNNEL_INACTIVE)
+    from utils import refresh_tunnel_status
+    # Bounded, and remembered for the run's prompts (which never dial a sandbox).
+    data = await refresh_tunnel_status(current[0])
+    if data is None:
+        return JSONResponse(status_code=502, content={
+            "error": "The sandbox's tunnel manager did not answer", "code": "tunnel_status_unavailable"})
+    return _tunnel_answer(data)
+
+
+def _tunnel_config(raw) -> Optional[dict]:
+    """The pushed config with its three string fields (absent or null read as empty), or
+    None for any other shape. Never echoed: it holds the person's tunnel secrets."""
+    if not isinstance(raw, dict) or set(raw) - set(_TUNNEL_FIELDS):
+        return None
+    config = {}
+    for name in _TUNNEL_FIELDS:
+        value = raw.get(name)
+        if value is None:
+            value = ""
+        if not isinstance(value, str) or len(value) > _TUNNEL_FIELD_MAX:
+            return None
+        config[name] = value
+    return config
+
+
+@app.post(sandbox_contract.AGENT_ROUTE_DROP, tags=["Sandboxes"],
+          dependencies=[Depends(require_configured_master_auth)])
+async def drop_sandbox_clients(user_id: str, view: Optional[str] = None):
+    """Forget every client and handle of the person, both views or only ``?view=``: the
+    webapp stopped those sandboxes, so the next acquire ensures again."""
+    if not sandbox_contract.valid_user_id(user_id):
+        return JSONResponse(status_code=400, content={
+            "error": "not a user id", "code": sandbox_contract.ERR_INVALID_USER_ID})
+    if view is not None and view not in sandbox_contract.VIEWS:
+        return JSONResponse(status_code=400, content={
+            "error": "not a view", "code": sandbox_contract.ERR_INVALID_VIEW})
+    await sandbox_router.drop(user_id, view)
+    return {"ok": True}
+
+
+@app.post(sandbox_contract.AGENT_ROUTE_TUNNEL, tags=["Sandboxes"],
+          dependencies=[Depends(require_configured_master_auth)])
+async def push_sandbox_tunnel(user_id: str, request: Request):
+    """Push the person's own tunnel config (their user_settings) to their own view's
+    sandbox (B.16).
+
+    A config that starts a tunnel goes to the current instance, acquired for the push
+    (kind `interact`) and posted with its tunnel token; the hold watcher then keeps the
+    sandbox while the tunnel stays up. A config that starts nothing (every "off") stops
+    the tunnels of every own-view instance, draining ones included, with no ensure and
+    no lease: it never starts a sandbox nor counts as use."""
+    if not sandbox_contract.valid_user_id(user_id):
+        return JSONResponse(status_code=400, content={
+            "error": "not a user id", "code": sandbox_contract.ERR_INVALID_USER_ID})
+    try:
+        config = _tunnel_config(await request.json())
+    except Exception:  # noqa: BLE001 - not JSON
+        config = None
+    if config is None:
+        return JSONResponse(status_code=400, content={"error": "invalid tunnel config", "code": "invalid_body"})
+    if not (config["ngrokAuthtoken"] or config["chiselServerUrl"]):
+        return await _stop_person_tunnels(user_id)
+
+    with sandbox_router.for_person(user_id):
+        try:
+            handle = await sandbox_router.acquire(user_id, project_id=None, kind="interact")
+        except sandbox_router.SandboxUnavailable as exc:
+            status = {"refused": 403, "no_user": 403, "ram": 409, "hard": 409}.get(exc.reason, 503)
+            return JSONResponse(status_code=status, content={
+                "error": sandbox_router.unavailable_message(exc), "code": f"sandbox_{exc.reason}"})
+    try:
+        if not handle.tunnel_token:
+            return JSONResponse(status_code=502, content={
+                "error": "The sandbox gave no tunnel token", "code": "tunnel_push_failed"})
+        try:
+            answer = await _tunnel_manager_call(handle, "POST", _TUNNEL_CONFIGURE_PATH, config,
+                                                timeout=_TUNNEL_PUSH_S)
+            data = answer.json() if answer.status == 200 else None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[sandbox] tunnel push to %s failed: %s", handle.instance, type(exc).__name__)
+            data = None
+        if not isinstance(data, dict):
+            return JSONResponse(status_code=502, content={
+                "error": "The sandbox's tunnel manager did not take the config", "code": "tunnel_push_failed"})
+        # The watcher reads the tunnel with the token this push used, and holds the
+        # sandbox while it stays up; the prompts read its status again.
+        sandbox_hold.note_tunnel(handle)
+        forget_tunnel_status([handle.key])
+        return {"ok": True, "ngrok": data.get("ngrok") is True, "chisel": data.get("chisel") is True}
+    finally:
+        await sandbox_router.release(handle)
+
+
+async def _stop_person_tunnels(user_id: str):
+    """Stop the tunnels of every live own-view instance of the person, each asked at once
+    and bounded; 502 naming the instances that did not confirm."""
+    try:
+        handles = await sandbox_router.running_sandboxes()
+    except sandbox_router.SandboxUnavailable:
+        return _sandbox_list_unavailable()
+    own = [h for h in handles if h.user_id == user_id and h.view == sandbox_contract.VIEW_OWN]
+    empty = {name: "" for name in _TUNNEL_FIELDS}
+
+    async def stop(handle) -> bool:
+        try:
+            answer = await _tunnel_manager_call(handle, "POST", _TUNNEL_CONFIGURE_PATH, empty)
+            return answer.status == 200
+        except Exception as exc:  # noqa: BLE001
+            logger.info("[sandbox] tunnel stop on %s failed: %s", handle.instance, type(exc).__name__)
+            return False
+
+    outcomes = await asyncio.gather(*(stop(h) for h in own))
+    forget_tunnel_status([h.key for h in own])
+    unavailable = [h.instance for h, ok in zip(own, outcomes) if not ok]
+    if unavailable:
+        return JSONResponse(status_code=502, content={
+            "error": "Some of the person's sandboxes did not stop their tunnels",
+            "code": "tunnel_stop_incomplete", "stopped": len(own) - len(unavailable),
+            "unavailable": unavailable})
+    return {"ok": True, "stopped": len(own)}
 
 
 # =============================================================================
@@ -3189,8 +3760,13 @@ async def register_non_msf_session(body: dict):
 class TextToCypherRequest(BaseModel):
     """Request model for text-to-cypher conversion."""
     question: str
+    # Whose provider key pays, and whose rate-limit bucket and daily cap count the call.
     user_id: str
     project_id: str
+    # The graph tenant: the project's owner, whose id the project's nodes carry (RBAC
+    # T9). It differs from `user_id` once a collaborator may ask on a shared project;
+    # absent or empty, it is `user_id` (redagraph and older webapps send none).
+    tenant_user_id: Optional[str] = None
     # Default True for backward compatibility with the webapp graph view, which
     # needs whole nodes/relationships to render. CLI callers (e.g. redagraph)
     # should send False so the LLM is free to return scalar properties.
@@ -3204,6 +3780,12 @@ class TextToCypherRequest(BaseModel):
 # (/text-to-cypher, which returns the query for the webapp to save) and the MCP
 # entry point (/graph/nl-query, which also runs it and returns rows). They are
 # factored here so the tenant scoping and the retry policy cannot drift apart.
+
+
+LOOP_OUT_OF_SESSION_CYPHER = (
+    "This project's agent model is Agent in the Loop, which answers only inside a "
+    "chat. Natural-language graph queries need a provider model; raw Cypher still works."
+)
 
 
 class _CypherSetupError(Exception):
@@ -3258,6 +3840,10 @@ async def _build_cypher_manager(user_id: str, project_id: str):
             model_name = settings['OPENAI_MODEL']
     except Exception as e:
         logger.warning(f"text-to-cypher: failed to fetch project settings: {e}")
+    if is_loop_model(model_name):
+        # No chat run, so no driver can answer the generation step.
+        raise _CypherSetupError(409, LOOP_OUT_OF_SESSION_CYPHER,
+                                {"code": "loop_model_out_of_session"})
 
     user_providers = []
     try:
@@ -3272,12 +3858,17 @@ async def _build_cypher_manager(user_id: str, project_id: str):
     except Exception as e:
         logger.warning(f"text-to-cypher: failed to fetch user LLM providers: {e}")
 
+    from llm_builder import (InstanceProviderUnavailable, custom_provider_or_fallback,
+                             split_instance_model)
+
     llm = None
     try:
-        if model_name.startswith("custom/"):
-            from llm_builder import custom_provider_or_fallback
+        is_instance = split_instance_model(model_name) is not None
+        if model_name.startswith("custom/") or is_instance:
+            # An `instance/` id gets its exact row of the owner's list or None, never a
+            # fallback; setup_llm refuses it without one.
             matched = custom_provider_or_fallback(user_providers, model_name)
-            if not matched:
+            if not matched and not is_instance:
                 raise _CypherSetupError(
                     400, "Custom LLM provider not found. Configure an AI model in settings."
                 )
@@ -3306,6 +3897,9 @@ async def _build_cypher_manager(user_id: str, project_id: str):
             )
     except _CypherSetupError:
         raise
+    except InstanceProviderUnavailable:
+        raise _CypherSetupError(400, InstanceProviderUnavailable.message,
+                                {"code": InstanceProviderUnavailable.code})
     except Exception as e:
         logger.error(f"text-to-cypher: failed to create LLM: {e}")
         raise _CypherSetupError(
@@ -3339,11 +3933,17 @@ async def _build_cypher_manager(user_id: str, project_id: str):
     return manager
 
 
+def _graph_tenant(body) -> str:
+    """The graph tenant a master-key request names: `tenant_user_id`, else `user_id`."""
+    return body.tenant_user_id or body.user_id
+
+
 async def _generate_validated_cypher(
-    manager, question: str, user_id: str, project_id: str, for_graph_view: bool
+    manager, question: str, tenant_user_id: str, project_id: str, for_graph_view: bool
 ) -> str:
-    """Generate Cypher and prove it parses, scopes and runs. Returns the RAW
-    (un-scoped) Cypher, which is what a caller saves or re-scopes itself.
+    """Generate Cypher and prove it parses, scopes and runs under the graph tenant
+    (the project's owner, never the key owner). Returns the RAW (un-scoped) Cypher,
+    which is what a caller saves or re-scopes itself.
 
     Raises _CypherSetupError. Retries feed the previous error back to the model;
     an unscopable pattern raises TenantScopeError, which the loop treats the same
@@ -3379,11 +3979,11 @@ async def _generate_validated_cypher(
             # Validate by executing (with the tenant filter) to catch syntax
             # errors. Bounded (P0-4): the rows are discarded, so ask for one
             # under a transaction timeout rather than materialising a result.
-            filtered = manager._scope_query(cypher, user_id, project_id)
+            filtered = manager._scope_query(cypher, tenant_user_id, project_id)
             await asyncio.to_thread(
                 _graph_exec_run,
                 filtered,
-                {"tenant_user_id": user_id, "tenant_project_id": project_id},
+                {"tenant_user_id": tenant_user_id, "tenant_project_id": project_id},
                 1,
             )
             return cypher
@@ -3407,12 +4007,24 @@ async def _generate_validated_cypher(
     )
 
 
+# The graph and traffic routes the sandbox calls back with a run credential (T15).
+# Each is declared in the route's dependencies and taken as a parameter too; FastAPI
+# solves it once per request.
+_GRAPH_GATE = require_master_or_run_credential("graph")
+_GRAPH_GATE_BILLED = require_master_or_run_credential("graph", billed=True)
+_TRAFFIC_GATE = require_master_or_run_credential("traffic")
+# A graph credential is honoured only while the terminal it was handed to is open:
+# the shell's environment is readable by every root process of its sandbox,
+# so a copy must die with that terminal (closed tab, /ws/close), not after 12 hours.
+set_run_liveness("graph", lambda claims: PROXIED_SOCKETS.holds_run(claims["run"], claims["ten"], claims["pid"]))
+
+
 @app.post(
     "/text-to-cypher",
     tags=["Graph"],
-    dependencies=[Depends(require_internal_auth)],
+    dependencies=[Depends(_GRAPH_GATE_BILLED)],
 )
-async def text_to_cypher(body: TextToCypherRequest):
+async def text_to_cypher(body: TextToCypherRequest, run_cred: Optional[dict] = Depends(_GRAPH_GATE_BILLED)):
     """
     Generate a Cypher query from a natural language description.
 
@@ -3422,16 +4034,27 @@ async def text_to_cypher(body: TextToCypherRequest):
     Returns the raw Cypher (without tenant filters) for the webapp to save and execute.
 
     BILLED: one request can cost up to 9 provider calls (3 attempts, each wrapped
-    in retry_llm_call), spending the key of the user named in the body. It was
-    previously unauthenticated, so anyone who could reach the agent port could
-    spend any user's LLM budget. `require_internal_auth` applies the token bucket
-    and the daily spend cap, and the caller is trusted to have resolved the
-    identity it sends (mcp_plan.md P0-3).
+    in retry_llm_call), spending one user's provider key. The gate applies the
+    token bucket and the daily spend cap. With the master key (the webapp, which
+    resolved the identity it sends) that user is the body's `user_id` and the graph
+    is scoped to its `tenant_user_id` (the project's owner); with a terminal's run
+    credential (redagraph `ask`) both are the credential's tenant, and the body's
+    ids are ignored. The scanner key alone is refused.
     """
+    from llm_guard import run_credential_actor
+
+    cred = run_credential_claims(run_cred)
+    if cred:
+        user_id = tenant_user_id = cred["ten"]
+        project_id = cred["pid"]
+        logger.info("text-to-cypher: run-credential tenant=%s actor=%s project=%s",
+                    tenant_user_id, run_credential_actor(cred), project_id)
+    else:
+        user_id, tenant_user_id, project_id = body.user_id, _graph_tenant(body), body.project_id
     try:
-        manager = await _build_cypher_manager(body.user_id, body.project_id)
+        manager = await _build_cypher_manager(user_id, project_id)
         cypher = await _generate_validated_cypher(
-            manager, body.question, body.user_id, body.project_id, body.for_graph_view
+            manager, body.question, tenant_user_id, project_id, body.for_graph_view
         )
     except _CypherSetupError as e:
         return JSONResponse(content={"error": e.message, **e.fields}, status_code=e.status)
@@ -3450,12 +4073,14 @@ class GraphNlQueryRequest(BaseModel):
     question: str
     user_id: str
     project_id: str
+    # As in TextToCypherRequest: the graph tenant, `user_id` when absent.
+    tenant_user_id: Optional[str] = None
 
 
 @app.post(
     "/graph/nl-query",
     tags=["Graph"],
-    dependencies=[Depends(require_internal_auth)],
+    dependencies=[Depends(require_configured_master_auth), Depends(require_internal_auth)],
 )
 async def graph_nl_query(body: GraphNlQueryRequest):
     """Natural language -> tenant-scoped rows, in one call.
@@ -3468,13 +4093,14 @@ async def graph_nl_query(body: GraphNlQueryRequest):
     """
     if not body.user_id or not body.project_id:
         return JSONResponse(status_code=400, content={"error": "missing tenant identity"})
+    tenant_user_id = _graph_tenant(body)
 
     try:
         manager = await _build_cypher_manager(body.user_id, body.project_id)
         # for_graph_view=False: an external agent wants the values it asked
         # about, not whole nodes to render.
         cypher = await _generate_validated_cypher(
-            manager, body.question, body.user_id, body.project_id, False
+            manager, body.question, tenant_user_id, body.project_id, False
         )
     except _CypherSetupError as e:
         return JSONResponse(
@@ -3484,7 +4110,7 @@ async def graph_nl_query(body: GraphNlQueryRequest):
     from graph_db.tenant_filter import scope_query, TenantScopeError
 
     try:
-        final = scope_query(cypher, body.user_id, body.project_id)
+        final = scope_query(cypher, tenant_user_id, body.project_id)
     except TenantScopeError:
         # The generator already proved this scopes, so reaching here means the
         # query changed under us. Refuse rather than run anything unscoped.
@@ -3494,7 +4120,7 @@ async def graph_nl_query(body: GraphNlQueryRequest):
             content={"error": "Could not scope that query to your project.", "stage": "generate"},
         )
 
-    params = {"tenant_user_id": body.user_id, "tenant_project_id": body.project_id}
+    params = {"tenant_user_id": tenant_user_id, "tenant_project_id": body.project_id}
     async with _graph_exec_mcp_semaphore():
         resp = await asyncio.to_thread(_graph_exec_respond, final, params)
 
@@ -3517,7 +4143,7 @@ async def graph_nl_query(body: GraphNlQueryRequest):
 @app.get(
     "/graph/schema-doc",
     tags=["Graph"],
-    dependencies=[Depends(require_internal_auth_only)],
+    dependencies=[Depends(require_configured_master_auth)],
 )
 async def graph_schema_doc():
     """The graph schema INCLUDING its semantics: what each node type means, what
@@ -3754,13 +4380,21 @@ def _graph_exec_node_id(node) -> int | None:
 
 
 def _graph_exec_coerce(v):
-    """Neo4j driver value -> JSON-serialisable primitive (mirrors redagraph)."""
+    """Neo4j driver value -> JSON-serialisable primitive.
+
+    The `_kind` node/relationship shape of redagraph's `_coerce`
+    (mcp/servers/redagraph.py), with two differences that one does not make: a
+    node also carries `nodeId`, and every map loses its display-only keys
+    (graph_db/display_only.py): a secret or a full link with its secret is for
+    the operator's UI, never a caller of this endpoint (MCP clients, the Kali
+    sandbox's redagraph)."""
+    from graph_db.display_only import DISPLAY_ONLY_PROPS as hidden
     if v is None or isinstance(v, (bool, int, float, str)):
         return v
     if isinstance(v, (list, tuple)):
         return [_graph_exec_coerce(x) for x in v]
     if isinstance(v, dict):
-        return {k: _graph_exec_coerce(x) for k, x in v.items()}
+        return {k: _graph_exec_coerce(x) for k, x in v.items() if k not in hidden}
     labels = getattr(v, "labels", None)
     if labels is not None and hasattr(v, "items"):
         # `nodeId` sits beside `properties`, not in it: many labels carry their
@@ -3768,13 +4402,13 @@ def _graph_exec_coerce(v):
         return {"_kind": "node",
                 "nodeId": _graph_exec_node_id(v),
                 "labels": sorted(labels) if hasattr(labels, "__iter__") else [str(labels)],
-                "properties": {k: _graph_exec_coerce(x) for k, x in v.items()}}
+                "properties": {k: _graph_exec_coerce(x) for k, x in v.items() if k not in hidden}}
     rel_type = getattr(v, "type", None)
     if rel_type is not None and hasattr(v, "items") and hasattr(v, "nodes"):
         return {"_kind": "relationship", "type": str(rel_type),
-                "properties": {k: _graph_exec_coerce(x) for k, x in v.items()}}
+                "properties": {k: _graph_exec_coerce(x) for k, x in v.items() if k not in hidden}}
     if hasattr(v, "items"):
-        return {k: _graph_exec_coerce(x) for k, x in v.items()}
+        return {k: _graph_exec_coerce(x) for k, x in v.items() if k not in hidden}
     return str(v)
 
 
@@ -4081,16 +4715,15 @@ async def graph_triage(body: GraphTriageRequest):
     own Neo4j driver, so the tenant scoping and the muteable-label guard have
     exactly one implementation (`graph_db/mixins/recon/triage_mixin.py`).
 
-    Auth is the MASTER key only, deliberately stricter than `/graph/exec`.
-    `/graph/exec` accepts the scoped SCANNER_API_KEY because the kali-sandbox
-    holds it and needs read-only graph access; this endpoint WRITES suppression
-    state, and the sandbox is the least-trusted, target-facing component. It
-    stays outside the LLM rate-limit bucket either way: these are cheap graph
-    operations, not billed LLM calls.
+    Auth is the MASTER key only, stricter than `/graph/exec`, which a Kali
+    terminal's graph run credential also opens for its read-only queries: this
+    endpoint WRITES suppression state, and the sandbox is the least-trusted,
+    target-facing component. Neither route takes the scanner key. It stays
+    outside the LLM rate-limit bucket: these are cheap graph operations, not
+    billed LLM calls.
     """
-    # `require_master_internal_auth` fails open with no key so a bare dev
-    # install still boots. This route writes suppression and verdict state, so
-    # it refuses for itself instead of accepting unauthenticated callers.
+    # The dependency already refuses a keyless agent; this keeps the
+    # `not_configured` code for a direct call of the handler.
     if master_key_is_weak():
         # `code`: refused before any graph work, so the webapp can report a
         # write as not done rather than as an unknown outcome.
@@ -4400,8 +5033,11 @@ class TriageRunStartRequest(BaseModel):
     (for an MCP start) the cooldown BEFORE calling: `stop_project_run` and this
     start are keyed on the project alone.
     """
-    user_id: str
+    user_id: str                     # the graph tenant: the project's owner
     project_id: str
+    # The person the run is for (`TriageRun.actorUserId`); absent, the tenant, as before
+    # (step 5.3: a collaborator's run reads the owner's graph and records them).
+    actor_user_id: Optional[str] = None
     real_actor_user_id: Optional[str] = None
     trigger: str = "app"             # app | mcp
     token_id: Optional[str] = None   # the MCP token's id, never the token
@@ -4434,12 +5070,14 @@ async def triage_run_start(body: TriageRunStartRequest):
         return JSONResponse(status_code=400, content={"error": "trigger must be app or mcp"})
     if body.token_id is not None and not _RUN_ID_RE.fullmatch(body.token_id):
         return JSONResponse(status_code=400, content={"error": "invalid token id"})
-    if body.real_actor_user_id is not None and not _RUN_ID_RE.fullmatch(body.real_actor_user_id):
-        return JSONResponse(status_code=400, content={"error": "invalid actor id"})
+    for actor in (body.actor_user_id, body.real_actor_user_id):
+        if actor is not None and not _RUN_ID_RE.fullmatch(actor):
+            return JSONResponse(status_code=400, content={"error": "invalid actor id"})
 
     from cypherfix_triage.websocket_handler import start_detached_run
     run, attached, refusal = start_detached_run(
         body.user_id, body.project_id,
+        actor_user_id=body.actor_user_id,
         real_actor_user_id=body.real_actor_user_id,
         trigger=body.trigger, token_id=body.token_id,
         max_review_budget=body.max_review_budget)
@@ -4509,15 +5147,15 @@ class MultiMuteSuggestRequest(BaseModel):
 
 
 @app.post("/graph/multi-mute/suggest", tags=["Graph"],
-          dependencies=[Depends(require_master_internal_auth), Depends(require_internal_auth)])
+          dependencies=[Depends(require_master_auth_route_refuses_weak), Depends(require_internal_auth)])
 async def multi_mute_suggest(body: MultiMuteSuggestRequest):
     """Suggest findings like the seed, grouped, for a person to confirm."""
     from multi_mute import service as multi_mute_service
 
     model = (body.model or "").strip()
-    # Stricter than the master-key dependency, which fails open on a dev install
-    # with no key: this spends a user's LLM keys and reads their whole findings
-    # pool, so it refuses for itself.
+    # A keyless agent reaches this handler (its dependency leaves that case
+    # here): answering with the `multi_mute` marker lets the webapp say "not
+    # configured" instead of "agent outdated".
     if master_key_is_weak():
         return JSONResponse(status_code=503, content={
             "error": "INTERNAL_API_KEY is not configured; Multi mute is disabled. "
@@ -4627,8 +5265,8 @@ class GraphExecRequest(BaseModel):
     source: str = ""
 
 
-@app.post("/graph/exec", tags=["Graph"], dependencies=[Depends(require_internal_auth_only)])
-async def graph_exec(body: GraphExecRequest):
+@app.post("/graph/exec", tags=["Graph"], dependencies=[Depends(_GRAPH_GATE)])
+async def graph_exec(body: GraphExecRequest, run_cred: Optional[dict] = Depends(_GRAPH_GATE)):
     from graph_db.tenant_filter import (
         find_disallowed_write_operation,
         has_labelled_node_pattern,
@@ -4636,18 +5274,15 @@ async def graph_exec(body: GraphExecRequest):
         TenantScopeError,
     )
 
-    if not body.user_id or not body.project_id:
+    # The tenant: a terminal's run credential decides it and the body's ids are
+    # ignored; the master key (the webapp, whose MCP graph client derived the
+    # tenant from the database) keeps the body's.
+    cred = run_credential_claims(run_cred)
+    user_id, project_id = (cred["ten"], cred["pid"]) if cred else (body.user_id, body.project_id)
+    if not user_id or not project_id:
         return JSONResponse(status_code=400, content={"error": "missing tenant identity"})
-
-    # R12 (phased): the caller is now authenticated (require_internal_auth), but
-    # the tenant is still derived from the request BODY. Log the legacy body-
-    # identity use so the migration surface is observable; the enforce-flip
-    # (claim-derived tenant threaded from terminal->redagraph) is a tracked
-    # follow-on. A foothold inside the authenticated worker can still assert a
-    # tenant here — a strictly smaller surface than the prior anonymous LAN read.
-    logger.info(
-        "graph/exec: authenticated caller, body-identity tenant (R12 legacy path) "
-        "user=%s project=%s op=%s", body.user_id, body.project_id, body.op)
+    logger.info("graph/exec: %s tenant user=%s project=%s op=%s",
+                "run-credential" if cred else "master-key", user_id, project_id, body.op)
 
     op = body.op
     if op == "schema":
@@ -4659,12 +5294,12 @@ async def graph_exec(body: GraphExecRequest):
         final, params = "CALL db.schema.visualization()", {}
     elif op == "types":
         final = _GRAPH_TYPES_CYPHER
-        params = {"tenant_user_id": body.user_id, "tenant_project_id": body.project_id}
+        params = {"tenant_user_id": user_id, "tenant_project_id": project_id}
     elif op == "summary":
         # Two fixed queries, so this op answers alone rather than making the
         # caller issue two and stitch them. It returns early, so it takes the
         # MCP concurrency ceiling here rather than at the shared exit below.
-        params = {"tenant_user_id": body.user_id, "tenant_project_id": body.project_id}
+        params = {"tenant_user_id": user_id, "tenant_project_id": project_id}
         if body.source == "mcp":
             async with _graph_exec_mcp_semaphore():
                 return await asyncio.to_thread(_graph_exec_summary, params)
@@ -4684,10 +5319,10 @@ async def graph_exec(body: GraphExecRequest):
         if not has_labelled_node_pattern(cypher):
             return JSONResponse(status_code=400, content={"error": "query has no labelled node pattern; cannot scope to tenant"})
         try:
-            final = scope_query(cypher, body.user_id, body.project_id)
+            final = scope_query(cypher, user_id, project_id)
         except TenantScopeError as e:
             return JSONResponse(status_code=400, content={"error": str(e)})
-        params = {"tenant_user_id": body.user_id, "tenant_project_id": body.project_id}
+        params = {"tenant_user_id": user_id, "tenant_project_id": project_id}
     else:
         return JSONResponse(status_code=400, content={"error": f"unknown op {op!r}"})
 
@@ -4725,6 +5360,10 @@ def _graph_exec_summary(params: dict) -> JSONResponse:
 
 
 def _graph_exec_respond(final: str, params: dict) -> JSONResponse:
+    from graph_db.display_only import display_only_named, refusal_for
+    named = display_only_named(final)
+    if named:
+        return JSONResponse(status_code=400, content={"error": refusal_for(named)})
     try:
         records, truncated = _graph_exec_run(final, params)
         return JSONResponse(content=_graph_exec_payload(records, truncated))
@@ -4735,7 +5374,9 @@ def _graph_exec_respond(final: str, params: dict) -> JSONResponse:
             content={"error": "result too large, narrow your query"},
         )
     except Exception as e:
-        logger.error(f"graph/exec failed: {e}")
+        # A Neo4j error quotes the query and can quote the value it failed on, and the query may
+        # be a model's (AI Navigator, MCP): the code and the class only.
+        logger.error("graph/exec failed code=%s class=%s", getattr(e, "code", None), type(e).__name__)
         return JSONResponse(status_code=500, content={"error": "graph query failed"})
 
 
@@ -4838,6 +5479,111 @@ async def _profile_auth_base(project_id: str, txn: dict) -> dict:
         return {}
 
 
+# The IP-mode target check of a replay or browser send (design §10, decision
+# D-21): the shared capture proxy holds no project and no target list, and kali
+# sends straight out when the proxy is down, so this prepare step is the one
+# place that knows both the origin host and the project's targets.
+_IP_MODE_REFUSALS = {
+    "no_current_resolution": "it resolves to no address now",
+    "never_scannable_address": "it is or resolves to a loopback, link-local, unspecified or multicast address",
+    "resolves_outside_targets": "it is or resolves to an address outside the project's target IPs",
+    "roe_excluded": "the rules of engagement exclude it",
+}
+
+import threading  # noqa: E402
+from collections import OrderedDict  # noqa: E402
+
+# Every send of a proxy_brain run asks for the same target list, and a /16
+# takes about a third of a second to build (recon's target_admission.target_set
+# memoises it for the same reason). Built once per distinct list, off the event
+# loop, never changed after it is built; a few lists cover the live projects.
+_IP_MODE_TARGET_SETS: "OrderedDict[tuple, object]" = OrderedDict()
+_IP_MODE_TARGET_SETS_LOCK = threading.Lock()
+_IP_MODE_TARGET_SETS_MAX = 8
+
+# After a failed project read, the check decides from the last settings load
+# for this long instead of reading again: a hung webapp would otherwise cost
+# every send and every browser action the read's 10 s timeout. Longer than
+# that timeout, short enough that a recovered webapp is read again soon.
+_PROJECT_READ_RETRY_S = 15.0
+_PROJECT_READ_RETRY_AT: dict = {}
+
+
+async def _ip_mode_target_set(entries) -> "TargetSet":
+    """The project's target list as a TargetSet, memoised by the list."""
+    from recon_settings.ip_hostnames import TargetSet
+    key = tuple(str(e) for e in entries or ())
+    with _IP_MODE_TARGET_SETS_LOCK:
+        cached = _IP_MODE_TARGET_SETS.get(key)
+        if cached is not None:
+            _IP_MODE_TARGET_SETS.move_to_end(key)
+            return cached
+    built = await asyncio.to_thread(TargetSet.from_entries, list(key))
+    with _IP_MODE_TARGET_SETS_LOCK:
+        _IP_MODE_TARGET_SETS[key] = built
+        while len(_IP_MODE_TARGET_SETS) > _IP_MODE_TARGET_SETS_MAX:
+            _IP_MODE_TARGET_SETS.popitem(last=False)
+    return built
+
+
+async def _resolve_origin_host(host: str) -> list:
+    """The origin host's live A/AAAA answer, canonical and sorted (the scope id
+    of a link-local answer dropped, so the rule refuses it as link-local)."""
+    import socket
+    from recon_settings.ip_hostnames import canonical_ip
+    infos = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    return sorted({canonical_ip(str(info[4][0]).split("%")[0]) for info in infos})
+
+
+async def _ip_mode_send_refusal(project_id: str, host) -> Optional[str]:
+    """Why a send to `host` is refused in an IP-mode project, or None.
+
+    Every address the host resolves to now must be a target IP that the RoE
+    does not exclude (recon_settings.ip_hostnames.address_verdict, the rule the
+    pipeline selects names with); an IP-literal origin must be one itself. Not
+    an IP-mode project: None, the domain-mode path is unchanged.
+    """
+    import ipaddress
+    from auth_profile import is_roe_excluded
+    from project_settings import seen_project_ip_mode
+    from recon_settings.engagement import derive_roe_enabled
+    from recon_settings.ip_hostnames import address_verdict, canonical_ip
+
+    project = None
+    if time.monotonic() >= _PROJECT_READ_RETRY_AT.get(project_id, 0.0):
+        try:
+            project = await _cached_project(project_id)
+            _PROJECT_READ_RETRY_AT.pop(project_id, None)
+        except Exception:  # noqa: BLE001 - decided below, from the last settings load
+            _PROJECT_READ_RETRY_AT[project_id] = time.monotonic() + _PROJECT_READ_RETRY_S
+    if project is None:
+        # A project this process last loaded in IP mode stays on its targets
+        # (refused: the list is unknown); one never loaded here, or loaded in
+        # domain mode, keeps the domain-mode path.
+        return "the project's target IPs could not be read" if seen_project_ip_mode(project_id) else None
+    if not project.get("ipMode"):
+        return None
+    name = str(host or "").strip().strip("[]").lower().rstrip(".")
+    if not name:
+        return "the origin transaction has no host"
+    roe = (project.get("roeExcludedHosts") or []) if derive_roe_enabled(project) else []
+    try:
+        addresses = [canonical_ip(ipaddress.ip_address(name))]
+    except ValueError:
+        if roe and is_roe_excluded(name, roe):
+            return f"{name}: {_IP_MODE_REFUSALS['roe_excluded']}"
+        try:
+            addresses = await _resolve_origin_host(name)
+        except (OSError, UnicodeError):
+            addresses = []
+    reason = address_verdict(addresses, await _ip_mode_target_set(project.get("targetIps") or []))
+    if reason is None and roe and any(is_roe_excluded(a, roe) for a in addresses):
+        reason = "roe_excluded"
+    if reason is None:
+        return None
+    return f"{name} ({', '.join(addresses) or 'no address'}): {_IP_MODE_REFUSALS[reason]}"
+
+
 def _replay_budget() -> int:
     try:
         return max(1, int(os.environ.get("TRAFFIC_REPLAY_BUDGET", "1000") or "1000"))
@@ -4874,8 +5620,9 @@ def _verify_traffic_ctx(ctx: str) -> Optional[dict]:
     """Verify the signed agent tag and return its claims, or None (fail closed).
 
     The tag is HMAC-signed with INTERNAL_API_KEY, which the kali worker does not
-    hold, so it can present the scoped SCANNER_API_KEY for transport auth yet
-    cannot mint a tag for a tenant it was not issued for."""
+    hold, so it cannot mint a tag for a tenant it was not issued for. Transport
+    auth is the run credential the agent minted beside the tag (`_TRAFFIC_GATE`);
+    `_ctx_mismatch` holds the two to the same user and project."""
     try:
         from redamon_ctx import verify_tag
     except Exception:  # noqa: BLE001
@@ -4889,6 +5636,28 @@ def _verify_traffic_ctx(ctx: str) -> Optional[dict]:
     if not payload or not payload.get("user_id") or not payload.get("project_id"):
         return None
     return payload
+
+
+def _ctx_mismatch(claims: dict, run_cred) -> Optional[JSONResponse]:
+    """403 when the run credential names another user, project or run than the ctx tag.
+
+    Both are minted by this agent for the same proxy_brain call, so a mismatch is
+    a credential or a tag copied from another run (they expire, the tag does not).
+    The run counts when the tag names its session (the credential's `run` is then
+    that session id): the tag carries the run's phase, which a credential of another
+    run must not borrow."""
+    cred = run_credential_claims(run_cred)
+    if cred is None:
+        return None
+    same_tenant = (claims.get("user_id"), claims.get("project_id")) == (cred["ten"], cred["pid"])
+    same_run = not claims.get("session_id") or claims["session_id"] == cred["run"]
+    if same_tenant and same_run:
+        return None
+    logger.warning("[rbac] run credential refused reason=ctx_mismatch aud=traffic")
+    return JSONResponse(status_code=403, content={
+        "error": "the run credential and the traffic ctx name different tenants or runs",
+        "code": "run_credential_ctx_mismatch",
+    })
 
 
 def _apply_traffic_tenant(claims: dict) -> None:
@@ -4906,14 +5675,17 @@ def _apply_traffic_tenant(claims: dict) -> None:
         current_phase.set(claims["phase"])
 
 
-@app.post("/traffic/exec", tags=["Traffic"], dependencies=[Depends(require_internal_auth_only)])
-async def traffic_exec(body: TrafficExecRequest):
+@app.post("/traffic/exec", tags=["Traffic"], dependencies=[Depends(_TRAFFIC_GATE)])
+async def traffic_exec(body: TrafficExecRequest, run_cred: Optional[dict] = Depends(_TRAFFIC_GATE)):
     """Read-only corpus access for the kali `redamon` SDK. Constrained ops only;
     tenant from the verified tag; every underlying query hard-injects the tenant
     filter (traffic_tools). Returns the tool's formatted text under `result`."""
     claims = _verify_traffic_ctx(body.ctx)
     if not claims:
         return JSONResponse(status_code=401, content={"error": "invalid or missing traffic ctx"})
+    refused = _ctx_mismatch(claims, run_cred)
+    if refused:
+        return refused
     _apply_traffic_tenant(claims)
 
     import json as _json
@@ -4948,8 +5720,8 @@ async def traffic_exec(body: TrafficExecRequest):
     return JSONResponse(content={"result": out})
 
 
-@app.post("/traffic/replay", tags=["Traffic"], dependencies=[Depends(require_internal_auth_only)])
-async def traffic_replay(body: TrafficReplayRequest):
+@app.post("/traffic/replay", tags=["Traffic"], dependencies=[Depends(_TRAFFIC_GATE)])
+async def traffic_replay(body: TrafficReplayRequest, run_cred: Optional[dict] = Depends(_TRAFFIC_GATE)):
     """ACTIVE replay PREPARE. Validates tenant + phase, reads the origin
     (tenant-scoped), builds the host-pinned curl and signs the replay lineage
     tag. The worker performs the send through the capture proxy. Per-send gating
@@ -4957,6 +5729,9 @@ async def traffic_replay(body: TrafficReplayRequest):
     claims = _verify_traffic_ctx(body.ctx)
     if not claims:
         return JSONResponse(status_code=401, content={"error": "invalid or missing traffic ctx"})
+    refused = _ctx_mismatch(claims, run_cred)
+    if refused:
+        return refused
 
     # Per-send phase gate (the tag carries the session phase). Active sends are
     # confined to the exploitation phases, mirroring TOOL_PHASE_MAP for the old
@@ -4972,6 +5747,10 @@ async def traffic_replay(body: TrafficReplayRequest):
     txn = await fetch_transaction(str(body.id))
     if not txn:
         return JSONResponse(status_code=404, content={"error": "origin transaction not found (or not in your project)"})
+    not_a_target = await _ip_mode_send_refusal(claims["project_id"], txn.get("host"))
+    if not_a_target:
+        return JSONResponse(status_code=403, content={"error": f"replay refused: {not_a_target}",
+                                                      "code": "not_a_target"})
 
     # Sign the replay lineage tag (source=agent, is_replay, origin_id) so the
     # ingest attributes the re-captured row from the VERIFIED tag, not the body.
@@ -5059,8 +5838,8 @@ class TrafficBrowserRequest(BaseModel):
     anonymous: bool = False    # open only: no session in the browser context
 
 
-@app.post("/traffic/browser", tags=["Traffic"], dependencies=[Depends(require_internal_auth_only)])
-async def traffic_browser(body: TrafficBrowserRequest):
+@app.post("/traffic/browser", tags=["Traffic"], dependencies=[Depends(_TRAFFIC_GATE)])
+async def traffic_browser(body: TrafficBrowserRequest, run_cred: Optional[dict] = Depends(_TRAFFIC_GATE)):
     """Browser PREPARE for the kali `redamon.browser` SDK. Mirrors /traffic/replay:
     validates tenant + phase, re-reads the origin transaction tenant-scoped to pin
     the host, and (for `open`) signs the capture-lineage tag the browser stamps on
@@ -5069,6 +5848,9 @@ async def traffic_browser(body: TrafficBrowserRequest):
     claims = _verify_traffic_ctx(body.ctx)
     if not claims:
         return JSONResponse(status_code=401, content={"error": "invalid or missing traffic ctx"})
+    refused = _ctx_mismatch(claims, run_cred)
+    if refused:
+        return refused
 
     # Browsing emits live traffic; confine it to the exploitation phases exactly
     # like /traffic/replay. Fail closed on anything else.
@@ -5107,10 +5889,16 @@ async def traffic_browser(body: TrafficBrowserRequest):
                           f"{origin_scheme}://{origin_host}:{pin_port})")})
     elif body.action not in ("open", "interact", "eval"):
         return JSONResponse(status_code=400, content={"error": f"unknown browser action {body.action!r}"})
+    # Every action can make the page request its origin again, and the origin
+    # host can resolve elsewhere since the last one, so each is checked.
+    not_a_target = await _ip_mode_send_refusal(claims["project_id"], origin_host)
+    if not_a_target:
+        return JSONResponse(status_code=403, content={"error": f"browser refused: {not_a_target}",
+                                                      "code": "not_a_target"})
 
     # Per-session action budget. EVERY action costs one unit, INCLUDING `open`:
     # each open launches a real chromium, so an unbudgeted open would let a loop
-    # spawn unbounded browsers and OOM the shared kali container. The get and set
+    # spawn unbounded browsers and OOM the person's Kali sandbox. The get and set
     # have no await between them (single worker), so no lock is needed.
     budget = _browser_budget()
     bkey = claims.get("session_id") or f"{claims['user_id']}:{claims['project_id']}"
@@ -5163,7 +5951,7 @@ async def traffic_browser(body: TrafficBrowserRequest):
 @app.get(
     "/kali/toolbox",
     tags=["Kali"],
-    dependencies=[Depends(require_internal_auth_only)],
+    dependencies=[Depends(require_configured_master_auth)],
 )
 async def kali_toolbox():
     """The Kali sandbox's installed-tooling catalogue, by category.
@@ -5235,47 +6023,85 @@ class KaliExecRequest(BaseModel):
     project_id: str
     command: str
     wait_seconds: float = KALI_EXEC_DEFAULT_WAIT
+    # The MCP token's owner: whose Kali sandbox runs the command (group 1, B.12). A
+    # routing input the master-key caller asserts, not an audit identity (R9).
+    user_id: Optional[str] = None
+
+
+# The ledger's own refusal sentences (recon_orchestrator/admission_ledger.py,
+# _admit_sandbox). A ram/hard failure quotes one to the MCP caller; any other text
+# in that place is replaced by the contract's, since it reaches the caller verbatim.
+_GOVERNOR_SENTENCES = tuple(re.compile(p) for p in (
+    r"[0-9]{1,9} of [0-9]{1,9} Kali sandboxes allowed",
+    r"host memory critically low",
+    r"not enough reserved memory budget for another Kali sandbox",
+    r"not enough free memory to start a Kali sandbox now",
+))
+_KALI_FAILURE_TEXT = {
+    "ram": sandbox_contract.SANDBOX_UNAVAILABLE_RAM,
+    "hard": sandbox_contract.SANDBOX_UNAVAILABLE_HARD,
+    "sandbox_error": sandbox_contract.SANDBOX_UNAVAILABLE_ERROR,
+    "sandbox_refused": sandbox_contract.SANDBOX_REFUSED,
+    "sandbox_stopped": sandbox_contract.SANDBOX_STOPPED,
+}
+# The executor's own sandbox texts (tools._execute_routed), read back as their reason
+# when the sandbox failed under a call that had already started.
+_EXECUTOR_SANDBOX_REASON = {
+    sandbox_contract.SANDBOX_STOPPED: "stopped",
+    sandbox_contract.SANDBOX_REFUSED: "refused",
+    sandbox_contract.SANDBOX_UNAVAILABLE_ERROR: "error",
+    sandbox_contract.SANDBOX_UNAVAILABLE_RAM: "ram",
+    sandbox_contract.SANDBOX_UNAVAILABLE_HARD: "hard",
+}
+
+
+def _kali_failure_text(phase) -> str:
+    """The `error` of a job that failed for its sandbox: a governor sentence for
+    ram/hard, else the contract's fixed text for its code."""
+    message = phase.message or ""
+    if phase.error_code in ("ram", "hard") and any(p.fullmatch(message) for p in _GOVERNOR_SENTENCES):
+        return message
+    return _KALI_FAILURE_TEXT.get(phase.error_code, sandbox_contract.SANDBOX_UNAVAILABLE_ERROR)
 
 
 # A job id reaches a filesystem path, so traversal in it must not. uuid4().hex
 # is what JobRegistry.spawn generates, and nothing else is accepted. This is NOT
 # part of the removed command guard - it protects the AGENT container from a
 # poisoned id, and stays whatever kali_exec is allowed to run.
-_KALI_JOB_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+# fullmatch: `$` alone also matches before a trailing newline.
+_KALI_JOB_ID_RE = re.compile(r"[0-9a-f]{32}")
+# JobRegistry.spawn's refusals that are not a job cap (those carry no code: 429).
+_KALI_SPAWN_ERROR_STATUS = {"invalid_project_id": 400, "job_store_refused": 409,
+                            "job_store_error": 503}
 
 
-def _kali_log_path(project_id: str, job_id: str) -> str:
-    """Derive the log path from the tenant and job id, SERVER-SIDE.
+def _kali_read_log(project_id: str, job_id: str, cursor: int) -> dict:
+    """Read the job's log forward from a byte offset, reporting where to resume.
 
-    Never from the job's own metadata. `JobRegistry.status()` falls back to
-    reading `<workspace>/<project>/jobs/<job_id>.meta.json` off disk and returns
-    its parsed contents, and kali_exec can write into that same workspace - so
-    trusting the `output_path` it carries turned two allowed calls into an
-    arbitrary file read on THIS container (INTERNAL_API_KEY, NEO4J_PASSWORD via
-    /proc/self/environ). Composing the path here means a poisoned meta file
-    cannot redirect the read.
-    """
-    root = os.environ.get("WORKSPACE_ROOT", "/workspace")
-    return os.path.join(root, project_id, "jobs", f"{job_id}.log")
-
-
-def _kali_read_log(path: str, cursor: int) -> dict:
-    """Read forward from a byte offset, reporting where to resume.
+    The log is named by (project_id, job_id) here, SERVER-SIDE, never by the job's
+    own metadata: `JobRegistry.status()` falls back to the sandbox-writable
+    `<job_id>.meta.json`, and trusting the `output_path` it carries was an arbitrary
+    file read on THIS container (INTERNAL_API_KEY, NEO4J_PASSWORD via
+    /proc/self/environ). The composed name is not enough either, since the sandbox
+    can put a link AT it, or make jobs/ a link: job_runner.read_log opens it by
+    descriptor, without following a link, regular files only (FU-29, STRIDE I6).
 
     Byte offsets, not lines: the caller resumes exactly where it stopped, and a
     partial read can never be mistaken for the whole output.
     """
-    if not path:
-        return {"output": "", "next_cursor": cursor, "truncated": False}
+    empty = {"output": "", "next_cursor": cursor, "truncated": False}
     try:
-        with open(path, "rb") as fh:
-            fh.seek(max(0, int(cursor)))
-            chunk = fh.read(KALI_EXEC_MAX_OUTPUT_BYTES + 1)
+        chunk = job_runner.read_log(
+            project_id, job_id, cursor, KALI_EXEC_MAX_OUTPUT_BYTES + 1,
+            root=os.environ.get("WORKSPACE_ROOT", "/workspace"))
     except FileNotFoundError:
-        return {"output": "", "next_cursor": cursor, "truncated": False}
-    except OSError as exc:
+        return empty
+    except job_runner.JobFileRefused as exc:
+        job_runner.note_refusal(project_id, f"{job_id}.log", exc)
+        return empty
+    except (OSError, ValueError, OverflowError) as exc:
         logger.error("kali_exec log read failed: %s", exc)
-        return {"output": "", "next_cursor": cursor, "truncated": False}
+        return empty
 
     truncated = len(chunk) > KALI_EXEC_MAX_OUTPUT_BYTES
     chunk = chunk[:KALI_EXEC_MAX_OUTPUT_BYTES]
@@ -5304,8 +6130,8 @@ def _kali_lookup_failed(state: dict) -> bool:
 def _kali_job_view(state: dict, cursor: int, project_id: str, job_id: str) -> dict:
     """The wire shape shared by exec, poll and cancel, so a caller parses one.
 
-    The log path is composed from (project_id, job_id), NOT read from `state`:
-    see _kali_log_path.
+    The log is named by (project_id, job_id), NOT read from `state`: see
+    _kali_read_log.
     """
     view = {
         "job_id": state.get("job_id") or job_id,
@@ -5314,11 +6140,20 @@ def _kali_job_view(state: dict, cursor: int, project_id: str, job_id: str) -> di
         "started_at": state.get("started_at"),
         "ended_at": state.get("ended_at"),
     }
-    view.update(_kali_read_log(_kali_log_path(project_id, job_id), cursor))
+    view.update(_kali_read_log(project_id, job_id, cursor))
     # WHY it failed, not just that it did. Without this a timed-out scan is
     # indistinguishable from a scan that ran clean and found nothing.
     if state.get("error"):
         view["error"] = str(state["error"])
+    # The sandbox's part comes from the agent's own job map, never from `state`, which
+    # a poisoned meta file in the workspace can fill.
+    phase = sandbox_router.job_phase(job_id)
+    if phase is not None:
+        if phase.phase == "starting" and view["status"] == "running":
+            view["status"] = sandbox_contract.KALI_EXEC_STATUS_STARTING
+        elif phase.phase == "failed" and phase.error_code and view["status"] == "failed":
+            view["error_code"] = phase.error_code
+            view["error"] = _kali_failure_text(phase)
     if view["status"] == "cancelled":
         # Honest wording. reg.cancel() cancels the asyncio task awaiting the MCP
         # call; kali_shell is a blocking subprocess.run in the SANDBOX process,
@@ -5331,9 +6166,20 @@ def _kali_job_view(state: dict, cursor: int, project_id: str, job_id: str) -> di
     return view
 
 
+def _kali_job_of_another(job_id: str, user_id: Optional[str], state: Optional[dict] = None) -> bool:
+    """A caller reaches only the commands of the person it names (`user_id`): a job the
+    agent recorded for someone else, or for anyone when no person is named, is the same
+    404 as one that does not exist. After a restart the job's record names its owner
+    (`state`, read through the store's checks); one that names no one (from before owners
+    were kept) is decided by the project and job id."""
+    owner = sandbox_router.job_sandbox_user(job_id)
+    if owner:
+        return owner != user_id
+    return state is not None and job_runner.owned_by_another(state, user_id)
+
+
 # Master key only. require_internal_auth_only also accepts SCANNER_API_KEY, which
-# the kali-sandbox and every spawned scan container hold - the least-trusted
-# tier. A leaked scanner token must not be able to run commands, the same
+# every spawned scan container holds - the least-trusted tier. A leaked scanner token must not be able to run commands, the same
 # reasoning that gave /graph/triage the stricter dependency.
 @app.post("/kali/exec", tags=["Kali"], dependencies=[Depends(require_master_internal_auth)])
 async def kali_exec(body: KaliExecRequest):
@@ -5365,14 +6211,53 @@ async def kali_exec(body: KaliExecRequest):
     if not orchestrator or not getattr(orchestrator, "tool_executor", None):
         return JSONResponse(status_code=503, content={"error": "the sandbox is not available"})
 
+    # The command runs in the token owner's own sandbox, so a request that names nobody
+    # has nowhere to run.
+    person = body.user_id or ""
+    if person and not sandbox_contract.valid_user_id(person):
+        return JSONResponse(status_code=400, content={
+            "error": "user_id is not a valid user id", "code": sandbox_contract.ERR_INVALID_USER_ID})
+    if not person:
+        return JSONResponse(status_code=400, content={
+            "error": "user_id is required", "code": sandbox_contract.ERR_INVALID_USER_ID})
+    with sandbox_router.for_person(person):
+        # Advisory: a cold sandbox answers `starting` at once instead of holding the
+        # caller through its start.
+        cold = not await sandbox_router.is_running(person)
+
     # Verbatim. `kali_shell` hands it to `bash -c`, so quoting it would break
     # every pipeline the caller is now entitled to write.
     safe_command = body.command
 
     async def runner(name, args, append_log):
-        result = await orchestrator.tool_executor.execute(
-            name, dict(args, output_mode="inline"), "informational", skip_phase_check=True
-        )
+        # Runs in the job's task, spawned inside for_person(person): the sandbox is the
+        # person's own view, on an `exec` lease held for the whole job.
+        job_id = job_runner.current_job_id()
+        if job_id:
+            sandbox_router.note_job(job_id, person)
+            sandbox_router.set_job_phase(job_id, "starting")
+        try:
+            handle = await sandbox_router.acquire(person, project_id=body.project_id, kind="exec")
+        except sandbox_router.SandboxUnavailable as exc:
+            if job_id:
+                sandbox_router.job_failed(job_id, exc)
+            return {"success": False, "output": None,
+                    "error": _kali_failure_text(sandbox_router.job_phase(job_id)) if job_id
+                    else sandbox_router.unavailable_message(exc)}
+        if job_id:
+            sandbox_router.set_job_phase(job_id, "running")
+        with tools.bound_sandbox(handle, "exec") as bound:
+            try:
+                result = await orchestrator.tool_executor.execute(
+                    name, dict(args, output_mode="inline"), "informational", skip_phase_check=True
+                )
+            finally:
+                await sandbox_router.release(bound.handle)
+        reason = _EXECUTOR_SANDBOX_REASON.get(result.get("error")) if not result.get("success") else None
+        if reason and job_id:
+            sandbox_router.job_failed(job_id, sandbox_router.SandboxUnavailable(reason))
+            return {"success": False, "output": None,
+                    "error": _kali_failure_text(sandbox_router.job_phase(job_id))}
         output = result.get("output")
         if output:
             await append_log(str(output))
@@ -5392,16 +6277,29 @@ async def kali_exec(body: KaliExecRequest):
         }
 
     reg = job_runner.get_registry()
-    spawned = await reg.spawn(
-        body.project_id, "kali_shell", {"command": safe_command}, runner,
-        label=safe_command.split()[0][:40] if safe_command.split() else "kali_shell",
-    )
+    # The job's task inherits the person bound here (job_runner creates it in spawn).
+    with sandbox_router.for_person(person):
+        spawned = await reg.spawn(
+            body.project_id, "kali_shell", {"command": safe_command}, runner,
+            label=safe_command.split()[0][:40] if safe_command.split() else "kali_shell",
+            owner_user=person, owner_view=sandbox_contract.VIEW_OWN, in_sandbox=True,
+        )
     if isinstance(spawned, dict) and spawned.get("error"):
-        return JSONResponse(status_code=429, content={"error": spawned["error"]})
+        # Only a job cap is worth retrying; a refused jobs/ folder or project id is not.
+        return JSONResponse(status_code=_KALI_SPAWN_ERROR_STATUS.get(spawned.get("code"), 429),
+                            content={"error": spawned["error"], "code": spawned.get("code")})
 
     job_id = spawned["job_id"]
-    wait = max(0.0, min(float(body.wait_seconds or 0), KALI_EXEC_MAX_WAIT))
-    state = await reg.wait(body.project_id, job_id, timeout_sec=wait)
+    if cold:
+        # The answer below is read now, maybe before the job's task first ran: record
+        # `starting` unless the runner already recorded a phase, never moving one back.
+        if sandbox_router.job_phase(job_id) is None:
+            sandbox_router.note_job(job_id, person)
+            sandbox_router.set_job_phase(job_id, "starting")
+        state = reg.status(body.project_id, job_id)
+    else:
+        wait = max(0.0, min(float(body.wait_seconds or 0), KALI_EXEC_MAX_WAIT))
+        state = await reg.wait(body.project_id, job_id, timeout_sec=wait)
 
     view = _kali_job_view(state, 0, body.project_id, job_id)
     view["command"] = safe_command
@@ -5413,27 +6311,29 @@ async def kali_exec_status(
     job_id: str,
     project_id: str = Query(...),
     cursor: int = Query(0, ge=0),
+    user_id: Annotated[Optional[str], Query()] = None,
 ):
     """Poll a running command and read its output forward from `cursor`."""
-    if not _KALI_JOB_ID_RE.match(job_id or ""):
+    if not _KALI_JOB_ID_RE.fullmatch(job_id or "") or _kali_job_of_another(job_id, user_id):
         return JSONResponse(status_code=404, content={"error": "no such command"})
     reg = job_runner.get_registry()
     # status() keys on (project_id, job_id) and reads a per-project directory,
     # so another project's job id resolves to nothing rather than to its output.
     state = reg.status(project_id, job_id)
-    if _kali_lookup_failed(state):
+    if _kali_lookup_failed(state) or _kali_job_of_another(job_id, user_id, state):
         return JSONResponse(status_code=404, content={"error": "no such command"})
     return JSONResponse(content=_kali_job_view(state, cursor, project_id, job_id))
 
 
 @app.post("/kali/exec/{job_id}/cancel", tags=["Kali"], dependencies=[Depends(require_master_internal_auth)])
-async def kali_exec_cancel(job_id: str, project_id: str = Query(...)):
+async def kali_exec_cancel(job_id: str, project_id: str = Query(...),
+                           user_id: Annotated[Optional[str], Query()] = None):
     """Stop a running command. An agent that can start one must be able to."""
-    if not _KALI_JOB_ID_RE.match(job_id or ""):
+    if not _KALI_JOB_ID_RE.fullmatch(job_id or "") or _kali_job_of_another(job_id, user_id):
         return JSONResponse(status_code=404, content={"error": "no such command"})
     reg = job_runner.get_registry()
     state = reg.status(project_id, job_id)
-    if _kali_lookup_failed(state):
+    if _kali_lookup_failed(state) or _kali_job_of_another(job_id, user_id, state):
         return JSONResponse(status_code=404, content={"error": "no such command"})
     result = await reg.cancel(project_id, job_id)
     if isinstance(result, dict) and result.get("error"):
@@ -5442,10 +6342,102 @@ async def kali_exec_cancel(job_id: str, project_id: str = Query(...)):
 
 
 # =============================================================================
-# KALI TERMINAL — WebSocket PTY proxy to kali-sandbox terminal server
+# KALI TERMINAL — WebSocket PTY proxy to the person's sandbox's terminal server
 # =============================================================================
 
-_KALI_TERMINAL_WS_URL = os.environ.get("KALI_TERMINAL_WS_URL", "ws://kali-sandbox:8016")
+
+def _terminal_run_credential(claims: dict) -> tuple:
+    """(credential, run id) redagraph presents from this terminal, or ("", None) when
+    none can be minted (a weak master key): the shell still opens, redagraph says why.
+    The run id goes on the proxied socket, which keeps the credential alive."""
+    import uuid
+
+    from machine_credential import TERMINAL_TTL_SECONDS, CredentialRefused, mint_run_credential
+
+    from ws_ticket import ticket_tenant
+
+    run_id = uuid.uuid4().hex
+    try:
+        # The project's owner (`ten`): redagraph reads the project's graph, which carries
+        # the owner's id whoever opened the terminal (RBAC T15). The person who opened it
+        # (`sub`, and `act` for an admin acting as them) is who a `redagraph ask` spends
+        # the owner's key for (C1).
+        return mint_run_credential("graph", ticket_tenant(claims), str(claims["pid"]),
+                                   run_id, TERMINAL_TTL_SECONDS,
+                                   actor=str(claims["sub"]), real_actor=claims.get("act") or None), run_id
+    except (CredentialRefused, ValueError) as e:
+        logger.warning("[rbac] terminal run credential not minted: %s", getattr(e, "code", type(e).__name__))
+        return "", None
+
+
+#: What the browser sends while a cold sandbox starts is kept for the shell (the init and
+#: the size come first), bounded in bytes: a frame may be 16 MiB.
+_TERMINAL_PENDING_MAX_BYTES = 64 * 1024
+#: The close past that bound: "message too big".
+_TERMINAL_CLOSE_TOO_MUCH = 1009
+
+
+class _TerminalInputOverflow(Exception):
+    """The browser sent more than the start buffer holds."""
+_TERMINAL_UNAVAILABLE_REASON = {"no_user": "refused"}
+
+
+def _terminal_status_frame(state: str, exc: Optional["sandbox_router.SandboxUnavailable"] = None) -> str:
+    """The proxy's own `sandbox_status` text frame (B.13). The only text frames the
+    browser gets from this socket: the sandbox's are forwarded as bytes."""
+    frame = {"type": sandbox_contract.SANDBOX_STATUS, "state": state}
+    if exc is not None:
+        frame["reason"] = _TERMINAL_UNAVAILABLE_REASON.get(exc.reason, exc.reason)
+        if exc.reason in ("ram", "hard") and exc.limit:
+            frame["limit"] = exc.limit
+    return json.dumps(frame)
+
+
+async def _terminal_sandbox(websocket: WebSocket, person: str, project_id: str, pending: list):
+    """The person's sandbox handle for the terminal, on a `terminal` lease; None when the
+    browser left while it started. Raises SandboxUnavailable.
+
+    A cold sandbox: one `starting` frame, then the start, while the browser's frames are
+    kept (in order, bounded) for the shell."""
+    handle = await sandbox_router.acquire(person, project_id=project_id, kind="terminal", wait=False)
+    if handle.state != "starting":
+        return handle
+    await websocket.send_text(_terminal_status_frame("starting"))
+    start = asyncio.create_task(
+        sandbox_router.acquire(person, project_id=project_id, kind="terminal"))
+    started = None
+    held = 0
+    try:
+        while not start.done():
+            frame = asyncio.create_task(websocket.receive())
+            await asyncio.wait({start, frame}, return_when=asyncio.FIRST_COMPLETED)
+            if not frame.done():
+                frame.cancel()
+                await asyncio.gather(frame, return_exceptions=True)
+                continue
+            message = frame.result()
+            if message.get("type") == "websocket.disconnect":
+                return None
+            text, data = message.get("text"), message.get("bytes")
+            held += len(text.encode("utf-8")) if text is not None else len(data or b"")
+            if held > _TERMINAL_PENDING_MAX_BYTES:
+                raise _TerminalInputOverflow()
+            pending.append(message)
+        started = start.result()
+        return started
+    finally:
+        if not start.done():
+            start.cancel()
+            await asyncio.gather(start, return_exceptions=True)
+        elif started is None and not start.cancelled() and start.exception() is None:
+            # The browser left as the start ended: nobody will release this lease.
+            await sandbox_router.release(start.result())
+
+
+def _websocket_gone(websocket: WebSocket) -> bool:
+    from starlette.websockets import WebSocketState
+
+    return websocket.client_state != WebSocketState.CONNECTED
 
 
 @app.websocket("/ws/kali-terminal")
@@ -5456,10 +6448,23 @@ async def kali_terminal_proxy(websocket: WebSocket):
     Bridges the browser ↔ agent ↔ kali-sandbox terminal for interactive shell access.
 
     STRIDE S3: this proxy is the authentication chokepoint. Before accepting the
-    handshake or dialing the upstream PTY it requires a valid ws-ticket (query
-    param ``ticket``) and a same-origin request. An unset AGENT_WS_TICKET_SECRET
+    handshake or dialing the upstream PTY it requires a valid `kali-terminal`
+    ws-ticket (query param ``ticket``; the webapp mints one only for a holder of
+    the terminal) and a same-origin request. An unset AGENT_WS_TICKET_SECRET
     fails CLOSED (mirrors S2). Identity is taken from the verified claims, never
-    from the browser's self-asserted frame, and forwarded to the upstream.
+    from the browser's self-asserted frame, and forwarded to the upstream, which
+    admits only this proxy: it presents the sandbox's bearer (NF-04). The
+    upgrade also carries a graph run credential bound to that user and project,
+    which the shell's redagraph presents to /graph/exec (HD-19); it is honoured
+    only while this socket stays registered.
+
+    Per-user Kali sandboxes (group 1, B.12): the shell runs in the sandbox of the
+    ticket's `sub` (the person), in their `act_as` view when the ticket carries `act`,
+    on a `terminal` lease held for the socket's life; never the tenant's sandbox. A
+    cold sandbox gets a `sandbox_status` `starting` frame; one that cannot serve gets
+    an `unavailable` frame and the close 1013 (could not start) or 1008 (refused).
+    Status frames come only before the shell's first output, and they are the only
+    text frames: the sandbox's own are forwarded as bytes.
     """
     from ws_ticket import authorize_ws
 
@@ -5467,38 +6472,80 @@ async def kali_terminal_proxy(websocket: WebSocket):
     origin = websocket.headers.get("origin")
     host = websocket.headers.get("host")
     ticket = websocket.query_params.get("ticket")
-    ok, claims, reason = authorize_ws(origin, host, ticket, _cors_origins)
+    ok, claims, reason = authorize_ws(origin, host, ticket, _cors_origins, aud="kali-terminal")
     if not ok:
         logger.warning("Rejected /ws/kali-terminal: %s (origin=%r host=%r)", reason, origin, host)
         await websocket.close(code=1008)
         return
 
     # Identity from the VERIFIED ticket, forwarded to the upstream PTY as query
-    # params (never from the browser's self-asserted frame).
-    from urllib.parse import urlencode, urlparse
+    # params (never from the browser's self-asserted frame). The shell's user is the
+    # project's tenant (`ten`): its REDAMON_USER_ID tags the traffic it captures.
+    from urllib.parse import urlencode
+    from ws_ticket import ticket_tenant
     _tenant = urlencode({
-        "user_id": str(claims["sub"]),
+        "user_id": ticket_tenant(claims),
         "project_id": str(claims["pid"]),
         "session_id": str(claims["sid"]),
     })
-    _sep = "&" if urlparse(_KALI_TERMINAL_WS_URL).query else "?"
-    upstream_url = f"{_KALI_TERMINAL_WS_URL}{_sep}{_tenant}"
 
     await websocket.accept()
+    # Registered before the sandbox start and the upstream dial, so a revocation closes
+    # this socket meanwhile, and the shell never holds a credential this socket does not
+    # yet keep alive; its `finally` removal ends it.
+    PROXIED_SOCKETS.add(websocket, "kali-terminal", claims, run=None)
 
     close_code, close_reason = 1000, ""
+    handle = None
+    pending: list = []
     try:
+        try:
+            with sandbox_router.for_person(str(claims["sub"]), acting=bool(claims.get("act"))):
+                handle = await _terminal_sandbox(websocket, str(claims["sub"]), str(claims["pid"]), pending)
+        except _TerminalInputOverflow:
+            close_code, close_reason = _TERMINAL_CLOSE_TOO_MUCH, "Too much input while the sandbox starts"
+            return
+        except sandbox_router.SandboxUnavailable as exc:
+            await websocket.send_text(_terminal_status_frame("unavailable", exc))
+            if _TERMINAL_UNAVAILABLE_REASON.get(exc.reason, exc.reason) == "refused":
+                close_code, close_reason = sandbox_contract.TERMINAL_CLOSE_REFUSED, "Kali sandbox not available"
+            else:
+                close_code, close_reason = sandbox_contract.TERMINAL_CLOSE_UNAVAILABLE, "Kali sandbox could not start"
+            return
+        if handle is None or _websocket_gone(websocket):
+            return
+
+        _run_id = None
+        upstream_url = f"{sandbox_router.url_for(handle, 'terminal')}?{_tenant}"
+        upstream_headers = dict(sandbox_router.headers_for(handle))
+        # The run credential rides only on an authenticated upgrade, in a header: a query
+        # parameter would land in access logs.
+        if upstream_headers:
+            _run_credential, _run_id = _terminal_run_credential(claims)
+            if _run_credential:
+                upstream_headers["X-Redamon-Run"] = _run_credential
+                PROXIED_SOCKETS.add(websocket, "kali-terminal", claims, run=_run_id)
+
         async with websockets.connect(
             upstream_url,
+            additional_headers=upstream_headers,
             ping_interval=30,
             ping_timeout=60,
             max_size=2**20,
         ) as kali_ws:
 
+            for message in pending:
+                if "text" in message and message["text"] is not None:
+                    await kali_ws.send(message["text"])
+                elif message.get("bytes") is not None:
+                    await kali_ws.send(message["bytes"])
+
             async def browser_to_kali():
                 try:
                     while True:
                         data = await websocket.receive()
+                        if data.get("type") == "websocket.disconnect":
+                            break
                         if "text" in data:
                             await kali_ws.send(data["text"])
                         elif "bytes" in data:
@@ -5509,10 +6556,10 @@ async def kali_terminal_proxy(websocket: WebSocket):
             async def kali_to_browser():
                 try:
                     async for message in kali_ws:
-                        if isinstance(message, bytes):
-                            await websocket.send_bytes(message)
-                        else:
-                            await websocket.send_text(message)
+                        # Bytes, whatever the sandbox sent: a text frame is the proxy's own.
+                        if isinstance(message, str):
+                            message = message.encode("utf-8")
+                        await websocket.send_bytes(message)
                 except Exception as e:
                     logger.debug("Kali→Browser stream ended: %s", e)
 
@@ -5534,6 +6581,9 @@ async def kali_terminal_proxy(websocket: WebSocket):
         close_code = 1011
         close_reason = f"Kali sandbox terminal unavailable ({type(e).__name__})"
     finally:
+        PROXIED_SOCKETS.remove(websocket)
+        if handle is not None:
+            await sandbox_router.release(handle)
         try:
             await websocket.close(code=close_code, reason=close_reason)
         except Exception:

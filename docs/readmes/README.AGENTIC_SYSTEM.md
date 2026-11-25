@@ -434,12 +434,13 @@ flowchart LR
         T1[Build system prompt with dynamic tool registry]
         T2[Inject DEEP_THINK_SECTION if a result exists]
         T3[Inject scope guardrail / RoE / stealth / unproductive-streak warnings]
+        T3b[Append Tradecraft Library now at the end of the system message, no model call]
         T4[Get LLM decision JSON with inline output_analysis + productivity verdict + need_deep_think]
         T5[Parse action: use_tool / plan_tools / deploy_fireteam / transition_phase / complete / ask_user]
         T6[Process output_analysis: merge target_info, detect exploit_succeeded]
         T6b[Audit productivity verdict against state delta, downgrade dishonest claims to no_progress]
         T7[Update todo list]
-        T8[Pre-exploitation validation: force ask_user if LHOST/LPORT missing]
+        T8[Pre-exploitation validation: force ask_user if the payload plan misses LHOST or a bind port]
         T9[Unproductive-streak detection: inject warning + same-pattern fingerprint audit when N/K recent steps unproductive]
         T10[Track input/output tokens per turn + cumulative]
     end
@@ -503,11 +504,11 @@ flowchart TB
 
     Orchestrator["<b>AGENT ORCHESTRATOR</b><br/><br/>Root Agent State Machine (14 nodes)<br/>AsyncPostgresSaver Checkpointer<br/>StreamingCallback · Confirmation Registry<br/>Fireteam Fan-Out (asyncio.gather over N members)"]
 
-    Tools["<b>TOOL LAYER</b><br/><br/>PhaseAwareToolExecutor<br/>MCPToolsManager · Neo4jToolManager"]
+    Tools["<b>TOOL LAYER</b><br/><br/>PhaseAwareToolExecutor · sandbox_router<br/>MCPToolsManager (one per sandbox) · Neo4jToolManager"]
 
-    MCP["<b>MCP SERVERS</b>, inside Kali Sandbox<br/><br/>network_recon :8000  (curl · naabu · kali_shell · execute_code)<br/>nuclei :8002<br/>metasploit :8003<br/>nmap :8004"]
+    MCP["<b>MCP SERVERS</b>, inside the person's own Kali sandbox<br/><br/>network_recon :8000  (curl · naabu · kali_shell · execute_code)<br/>nuclei :8002<br/>metasploit :8003<br/>nmap :8004<br/>playwright :8005"]
 
-    Data["<b>DATA LAYER</b><br/><br/>Neo4j (Recon Graph + EvoGraph)<br/>PostgreSQL (Sessions + Checkpoints + ChatMessages)<br/>Kali Sandbox Container"]
+    Data["<b>DATA LAYER</b><br/><br/>Neo4j (Recon Graph + EvoGraph)<br/>PostgreSQL (Sessions + Checkpoints + ChatMessages)<br/>Kali sandboxes (one per person, started on demand)"]
 
     Frontend <==>|"WebSocket JSON<br/>(events ↑ · commands ↓)"| Backend
     Backend ==> Orchestrator
@@ -641,7 +642,7 @@ The advantage of bundling analysis into the next think rather than splitting it 
 
 ### Three-Layer Guardrails (Hard, Soft, Scope)
 
-The agent enforces **three layered guardrails** on every target it might touch, each with a distinct purpose and a distinct override behaviour. The **Hard guardrail** is a deterministic regex + 200-domain set that blocks government, military, education, and intergovernmental organization domains (.gov, .mil, .edu, .int, country variants like .gov.uk and .ac.jp, plus exact matches for UN, NATO, EU agencies, World Bank, IMF, etc.). It is **non-disableable**, the safety floor of the entire platform, and is mirrored byte-for-byte in TypeScript so the frontend can pre-flight a target before it ever reaches the agent. The **Soft guardrail** is an LLM-based classifier that catches well-known commercial sites (tech giants, cloud providers, social media, banks, news/media) that a deterministic list cannot enumerate; it is configurable, includes auto-allow rules for private IPs and unresolvable hostnames, and supports an IP-mode that resolves public IPs to hostnames via reverse DNS before judging. The **Scope reminder** is a prompt-level injection that appears on every think iteration: "you must only operate against the project's configured target."
+The agent enforces **three layered guardrails** on every target it might touch, each with a distinct purpose and a distinct override behaviour. The **Hard guardrail** is a deterministic regex + 200-domain set that blocks government, military, education, and intergovernmental organization domains (.gov, .mil, .edu, .int, country variants like .gov.uk and .ac.jp, plus exact matches for UN, NATO, EU agencies, World Bank, IMF, etc.). It is **non-disableable**, the safety floor of the entire platform, and is mirrored byte-for-byte in TypeScript so the frontend can pre-flight a target before it ever reaches the agent. The **Soft guardrail** is an LLM-based classifier that catches well-known commercial sites (tech giants, cloud providers, social media, banks, news/media) that a deterministic list cannot enumerate; it is configurable, includes auto-allow rules for private IPs and unresolvable hostnames, and supports an IP-mode that resolves public IPs to hostnames via reverse DNS before judging, in every Hostnames on target IPs mode, `ip_only` included (the one name lookup an `ip_only` project makes; see [Soft Guardrail](#soft-guardrail-llm-judgment)). The **Scope reminder** is a prompt-level injection that appears on every think iteration: "you must only operate against the project's configured target."
 
 The three layers are **deliberately redundant**. Hard catches what soft might miss; soft catches what hard cannot enumerate; scope reminds the LLM at every step regardless of what the operator typed in chat. Even if a malicious operator deliberately disables the soft layer to scan a non-authorized target, the hard layer still blocks government/military domains, and even if neither blocks the target, the scope reminder pushes the LLM toward refusing prompts that try to redirect it.
 
@@ -663,11 +664,11 @@ The advantage is that an engagement's full operational envelope lives in **one p
 
 ### MCP Tool Integration (Phase-Based Tool Access)
 
-The agent's tools are not Python functions that ship inside the agent container, they are exposed by **separate Docker containers** speaking the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/), a JSON-RPC standard for plugging tools into language-model agents. Five MCP servers run inside a single Kali Linux sandbox: `network_recon` (curl, naabu, kali_shell, code execution), `nuclei` (CVE templates), `metasploit` (the full msfconsole), `nmap` (deep scanning + NSE) and `playwright` (browser automation). The agent's `MCPToolsManager` maintains streaming HTTP connections to each, with retry-with-backoff to handle container startup races.
+The agent's tools are not Python functions that ship inside the agent container, they are exposed by **separate Docker containers** speaking the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/), a JSON-RPC standard for plugging tools into language-model agents. Five MCP servers run inside a Kali Linux sandbox: `network_recon` (curl, naabu, kali_shell, code execution), `nuclei` (CVE templates), `metasploit` (the full msfconsole), `nmap` (deep scanning + NSE) and `playwright` (browser automation). Each person who uses these tools gets their own sandbox, started by the recon orchestrator on first need and stopped when unused ([README.KALI_SANDBOX.md](README.KALI_SANDBOX.md)). The agent sends every call to the sandbox of the person doing the work, never the project owner's (`agentic/sandbox_router.py`), and keeps one `MCPToolsManager` per sandbox, connected with that sandbox's own bearer token.
 
 Tools are gated by **phase**. The `TOOL_PHASE_MAP` setting (database-driven) declares which tools are allowed in `informational`, `exploitation`, and `post_exploitation`. The `PhaseAwareToolExecutor` enforces this at the executor level, even if the LLM tries to call a tool in the wrong phase, the call is rejected before it reaches the MCP server. A separate `tool_registry.py` is the *single source of truth* for tool metadata (names, purposes, argument hints, dangerous flag), and the prompt builder generates the tools-available section dynamically from this registry so the LLM never sees a tool that isn't actually allowed in the current phase.
 
-The advantage of this architecture is **isolation and substitutability**. The agent container is small and stateless; the tools live in a hardened Kali sandbox with their own filesystem, their own packages, and their own crash domain. A misbehaving tool cannot crash the agent. Adding a new tool means writing a new MCP server (or extending an existing one) and updating one registry entry, the orchestrator code is untouched. Full details: [Tool Execution & MCP Integration chapter](#tool-execution--mcp-integration).
+The advantage of this architecture is **isolation and substitutability**. The agent container is small and stateless; the tools live in a Kali sandbox with its own filesystem, its own packages, and its own crash domain, one per person. A misbehaving tool cannot crash the agent, and one person's shell cannot see another person's files or processes. Adding a new tool means writing a new MCP server (or extending an existing one) and updating one registry entry, the orchestrator code is untouched. Full details: [Tool Execution & MCP Integration chapter](#tool-execution--mcp-integration).
 
 ### Wave Execution (Parallel Tool Plans)
 
@@ -715,6 +716,17 @@ When the agent calls `web_search` (or any retrieval tool), the request is routed
 
 The advantage is **trustworthy citations and reduced hallucination**. A pentest agent that pulls "exploit advice" from random blog posts is unreliable; a pentest agent that pulls from a vetted corpus of CISA KEV entries, MITRE technique pages, and OWASP cheatsheets gives the operator a defensible source for every recommendation. The web fallback ensures coverage for novel CVEs and brand-new tooling that the KB has not yet indexed. Full details: [Knowledge Base Integration chapter](#knowledge-base-integration).
 
+### Tradecraft Library (Your Curated Knowledge Sites)
+
+Each account keeps a library of hacking-knowledge sites (Global Settings → Tradecraft), ingested in the background by the agent's own job runner and stored in Postgres; the agent reads it through three in-process tools. Full description: [README.TRADECRAFT.md](README.TRADECRAFT.md).
+
+- **The run catalog.** At run start `project_settings` asks the webapp for the run's catalog (`GET /api/internal/agent/tradecraft/catalog`, internal key): the resources active in the project for this person, a resource with a site login only in its owner's own run. `tradecraft.runtime.bind_run_catalog` binds it to the run's task alone, with the run's registry entries (`tradecraft.overlay`, swapped into `prompts/tool_registry.py` per run) and the coverage counts (one bounded query). No catalog, an unknown project or an error: the run has no tradecraft tool.
+- **The tools.** `tradecraft_search` (search and browse; no model; deadline 60 s), `tradecraft_lookup` (one section of one page by page ID, or by a resource and a query, or one CVE of a CVE archive; every read within `reading.charsPerRead`, in parts; no model; 240 s, a read may fall back to the browser) and `tradecraft_ask` (the librarian, a LangGraph sub-graph compiled without a checkpointer, on the owner's *Tradecraft librarian* model; 150 s). They are registered once in the executor as stand-ins (`tradecraft/tool_proxies.py`), offered in the phases the Tool Matrix gives `tradecraft_lookup`, all three by default (`TRADECRAFT_COMPANION_TOOLS` in `project_settings.py`; `tradecraft_ask` only while the owner's Librarian use is Agent decides), never offloaded, and answer "not available" in any other run.
+- **Run state.** The pages read or shown, the librarian questions and Library now's own entry live in `AgentState` and `FireteamMemberState` (`tradecraft_seen_pages`, `tradecraft_ask_count`, `tradecraft_hint_count`, `tradecraft_hint_log`, `tradecraft_run_key`) with no reducer: tools add to the run's collector (`tradecraft/run_state.py`), and the node that ran them (`execute_tool_node`, `execute_plan_node`, the Fireteam deploy node) returns the merged values. Those nodes also bind the attack session (skill topic, phase, the target's technologies and CVE ids from structured data) that search ranks by.
+- **The prompt.** The `tradecraft_lookup` entry carries the resource list (full summaries up to 10 resources, then one line each), the decision guide (which tool, never when) and the coverage map; `get_phase_tools` puts the skill line just before the skill's playbook when the run's skill is a topic the library covers. A run with no active resource has none of these, nor any static text that names the tools (the don't-spawn list, the typed-arguments examples, the stealth section), which follow `tradecraft.overlay.offered_catalog()`.
+- **Library now.** Before its model call the think node asks `tradecraft.library.hints.library_now(state, catalog)`: the run owner's library is searched, with no model, for the todo item in progress, the next pending one (the objective before a todo list exists) and the CVE ids a finding confirmed, once per step and set of session facts, one round per think waited for at most 8 s; up to 3 fitting pages, labelled by their step inside an untrusted block, ride at the end of the call's one system message (`hints.with_note`, after the cache tiers; never a second system message, which single-system-message chat templates refuse). Where Library now runs (an active resource, `hints.enabled`, `tradecraft_lookup` allowed in the phase), `REACT_SYSTEM_PROMPT`'s `{library_rule}` slot in *Important Rules* holds rule 6 (*Your library*, `hints.RULE`: a fitting page makes `tradecraft_lookup(page=…)` this decision's action, before own knowledge, `query_graph` and `web_search`, and the thought says `Library: read <page id>.` with that call or `Library: nothing fit.`) and rule 7 (*Name each step*, `prompts.base.STEP_NAMING_RULE` through `with_step_naming_rule`: each todo item names only its technique, the vulnerability's public identifier when known and the target's technology, leaving the target's own details to the tool calls, unless the active skill's own instructions for the todo list say otherwise); elsewhere the slot is empty and the prompt reads as it does with no library. A thought that announced a read of a shown page with no read following gets one fixed notice at the next think, once per page. Fireteam members get neither the block nor the rules. Full description: [README.TRADECRAFT.md](README.TRADECRAFT.md#library-now).
+- **Ingestion.** `POST /tradecraft/v2/jobs` and the other `/tradecraft/v2/*` routes (`tradecraft/api.py`, master key) feed `tradecraft/jobs.py`: per-owner FIFO queues, 2 jobs per agent copy and 1 per owner, a 60 s lease renewed every 20 s, cancel as a database flag, the `tradecraft-ingest` thread pool for parsing, and a Postgres pool of at most 5 connections (`tradecraft/db.py`). At boot the runner fails the jobs whose lease expired and sweeps every account's 1.x resources into 2.0 (`tradecraft/convert.py`). Model calls carry the `tradecraft_ingest` purpose, are never retried, and count against the owner's daily budget.
+
 ### Report Summarizer (Narrative Synthesis)
 
 The Report Summarizer is a **separate post-engagement LLM module** that turns the structured pentest output (findings, CVEs, exploits, attack chains, target metadata) into professional narrative prose, six sections covering executive summary, scope, risk distribution, findings detail, attack-surface inventory, and prioritized remediations. Each section is multi-paragraph prose without markdown bullets or headings, sized appropriately for stakeholder reading.
@@ -738,6 +750,20 @@ Every operation in the agent is **tenant-scoped**. A `(user_id, project_id, sess
 Phase gating layers on top. The agent operates in three phases, `informational` (read-only recon), `exploitation` (active attack), `post_exploitation` (working with established sessions), and tools are mapped to phases via `TOOL_PHASE_MAP`. Phase transitions are gated by approval (`REQUIRE_APPROVAL_FOR_EXPLOITATION` / `REQUIRE_APPROVAL_FOR_POST_EXPLOITATION`); downgrades to informational auto-approve. The `await_approval` node halts the graph until the operator decides.
 
 The advantage is **safe isolation between operators and projects** combined with **safe progression through escalating attack stages**. No matter how complex an engagement gets, the agent cannot accidentally read another project's data, and no matter how confidently the LLM wants to exploit, it cannot enter an active attack phase without an explicit human nod. Full details: [Security & Multi-Tenancy chapter](#security--multi-tenancy).
+
+### Agent in the Loop (an External Brain)
+
+With `AGENT_IN_THE_LOOP_ENABLED=true` a person may pick **Agent in the Loop** (`loop/mcp`) as a project's agent model. `parse_model_provider` routes `loop/` to `setup_llm`'s loop branch, which returns a `LoopChatModel` (`agentic/agent_in_the_loop/model.py`) as the session's `current_llm`. The graph, the nodes and the gates are unchanged: every call site still calls `ainvoke`. The adapter turns each call into a **step** in an in-memory `StepBroker` and awaits the answer that the person's own MCP client (Claude Code, Codex) submits through the inbound MCP server's `loop_wait_step` / `loop_get_step` / `loop_submit_step` tools ([README.MCP.SERVER.md §9](README.MCP.SERVER.md#9-agent-in-the-loop)).
+
+- **Run scopes.** `AgentOrchestrator._stream_graph` wraps every streaming graph loop (the first run and the four resume paths) in `get_broker().run_scope(user, project, session, callback, uses_loop=...)`. The adapter takes its identity from that scope, through `current_log_session_id`, never from the tenant ContextVars (`initialize_node` calls the guardrail and the classifier before any node sets them). With no live loop scope it fails at once (`LoopModelOutsideRun`): no session-less path can wait for a driver.
+- **Purposes.** Each call site sets `llm_purpose(...)`: `scope_guardrail`, `classify`, `think` (iteration, attempt), `deep_think`, `lats_expand`, `fireteam_member` (member id and name), `cypher`, `report`. The purpose decides the step's `answerFormat` (`json`, `cypher`, `markdown`, `text`). Tradecraft's calls carry `tradecraft_ingest` (an ingestion job, the focus preview; Check URL calls no model) and `tradecraft_librarian` (`tradecraft_ask`); neither ever reaches a driver: an ingestion runs outside any chat run and refuses a `loop/` model, and the librarian is not used in a loop run (it answers the plain search results), so the driver guide does not list them.
+- **Prompts.** The think prompt's three cache tiers reach the adapter as separate blocks without `cache_control`; a part the same client (`driver` name) already received in the session is replaced by a one-line placeholder, and documents are paged at 40 000 characters.
+- **Failures.** `LoopStepNotAnswered` (60 min after the step opened), `LoopNoDriver` (30 min with no driver call while a step waits; frees the project lock), `LoopStepDeclined` and the rest carry `no_retry`, which `is_transient_llm_error` checks first; the classifier stops at once and uses its safe default, the guardrail stays fail-closed with its own reason, the think node and Fireteam members end with `llm_error: <class>`, the report node writes a fallback without a model: why the run ended, the deterministic counts, the last Fireteam wave (`chain_waves_memory`), the session's findings (`chain_findings_memory`, at most 20) and how to resume. After a lost driver, every later step of the run fails at once.
+- **Silence.** The grace is sized for an interactive driver that makes no call while its person talks to it. Every step tells the driver its limit (`runEndsIfSilentSeconds`, contract version 2), and a status frame with no driver connected carries `noDriverEndsInSeconds`.
+- **Status.** `StreamingCallback` notes the run's state to the broker, which pushes `loop_status` frames (sent, never persisted) to the drawer: thinking, running a tool, waiting for a person, finished, stopped, error, plus the open step (`claimed` only while its lease is live) and whether a driver is connected. `CONNECTED.loop_state` restores it on reconnect.
+- **Hardening.** A loop run follows `REQUIRE_TOOL_CONFIRMATION` like a provider run; `_stream_graph` passes it to the run scope, so the drawer's `loop_status` carries `toolConfirmation` and marks an unattended run with a red risk icon. With confirmation on, Fireteam members wait at human speed, so keep teams small in interactive use. The memory governor's session cap counts live runs as well as connections, because loop runs are long and often headless.
+
+The advantage is **a choice of brain without a fork of the loop**: RedAmon's state, tools and every gate stay the same whoever answers the steps, and a person still approves every phase change and dangerous tool. The operator setup is on the wiki page [Agent in the Loop](https://github.com/samugit83/redamon/wiki/Agent-in-the-Loop).
 
 ---
 
@@ -823,13 +849,13 @@ flowchart TB
     THINK[Think Node decides: use metasploit_console] --> CHECK{Statefull mode +<br/>CVE exploit path?}
 
     CHECK -->|No| EXEC[Execute tool normally]
-    CHECK -->|Yes| VALIDATE{LHOST/LPORT<br/>configured?}
+    CHECK -->|Yes| VALIDATE{Payload plan<br/>complete?}
 
     VALIDATE -->|Yes| EXEC
     VALIDATE -->|No| QA_CHECK{Already answered<br/>in qa_history?}
 
     QA_CHECK -->|Yes| EXEC
-    QA_CHECK -->|No| FORCE_ASK[Force ask_user action<br/>Request LHOST/LPORT from user]
+    QA_CHECK -->|No| FORCE_ASK[Force ask_user action<br/>Request LHOST or a bind port]
 
     FORCE_ASK --> PAUSE([Pause for user answer])
     PAUSE --> THINK
@@ -841,7 +867,7 @@ flowchart TB
     style VALIDATE fill:#5a5a5a,color:#fff,stroke:#2d2d2d
 ```
 
-This prevents exploitation failures by ensuring reverse/bind payload parameters are available before the agent attempts to run Metasploit exploits. Hydra brute force attacks bypass this check since they use `execute_hydra` (stateless) and establish sessions separately via `sshpass` or database clients.
+This prevents exploitation failures by ensuring reverse/bind payload parameters are available before the agent attempts to run Metasploit exploits. The check reads the same plan as the "Pre-Configured Payload Settings" block (`payload_plan` in `agentic/utils.py`, `is_session_config_complete` in `agentic/orchestrator_helpers/config.py`), in this order: a tunnel the person's Kali sandbox reports on (reverse through it, nothing to ask); a bind-only project (bind port, no LHOST, no LPORT); the sandbox not known yet (no Kali call has reached it in this message and none is remembered for the person and view; nothing is asked, and the block tells the model to run a preparatory Kali step first); the sandbox's pool port, which is LPORT (only LHOST is asked, when empty); otherwise no reverse path at all (only a bind port is asked, or the person turns a tunnel on). The project's `LPORT` is never used as LPORT. The block also tells the model that the port is shared by all of the person's chats (run `jobs`, reuse a handler), which payloads need a second inbound port and cannot work, and, with a tunnel, to bind the handler on `127.0.0.1:4444`; see [README.KALI_SANDBOX.md](README.KALI_SANDBOX.md) section 17. Hydra brute force attacks bypass this check since they use `execute_hydra` (stateless) and establish sessions separately via `sshpass` or database clients.
 
 ### Credential Detection
 
@@ -970,7 +996,7 @@ Seven of those parts load only with recon's route exposure scan. `access_control
 
 ## Tool Execution & MCP Integration
 
-This chapter explains *how the agent runs commands against the target*, and why that mechanism is more elaborate than a simple "the agent shells out to nmap." Two design choices shape the entire layer. First, **tools live outside the agent container**: the agent itself ships only a thin client that speaks the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/), a JSON-RPC standard for plugging tools into language-model agents. The actual tool implementations (curl, naabu, nuclei, metasploit, nmap, hydra, playwright, etc.) run inside a separate Kali Linux sandbox container as four FastMCP servers. Adding a new tool means writing a new MCP method, not modifying the agent. Second, **tools are gated by phase**: the `TOOL_PHASE_MAP` setting (database-driven, project-level) declares which tools are allowed in `informational`, `exploitation`, and `post_exploitation`, and the `PhaseAwareToolExecutor` enforces this at the executor level, even if the LLM tries to call a tool in the wrong phase, the call is rejected before it reaches the MCP server.
+This chapter explains *how the agent runs commands against the target*, and why that mechanism is more elaborate than a simple "the agent shells out to nmap." Two design choices shape the entire layer. First, **tools live outside the agent container**: the agent itself ships only a thin client that speaks the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/), a JSON-RPC standard for plugging tools into language-model agents. The actual tool implementations (curl, naabu, nuclei, metasploit, nmap, hydra, playwright, etc.) run as five FastMCP servers inside a separate Kali Linux sandbox container, one per person, which the recon orchestrator starts on first need ([README.KALI_SANDBOX.md](README.KALI_SANDBOX.md)). Adding a new tool means writing a new MCP method, not modifying the agent. Second, **tools are gated by phase**: the `TOOL_PHASE_MAP` setting (database-driven, project-level) declares which tools are allowed in `informational`, `exploitation`, and `post_exploitation`, and the `PhaseAwareToolExecutor` enforces this at the executor level, even if the LLM tries to call a tool in the wrong phase, the call is rejected before it reaches the MCP server.
 
 The combination delivers three properties that matter operationally: **isolation** (a misbehaving tool cannot crash the agent or affect other tenants), **substitutability** (a tool can be swapped or upgraded without touching agent code), and **safety** (the agent cannot accidentally escalate by reaching for a tool that does not belong in the current phase). The `tool_registry.py` module is the single source of truth for tool metadata, names, purposes, argument hints, dangerous flags, and the prompt builder generates the available-tools section dynamically from this registry, so the LLM never even sees a tool it isn't allowed to use right now.
 
@@ -1004,9 +1030,7 @@ flowchart TB
     end
 
     subgraph PostTools["Post-Exploitation Tools"]
-        SESS[msf_session_run<br/>Session commands]
-        WAIT[msf_wait_for_session<br/>Session polling]
-        LIST[msf_list_sessions<br/>List active sessions]
+        SESS[metasploit_console<br/>sessions -l / -i / -c]
     end
 
     INFO --> InfoTools
@@ -1027,14 +1051,17 @@ flowchart TB
 sequenceDiagram
     participant O as Orchestrator
     participant TE as ToolExecutor
-    participant MCP as MCPToolsManager
+    participant R as sandbox_router
+    participant MCP as MCPToolsManager (this sandbox's)
     participant S as MCP Server
-    participant K as Kali Container
+    participant K as Person's Kali sandbox
 
     O->>TE: execute("naabu", {target: "192.168.1.1"}, "informational")
     TE->>TE: Validate phase allows tool (via TOOL_PHASE_MAP)
     TE->>TE: set_tenant_context(user_id, project_id)
-    TE->>MCP: call_tool("naabu", args)
+    TE->>R: acquire(person) — the run's lease, taken on its first Kali call
+    R-->>TE: handle (instance, host, token)
+    TE->>MCP: call_tool("naabu", args) on the handle's client
     MCP->>S: HTTP POST /tools/naabu
     S->>K: Execute naabu command
     K-->>S: Port scan results
@@ -1045,13 +1072,13 @@ sequenceDiagram
 
 ### MCP Connection Retry Logic
 
-The `MCPToolsManager.get_tools()` method includes retry logic with exponential backoff to handle MCP server startup races:
+A person's sandbox is started on demand, so the agent connects to its five servers only when the first Kali call of a run, job, terminal or MCP command needs them. The router asks the orchestrator for the sandbox through the webapp, waits until it is healthy, and only then builds that sandbox's `MCPToolsManager` (`client_for` in `agentic/sandbox_router.py`), whose `get_tools()` still retries with a growing wait in case a server is slow to accept:
 
 ```
-Attempt 1 → fail → wait 10s → Attempt 2 → fail → wait 20s → ... → Attempt 5 → fail → continue without MCP tools
+Attempt 1 → fail → wait 2s → Attempt 2 → fail → wait 4s → Attempt 3 → fail → the sandbox counts as gone
 ```
 
-This prevents the agent from crash-looping when the Kali sandbox container takes longer to start than the agent.
+A run that uses no Kali tool starts no sandbox. When a sandbox is gone (stopped, replaced, or its servers never answered), the executor takes a fresh sandbox once and sends the call again; a second failure ends the call with "sandbox stopped during the call" rather than looping (`_execute_routed` in `agentic/tools.py`).
 
 ### Neo4j Query Flow (Text-to-Cypher)
 
@@ -1101,7 +1128,7 @@ flowchart TB
         C7["set PAYLOAD cmd/unix/reverse_bash"]
         C8["set RHOSTS 192.168.1.100"]
         C9["exploit"]
-        C10["msf_wait_for_session()"]
+        C10["sessions -l"]
     end
 
     C1 --> PROC
@@ -1118,12 +1145,13 @@ flowchart TB
     READER --> QUEUE
     QUEUE --> |Timing-based detection| OUTPUT[Clean Output]
 
-    C10 --> |Separate MCP tool| POLL[Poll for sessions]
-    POLL --> |sessions -l| PROC
+    C10 --> |same console, a later call| PROC
 
     style PROC fill:#5a5a5a,color:#fff
     style C10 fill:#5a5a5a,color:#fff
 ```
+
+The process lives in the person's own sandbox: each person has their own msfconsole and their own sessions, which end when that sandbox stops (after 8 hours without use while sessions hold it).
 
 ---
 
@@ -1296,9 +1324,11 @@ sequenceDiagram
 
 A standalone tool's `tool_complete` carries the LLM's analysis, so it only fires after the next think turn. `tool_finished` is sent as soon as the tool itself returns; the card then freezes at the tool's real duration and reads "Analyzing output" instead of "Running" through that turn. Every root tool event (`tool_start`, `tool_output_chunk`, `tool_finished`, `tool_complete`) carries the step's `step_id`, and the frontend pairs cards by it: pairing by tool name let one lost `tool_complete` swallow the next same-name tool's completion.
 
-Each tool call is also bounded by a wall-clock deadline (`TOOL_DEADLINES_S` in [`agentic/tools.py`](../../agentic/tools.py): the tool's own server-side limit plus a margin). The MCP SSE transport cannot provide that bound itself: kali-sandbox sends a keep-alive every 15s, which resets the client's `sse_read_timeout`, so a lost answer used to be awaited forever.
+Each tool call is also bounded by a wall-clock deadline (`TOOL_DEADLINES_S` in [`agentic/tools.py`](../../agentic/tools.py): the tool's own server-side limit plus a margin). The MCP SSE transport cannot provide that bound itself: the sandbox's MCP servers send a keep-alive every 15s, which resets the client's `sse_read_timeout`, so a lost answer used to be awaited forever.
 
 **Reconnects.** Events sent while the browser's socket is down are not replayed; they exist only in the `ChatMessage` table. Every `connected` payload therefore carries `agent_running`, the server's live answer to "is this session's run still going?". On each (re)connect the drawer re-reads the conversation, reconciles it with what is on screen, and takes the spinner state from that flag; when the run is over, cards still marked running are closed as finished or interrupted. A run releases its task registration before draining its persist queue, so a page reconnecting during that drain is told the run is over. The socket stays open while a run is active even with the drawer closed, and Stop / guidance clicked while it is down wait in an outbox until the next `connected`.
+
+**Who a run acts for.** A socket's ticket names two accounts (RBAC step 5.3): `sub`, the person who opened the chat, and `ten`, the project's owner (`agentic/ws_ticket.py` `ticket_tenant`; a ticket without `ten`, from an older webapp, only ever named an owner and reads as `sub`). Nodes read the tenant with `get_tenant_id(state, config)` and the person with `get_identifiers(state, config)` ([`agentic/orchestrator_helpers/config.py`](../../agentic/orchestrator_helpers/config.py)): the graph reads and writes, the attack chain, the traffic tag, the run credentials and the MCP toolset lease are the tenant's; the session, the chat, the checkpoint thread, the Agent in the Loop scope and revocation are the person's. So a collaborator's run on a shared project lands in the owner's graph and stays the collaborator's conversation. The ticket's `cap` holds the approvals the person may give, and each answer, like each decision the project settings take unasked (an automatic move to exploitation, a dangerous call without confirmation, a Fireteam wave), is asked of the webapp again when it is made ([`agentic/decision_check.py`](../../agentic/decision_check.py), fail closed); [README.SECURITY_POSTURE.md](README.SECURITY_POSTURE.md) §9 has the rules.
 
 ### Wave Execution Events
 
@@ -1454,7 +1484,7 @@ In **plan mode**, only the dangerous tools within the wave are surfaced for conf
 
 #### Tool Mutex Groups (Wave & Fireteam Concurrency Safety)
 
-Some tools have **singleton state inside the Kali sandbox** and cannot run concurrently, even from different agents in the same fireteam wave or different steps in the same `plan_tools` wave. These are declared in `TOOL_MUTEX_GROUPS` in [agentic/project_settings.py](../../agentic/project_settings.py):
+Some tools have **singleton state inside the Kali sandbox** and cannot run concurrently, even from different agents in the same fireteam wave or different steps in the same `plan_tools` wave: a run's waves and Fireteam members all use the one sandbox of the person running it. These are declared in `TOOL_MUTEX_GROUPS` in [agentic/project_settings.py](../../agentic/project_settings.py):
 
 ```python
 TOOL_MUTEX_GROUPS = {
@@ -2721,7 +2751,7 @@ The frontend renders each wave as a single grouped `PlanWaveCard` in the AgentTi
 
 ### Tool Mutex Groups (Concurrency Safety)
 
-Some tools have **singleton state inside the Kali sandbox** and cannot run concurrently, even from different steps in the same wave (or from different fireteam members in the same fan-out). These are declared in `TOOL_MUTEX_GROUPS` in [`agentic/project_settings.py`](../../agentic/project_settings.py):
+Some tools have **singleton state inside the Kali sandbox** and cannot run concurrently, even from different steps in the same wave (or from different fireteam members in the same fan-out), which all run in the sandbox of the person running the chat. These are declared in `TOOL_MUTEX_GROUPS` in [`agentic/project_settings.py`](../../agentic/project_settings.py):
 
 ```python
 TOOL_MUTEX_GROUPS = {
@@ -3198,6 +3228,8 @@ blocked, reason = is_hard_blocked(domain)
 
 The list is mirrored byte-for-byte in `webapp/src/lib/hard-guardrail.ts` so the frontend can pre-flight a target before it ever reaches the agent.
 
+In IP mode an address is never hard-blocked, but a Hostnames on target IPs include entry names hosts a `record_filter` run scans under: `_run_scope_checks` in `initialize_node` runs `guardrail_names()` (the include entries) through `first_hard_blocked`, and one blocked entry refuses the session. Recon's copy (`recon_settings/hard_guardrail.py`) checks every candidate name again before it is scanned.
+
 ### Soft Guardrail, LLM Judgment
 
 Configurable check that asks the LLM whether a target is safe. Catches well-known commercial sites and infrastructure that hard rules can't enumerate.
@@ -3211,7 +3243,9 @@ Configurable check that asks the LLM whether a target is safe. Catches well-know
 **LLM mode:**
 
 - **Domain mode**, single prompt asking allow/block for one domain
-- **IP mode**, reverse-DNS resolves all public IPs, then asks allow/block based on the resolved hostnames (one batched call)
+- **IP mode**, `resolve_ips` reverse-resolves each public target entry (`socket.gethostbyaddr` in a worker thread; a range by its first address; private addresses skipped), then asks allow/block based on the resolved hostnames (one batched call). A `record_filter` project's include entries (`ip_soft_guardrail_names`) are judged in a second call, only when the IPs pass; both go through `_invoke_guardrail`, so a loop model's failure in either is raised at once, never retried
+
+> **The reverse-DNS lookups run in every hostname mode, `ip_only` included** (decision D-25). They happen at chat-session start (`_run_scope_guardrail` in `initialize_node`, while `AGENT_GUARDRAIL_ENABLED` is on) and whenever the webapp asks `POST /guardrail/check-target`: project creation (form and MCP `create_project`) and a save that changes an IP project's targets or hostname policy, while `targetGuardrailEnabled` is on. **Hostnames on target IPs** governs what the recon scan sends: in `ip_only` the scan sends nothing name-related (no PTR query, no passive-DNS call, no name as SNI or Host), and this safety check is the one documented exception. The queries go to the agent's resolver, never a packet to the target addresses, and the names they return are judged and discarded: never recorded in the graph, never scanned.
 
 The system prompt is intentionally lenient: "When in doubt, ALLOW. Only block domains you are absolutely certain belong to the categories listed above." It blocks tech giants (google, amazon, microsoft, apple, meta, netflix, oracle, salesforce, ibm, intel, nvidia, etc.), major clouds (aws, gcp, azure, cloudflare, akamai, fastly), social media (instagram, tiktok, linkedin, reddit, snapchat, youtube, twitch, discord, telegram, whatsapp), banks (paypal, stripe, visa, mastercard, jpmorgan, chase, etc.), e-commerce platforms, healthcare, news/media, and major OSS foundations (apache, mozilla, wikipedia).
 
@@ -3240,7 +3274,14 @@ This is belt-and-suspenders for prompt-injection scenarios where the operator pa
 |---|---|---|
 | `AGENT_GUARDRAIL_ENABLED` | `true` | Master switch for the **soft** layer and the prompt-level scope reminder. Hard guardrail ignores it |
 | `TARGET_DOMAIN` | `""` | Project's authorised target, the scope-guardrail prompt is built around this |
-| `IP_MODE` | `false` | Treat the project as IP-scoped (skips the domain hard-block check, runs the soft layer over IP→hostname resolution instead) |
+| `IP_MODE` | `false` | Treat the project as IP-scoped (the hard check covers the hostname include entries instead of a domain; the soft layer judges the reverse-DNS names of the public target IPs, then the include entries) |
+| `IP_HOSTNAME_MODE` | `ip_only` | Hostnames on target IPs. Sets what the scope text says a hostname is and, in `record_filter` / `scan_all`, lists the scanned names; it does not change the soft guardrail's reverse-DNS lookups |
+
+### IP mode: the scope the agent sees
+
+`compact_ip_scope_text` (`agentic/scope_groups.py`) writes an IP-mode project's scope as the target entries as configured (a CIDR stays one entry, at most 100 shown) and one line for the hostname mode: `ip_only` and `record_only` say no hostname is a target and none may be sent as `Host` or SNI (recorded names are ExternalDomain nodes for reference only); `record_filter` and `scan_all` list the names the last scan selected (`Subdomain {source: 'ip_hostname_selection', ip_hostname_reason: 'scanned'}` that the current policy still admits, re-checked with `normalize_name`, at most 50 shown) with the rule to `dig` each one before use and drop it if any address is not a target. Recorded names never reach the prompt: they are target-influenced text. `scope_signature` changes with the mode, the filters, the caps and the scanned set. Auth-profile credentials and the login-recording scope stay the target IPs in every mode.
+
+The agent's traffic replay and browser requests (`/traffic/replay`, `/traffic/browser`) check the origin host before preparing the request (`_ip_mode_send_refusal` in `agentic/api.py`): in an IP-mode project its live addresses must all be target IPs (`address_verdict`), and an RoE-excluded host is refused. Domain projects are unchanged. The check is always on; the shared capture proxy holds no project id or target list, so it lives here.
 
 ---
 
@@ -3306,7 +3347,7 @@ flowchart TB
 
 | Field | Owner | Purpose |
 |---|---|---|
-| `_roe_warnings` | `initialize_node` | Pre-computed timing warnings (engagement ended, outside time window) injected into prompt by `think_node` |
+| `_roe_warnings` | `initialize_node` | Timing warnings (engagement ended, outside time window), recomputed every turn and injected into the prompt by `think_node` |
 
 ### Why Both Prompt-Level and Code-Level?
 
@@ -3617,7 +3658,7 @@ sequenceDiagram
     MSF-->>A: "Sending stage..." (streamed via progress chunks)
 
     Note over A: Session detected via inline output analysis
-    A->>MSF: msf_wait_for_session(timeout=120)
+    A->>MSF: sessions -l
     MSF-->>A: Session 1 opened
 
     A->>A: Request phase transition to post_exploitation
@@ -4189,11 +4230,29 @@ flowchart TB
     MEMORY --> RESUME
 ```
 
+### Kali Sandbox Isolation (per person)
+
+The Kali tools run in one sandbox container per person, not one for the installation ([README.KALI_SANDBOX.md](README.KALI_SANDBOX.md) has the full design):
+
+- **Routed by person, never by tenant.** The person is the run's actor (`current_run_actor`, `agentic/decision_check.py`), the owner of the MCP token, the terminal ticket's `sub`, or whoever started the triage run or Tradecraft job (`sandbox_user()` in `agentic/sandbox_router.py`). The tenant (the project's owner) still decides whose graph, traffic and keys the call touches. Work that carries no person is refused, never sent to some other sandbox.
+- **What a sandbox can see.** It mounts only the project folders its person may run the agent on: their own projects, plus the projects shared with them whose toggles include "Use AI agent" or "Exploitation & shells" (computed by the webapp from `webapp/src/lib/authz/`). It never mounts the workspace root or `.staging`. Its output folder is the person's own `mcp/output/users/<key>`.
+- **Its own tokens, network and limits.** Each container gets two random tokens of its own, a private network (`redamon-sbx-<key>` in `10.214.0.0/16`) shared only with the agent and the capture proxy, and its own memory, process and CPU limits; the memory governor admits it like a scan.
+- **Act-as.** An admin acting as a member works in that member's separate `act_as` sandbox, which mounts only the member's own projects.
+- **Lifetime.** A sandbox stops after 20 minutes without use, or 8 hours when only live sessions or a tunnel hold it; losing access to a project stops every sandbox that mounts it. A stop removes the container, so `/tmp` and anything installed at run time are gone.
+- **Lent keys.** The project owner's WPScan, URLScan and ProjectDiscovery keys reach only the sandbox of the person running the agent on that project, where that person can read them while their runs use them; the share dialog says so.
+
 ### Internal-Endpoint Authentication (STRIDE D3)
 
-The agent's billed-LLM REST endpoints - `/llm/ffuf-extensions`, `/llm/nuclei-tags`, `/llm/waf-classify`, `/llm/nuclei-fp-filter`, `/llm/takeover-classify`, `/guardrail/check-target`, `/roe/parse`, `/skill-metadata/generate`, `/models`, `/llm-provider/test` - and the TypeSafe Jev endpoints - `/jev/ffuf-extensions`, `/jev/nuclei-tags`, `/jev/waf-classify`, `/jev/takeover-classify`, `/jev/ffuf-base-paths`, `/jev/page-type`, `/jev/tool-health`, `/jev/crawl-seed-order`, `/jev/serialized-classify`, `/jev/route-privacy-rank`, `/jev/route-exposure-assess` - are gated by `agentic/llm_guard.py` (a FastAPI dependency). The `/jev/*` endpoints share the same per-user budget, and additionally bind the project to its owner before loading the owner's Jev token (`agentic/jev_client.py`):
+The agent's billed-LLM REST endpoints - `/llm/ffuf-extensions`, `/llm/nuclei-tags`, `/llm/waf-classify`, `/llm/nuclei-fp-filter`, `/llm/takeover-classify`, `/guardrail/check-target`, `/roe/parse`, `/skill-metadata/generate`, `/models`, `/llm-provider/test` - and the native Jev endpoints (TypeSafe or OpenRouter) - `/jev/ffuf-extensions`, `/jev/nuclei-tags`, `/jev/waf-classify`, `/jev/takeover-classify`, `/jev/ffuf-base-paths`, `/jev/page-type`, `/jev/tool-health`, `/jev/crawl-seed-order`, `/jev/serialized-classify`, `/jev/route-privacy-rank`, `/jev/route-exposure-assess` - are gated by `agentic/llm_guard.py` (a FastAPI dependency). The `/jev/*` endpoints share the same per-user budget, and additionally bind the project to its owner before loading the exact owner-owned configuration selected by `Project.jevProviderId` (`agentic/jev_client.py`). There is no first-provider fallback:
 
-- **Auth**: constant-time (`hmac.compare_digest`) `X-Internal-Key`, accepting either `INTERNAL_API_KEY` or the scoped `SCANNER_API_KEY`. Fails **open** with a one-time warning only when neither secret is set (dev), closing as soon as the key exists.
+- **Configuration**: add named TypeSafe or OpenRouter Jev entries in Settings → LLM Providers, then explicitly select one in each project's Jev panel. Ordinary chat OpenRouter entries cannot be reused. A project with no selection runs every Jev hook on its deterministic fallback (existing projects get a one-time backfill, below). Deleting a configuration clears affected selections. Imports and presets never copy account-scoped provider ids.
+- **Transport**: native System One only, pinned Jev 1.13 (`jev-1.13.0` direct; `typesafe/jev-1.13` on OpenRouter), fixed server-owned origins, TLS, five-second single attempts, no redirects, retries or backend failover. OpenRouter payloads stay below 32,000 serialized bytes, where TypeSafe switches to its slower, less accurate long-context mode: the hooks split their batches under that budget, and only a single item that cannot fit on its own is refused (the hook then uses its fallback). No Jev Router or chat emulation.
+- **Testing**: the provider test is always a free key and model-metadata check, never a billed decision call, so it does not prove inference access or remaining credit. Keys remain in account storage and trusted webapp↔agent transit, never recon payloads or browser responses.
+- **Upgrade**: projects that existed before per-project selection get their owner's TypeSafe row selected once, by `webapp/scripts/backfill-jev-provider-selection.mjs` (before the change a user could hold at most one Jev row, so the choice is unambiguous). A selection cleared afterwards stays cleared.
+
+The endpoint controls remain:
+
+- **Auth**: constant-time (`hmac.compare_digest`) `X-Internal-Key`. The scan containers' `/llm/*` and `/jev/*` take the master `INTERNAL_API_KEY`, or the scoped `SCANNER_API_KEY` together with the scan's job credential (`X-Redamon-Job`, `require_master_or_job_credential`, RBAC step 1.16): the route then acts for the credential's tenant and project and refuses a body naming anyone else, and asks the webapp on every call whether that project still exists and belongs to the tenant (403 `job_credential_project_gone`; 503 `job_credential_project_unverifiable` when the webapp cannot say). They fail closed (503) without a configured master key; the other billed routes take the master key only.
 - **Rate limit**: a stdlib token bucket keyed by `(user_id, source-ip)` (`LLM_GUARD_RATE_CAPACITY`, `LLM_GUARD_RATE_REFILL_PER_SEC`).
 - **Spend cap**: a per-user rolling daily call ceiling (`LLM_GUARD_DAILY_CALL_CAP`), returning 429 when exceeded.
 
@@ -4279,6 +4338,10 @@ When a Deep Think pre-step runs, its `usage_metadata` is added to `_dt_in` / `_d
 - Soft-guardrail and classifier LLM calls in `initialize_node` (small, lumped into init)
 
 ---
+
+## AI Navigator (agentic/navigator/)
+
+A separate, read-only chat that never touches the orchestrator above: `POST /navigator/chat` (master key) streams NDJSON events for one run. The router classifies the message into `docs`, `graph`, `records`, `workspace` or `direct`; each chosen route runs a bounded tool loop (6 tool calls, 20 per run) in parallel; a synthesizer streams the answer (one route answers alone). The docs route reads the wiki checkout mounted at `/app/wiki` through a local BM25 index with github-slugger anchors (`wiki_index.py`) and cites only the sections it read (`citations.py`); the graph route has local schema tools; every project read is a callback to the webapp (`remote_tools.py`) with the run's credential, so the agent holds no project data. The model is the person's own (`_build_feature_llm`, loop models refused) and every call carries `metadata.user_id`. `/navigator/stop`, `/navigator/stop-all` and `/emergency-stop-all` cancel runs; a client disconnect cancels the run's task. Nothing logs message text, tool results or Cypher.
 
 ## Knowledge Base Integration
 
@@ -4394,9 +4457,9 @@ Both companion orchestrators reuse [agentic/key_rotation.py](../../agentic/orche
 
 This chapter describes *how the platform stays alive when individual components fail*. Three categories of failure dominate any LLM-driven system: the LLM emits malformed output that fails schema validation; an external tool returns garbage or hangs; the database (Neo4j or Postgres) becomes momentarily unreachable. Each category has its own recovery strategy, and getting them right is what separates an agent that runs reliably for hours from one that crashes after every transient hiccup.
 
-For **LLM response parsing**, the platform uses a multi-layered fallback ladder. The LLM is instructed to emit JSON that conforms to the `LLMDecision` Pydantic schema; if the JSON is malformed, the parser tries to extract whatever fields it can; if validation still fails, a preprocessing step removes the most common error sources (empty optional objects, malformed nested structures); if validation still fails after preprocessing, a fallback `LLMDecision(action=complete, error=<details>)` is constructed so the graph terminates cleanly rather than crashing. The retry budget for parse failures is `LLM_PARSE_MAX_RETRIES` (default 3).
+For **LLM response parsing**, the platform uses a multi-layered fallback ladder. The LLM is instructed to emit JSON that conforms to the `LLMDecision` Pydantic schema; when only more data follows a first JSON object (a second object, a note), that first object is the decision if it is complete for its own action (`_ACTION_NEEDS` in `orchestrator_helpers/parsing.py`: a tool for `use_tool`, a plan with a tool for `plan_tools`, the action's own object for the others), and only the trailing length is logged; if the JSON is malformed, the parser tries to extract whatever fields it can; if validation still fails, a preprocessing step removes the most common error sources (empty optional objects, malformed nested structures); if validation still fails after preprocessing, a fallback `LLMDecision(action=complete, error=<details>)` is constructed so the graph terminates cleanly rather than crashing. The retry budget for parse failures is `LLM_PARSE_MAX_RETRIES` (default 3).
 
-For **Metasploit output cleaning**, the persistent msfconsole process emits ANSI escape sequences, control characters, and garbled echo lines that confuse the agent if passed through raw. A dedicated cleaning pipeline strips ANSI codes, normalises carriage returns, removes control characters, filters echo lines, and uses timing-based output detection (waiting for a quiet period) to determine when a command is truly complete rather than just paused. For **Neo4j query failures**, the text-to-Cypher pipeline retries up to `CYPHER_MAX_RETRIES` (default 3) times, attaching the previous error message as additional context so the LLM can correct its query. For **MCP server connection issues**, the `MCPToolsManager.get_tools()` method uses exponential backoff to handle the case where the Kali sandbox container is still starting up when the agent comes online. The sections below detail each of these mechanisms.
+For **Metasploit output cleaning**, the persistent msfconsole process emits ANSI escape sequences, control characters, and garbled echo lines that confuse the agent if passed through raw. A dedicated cleaning pipeline strips ANSI codes, normalises carriage returns, removes control characters, filters echo lines, and uses timing-based output detection (waiting for a quiet period) to determine when a command is truly complete rather than just paused. For **Neo4j query failures**, the text-to-Cypher pipeline retries up to `CYPHER_MAX_RETRIES` (default 3) times, attaching the previous error message as additional context so the LLM can correct its query. For **MCP server connection issues**, the `MCPToolsManager.get_tools()` method uses exponential backoff to handle the case where the Kali sandbox container is still starting up when the agent comes online. For **model provider errors**, every chat-run model call waits out a provider's rate limit (HTTP 429) for up to `LLM_RATE_LIMIT_MAX_WAIT_S` and fails at once on a 429 that waiting cannot fix. The sections below detail each of these mechanisms.
 
 ### LLM Response Parsing
 
@@ -4408,6 +4471,9 @@ flowchart TB
     EXTRACT --> PARSE{Parse JSON?}
 
     PARSE -->|Success| VALIDATE[Pydantic validation]
+    PARSE -->|Extra data after a first object| FIRST{First object complete<br/>for its own action?}
+    FIRST -->|Yes| VALIDATE
+    FIRST -->|No| ASK_AGAIN[Parse error: the think node<br/>asks again, up to LLM_PARSE_MAX_RETRIES]
     PARSE -->|Fail| FALLBACK_JSON[Try extract partial fields]
 
     VALIDATE -->|Success| DECISION[LLMDecision object]
@@ -4457,6 +4523,22 @@ flowchart TB
     style RETRY_CHECK fill:#5a5a5a,color:#fff,stroke:#2d2d2d
 ```
 
+### Model Provider Errors and Rate Limits
+
+Every model call of a chat run goes through `orchestrator_helpers/llm_retry.py`, for every provider: think, Deep Think, the final summary, Fireteam members, LATS and text-to-Cypher through `retry_llm_call`; the scope guardrail and the attack-path classifier through `ainvoke_through_rate_limits`, inside their own loops. CypherFix triage and codefix and the report narratives use `retry_llm_call` too.
+
+A provider's HTTP 429 is classified by `llm_builder.provider_error_kind`, from the status the error carries (so Bedrock's `ThrottlingException`, whose text names no status, counts too), its class, or its text:
+
+| Kind | Meaning | What happens |
+|------|---------|--------------|
+| `rate_limited` | The account's per-minute window is full | Waited out: the provider's own hint (`Retry-After`, `retry-after-ms`, OpenAI's `x-ratelimit-reset-*`, "try again in 6s", Gemini's `retryDelay`), else 4, 8, 16, 32, 32 s with jitter, up to `LLM_RATE_LIMIT_MAX_WAIT_S` (default 120 s) per call, counted in wall-clock time from the call's start, so the time the provider SDK spends on its own retries counts too. These waits do not count against `max_attempts`. |
+| `quota_exhausted` | No credit (`insufficient_quota`), a daily quota, Moonshot's account quota, Zhipu's "Insufficient balance", and any HTTP 402 (DeepSeek's "Insufficient Balance", OpenRouter's credits) | Not retried: no wait clears it |
+| `request_too_large` | One request bigger than the per-minute token limit | Not retried |
+
+Other transient errors (connection, timeout, 5xx, also read from the error's status) keep 3 attempts with 1 s and 2 s waits. An Agent in the Loop error is never retried (`no_retry`). The SDKs' own quick retries (OpenAI 2, Anthropic 5) run inside each attempt.
+
+While a call waits, the drawer replaces its loading word with a countdown ("Provider rate limit: retrying the summary in 16 s"). It is a `rate_limit_wait` WebSocket frame, sent and never saved; the orchestrator installs the listener (`agent_context.current_llm_wait_listener`) around the graph. The drawer's other frame of that kind is `sandbox_status` (the run's Kali sandbox is `starting`, `ready` or `unavailable`, with the reason and, for a memory refusal, the governor's figures behind the "Not enough memory" dialog): `deliver_sandbox_status` in `agentic/websocket_api.py` sends it only for the run's own lease, to that person's socket of the same session, project and view. When a call gives up, its error carries `provider_error_kind` and `rate_limit_waited_s` next to the class and status (`provider_error_details`), and the drawer says what to do for each kind. A summary that still fails does not fail the run: the report node writes a fixed fallback with the step counts and the cause.
+
 ---
 
 ## Codebase Layout
@@ -4480,6 +4562,7 @@ This section is a **map of the source tree** for engineers who need to find a sp
 | `skills/` | User attack skills (markdown files, classified as `user_skill:<id>`) |
 | `community-skills/` | Chat skills (on-demand reference docs injected via `/skill`) |
 | `orchestrator_helpers/report_summarizer.py` | Post-engagement narrative synthesis (6 report sections) |
+| `tradecraft/` | Tradecraft: the ingestion (`ingest/`), the job runner (`jobs.py`), the page store (`db.py`, `store.py`), the agent routes (`api.py`), the run binding and the three tools (`runtime.py`, `agent_tools.py`, `overlay.py`), search and reading (`library/`), the librarian (`librarian/`), the conversion of 1.x resources (`convert.py`) |
 | `orchestrator_helpers/chat_persistence.py` | Async Postgres helpers for `ChatMessage` and conversation rows |
 | `orchestrator_helpers/key_rotation.py` | Round-robin API key rotator for rate-limit avoidance |
 | `orchestrator_helpers/model_providers.py` | LLM provider factory (Anthropic / OpenAI / etc.) |
@@ -4630,9 +4713,9 @@ flowchart LR
 | `REQUIRE_TOOL_CONFIRMATION` | `true` | Require user confirmation before executing dangerous tools (nmap, nuclei, metasploit, hydra, kali_shell, etc.) |
 | `ACTIVATE_POST_EXPL_PHASE` | `true` | Enable post-exploitation phase |
 | `POST_EXPL_PHASE_TYPE` | `"statefull"` | `"stateless"` or `"statefull"` session mode |
-| `LHOST` | `""` | Attacker IP for reverse payloads: the **host machine's LAN IP** the target can reach (not the sandbox container's `172.x`); empty = bind mode |
-| `LPORT` | `null` | Attacker port for reverse payloads |
-| `BIND_PORT_ON_TARGET` | `4444` | Port opened on target for bind payloads |
+| `LHOST` | `""` | Attacker IP for reverse payloads: an address the target can reach (never the sandbox container's own private address). A person's sandbox publishes no port unless the operator set `KALI_SANDBOX_PORT_POOL`, so a reverse shell needs that person's tunnel or their sandbox's pool port; with a tunnel the tunnel's address is used instead |
+| `LPORT` | `null` | Never used as LPORT: with a pool port the agent uses the person's sandbox port, with a tunnel the tunnel's port, and with neither only bind payloads work. Set, it only keeps a project with a bind port from counting as bind-only. Leave it empty |
+| `BIND_PORT_ON_TARGET` | `null` | Port opened on target for bind payloads; with no LHOST and no LPORT it makes the project bind-only. Empty: the agent asks for it when no reverse path exists (no pool port, no tunnel) |
 | `PAYLOAD_USE_HTTPS` | `false` | Use HTTPS for staged payloads |
 | `HYDRA_ENABLED` | `true` | Enable/disable THC Hydra brute force tool |
 | `HYDRA_THREADS` | `16` | Parallel connections per target (-t). SSH max 4, RDP max 1 |
@@ -4646,8 +4729,8 @@ flowchart LR
 | `PRODUCTIVITY_AUDIT_WINDOW` | `6` | How many recent execution-trace steps the productivity loop detector considers |
 | `UNPRODUCTIVE_STREAK_THRESHOLD` | `3` | Count of unproductive steps (LLM verdict OR keyword failure) in the window that triggers Deep Think + pivot warning |
 | `STEALTH_MODE` | `false` | Prepend stealth-mode rules to system prompt (slow scans, low noise, IDS evasion) |
-| `AGENT_GUARDRAIL_ENABLED` | `true` | Soft LLM-based target guardrail + scope-reminder injection. Hard guardrail is non-disableable |
-| `IP_MODE` | `false` | Treat project as IP-scoped (skips domain hard-block, runs soft guardrail over IP→hostname resolution) |
+| `AGENT_GUARDRAIL_ENABLED` | `true` | Soft LLM-based target guardrail + scope-reminder injection (off, the session start also makes no IP-mode reverse-DNS lookup). Hard guardrail is non-disableable |
+| `IP_MODE` | `false` | Treat project as IP-scoped (the hard guardrail checks the hostname include entries, `guardrail_names()`, instead of a domain; the soft guardrail judges the reverse-DNS names of the public target IPs, in every hostname mode, then the include entries) |
 | `TARGET_DOMAIN` | `""` | Project's authorised target, drives the scope-guardrail prompt |
 | `PERSISTENT_CHECKPOINTER` | `true` | Use AsyncPostgresSaver for state checkpointing (prereq for `FIRETEAM_ENABLED`) |
 | `FIRETEAM_ENABLED` | `true` | Master switch for fireteam fan-out. When off, `deploy_fireteam` is stripped from the LLM action vocabulary |
@@ -4681,7 +4764,7 @@ flowchart LR
 | `CYPHER_MAX_RETRIES` | `3` | Neo4j text-to-Cypher retry limit |
 | `CREATE_GRAPH_IMAGE_ON_INIT` | `false` | Export LangGraph structure as PNG on startup |
 | `TOOL_PHASE_MAP` | *(see below)* | Per-tool phase access control (DB-driven) |
-| `ATTACK_SKILL_CONFIG` | all built-ins enabled | Per-built-in skill on/off toggle (`{builtIn: {cve_exploit: true, ...}}`) |
+| `ATTACK_SKILL_CONFIG` | SQL injection, XSS, SSRF, RCE, path traversal, access control, XXE and crypto attacks on; CVE (MSF), credential testing, social engineering, availability testing, deserialization and request smuggling off | Per-built-in skill on/off toggle (`{builtIn: {cve_exploit: false, sql_injection: true, ...}}`) |
 | `USER_ATTACK_SKILLS` | `[]` | List of user-skill ids (`vulnerabilities/ssrf`, etc.) loaded from DB |
 | `XSS_DALFOX_ENABLED` | `true` | Enable dalfox WAF evasion in the XSS skill |
 | `XSS_BLIND_CALLBACK_ENABLED` | `false` | Allow interactsh OOB blind XSS callbacks |
@@ -4693,7 +4776,7 @@ flowchart LR
 | `DOS_MAX_ATTEMPTS` | `3` | Max different vectors to try |
 | `DOS_CONCURRENT_CONNECTIONS` | `1000` | Connections for app-layer DoS (slowloris, etc.) |
 | `DOS_ASSESSMENT_ONLY` | `false` | True = only check vulnerability, don't attack |
-| `KALI_INSTALL_ENABLED` | `false` | Allow `apt install` inside the Kali sandbox |
+| `KALI_INSTALL_ENABLED` | `false` | Allow `apt install` inside the Kali sandbox (a package lasts until that sandbox stops) |
 | `KALI_INSTALL_ALLOWED_PACKAGES` | `""` | Allowlist for Kali apt installs |
 | `KALI_INSTALL_FORBIDDEN_PACKAGES` | `""` | Denylist for Kali apt installs |
 | `SHODAN_ENABLED` | `true` | Enable Shodan integration in recon tools |
@@ -4772,10 +4855,8 @@ flowchart LR
 | `NEO4J_PASSWORD` | Yes | Neo4j password |
 | `PROJECT_ID` | For DB settings | Project ID to fetch settings for |
 | `WEBAPP_API_URL` | For DB settings | Webapp base URL (e.g., `http://localhost:3000`) |
-| `MCP_NETWORK_RECON_URL` | No | Network recon MCP server URL (default: `http://host.docker.internal:8000/sse`) |
-| `MCP_NMAP_URL` | No | Nmap MCP server URL (default: `http://host.docker.internal:8004/sse`) |
-| `MCP_METASPLOIT_URL` | No | Metasploit MCP server URL (default: `http://host.docker.internal:8003/sse`) |
-| `MCP_NUCLEI_URL` | No | Nuclei MCP server URL (default: `http://host.docker.internal:8002/sse`) |
+
+No variable names a Kali MCP server: the agent gets each person's sandbox address and token from the orchestrator through the webapp, and builds that sandbox's five servers from `_SYSTEM_SERVERS` in `agentic/tools.py` (`_build_system_mcp_servers(host, token)`, ports from the sandbox contract).
 
 ---
 

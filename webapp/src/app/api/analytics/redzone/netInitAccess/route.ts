@@ -1,10 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { rowCap } from '../rowCap'
-import { guardProject } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
 import { getGraphSession } from '@/app/api/graph/neo4j'
+import type { Record as Neo4jRecord } from 'neo4j-driver'
 import { notMuted } from '@/lib/graphMute'
 import { reportCountable } from '@/lib/triage/reportable'
 import { internalError } from '@/lib/routeErrors'
+import { currentDns } from '@/lib/graph/forwardDns'
 
 function toNum(val: unknown): number {
   if (val && typeof val === 'object' && 'low' in val) return (val as { low: number }).low
@@ -36,8 +38,8 @@ const NET_VULN_TYPES = [
 
 export async function GET(request: NextRequest) {
   const projectId = request.nextUrl.searchParams.get('projectId')
-  const __denied = await guardProject(projectId || '')
-  if (__denied) return __denied
+  const auth = await requirePermission(request, 'graph:read', { projectId })
+  if (auth instanceof NextResponse) return auth
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
   }
@@ -52,7 +54,7 @@ export async function GET(request: NextRequest) {
        WHERE p.number IN $ports
        OPTIONAL MATCH (p)-[:RUNS_SERVICE]->(svc:Service)
        OPTIONAL MATCH (p)-[:HAS_TECHNOLOGY]->(t:Technology)
-       OPTIONAL MATCH (sd:Subdomain)-[:RESOLVES_TO]->(ip)
+       OPTIONAL MATCH (sd:Subdomain)-[dnsr:RESOLVES_TO]->(ip) WHERE ${currentDns('dnsr')}
        OPTIONAL MATCH (ip)-[:HAS_VULNERABILITY]->(v:Vulnerability)
          WHERE (v.type IN $vulnTypes OR v.vulnerability_type IN $vulnTypes OR v.name IN $vulnTypes)
            AND ${notMuted('v')} AND ${reportCountable('v')}
@@ -82,7 +84,7 @@ export async function GET(request: NextRequest) {
       `MATCH (ip:IP {project_id: $pid})-[:HAS_VULNERABILITY]->(v:Vulnerability)
        WHERE (v.type IN $vulnTypes OR v.vulnerability_type IN $vulnTypes OR v.name IN $vulnTypes)
          AND ${notMuted('v')} AND ${reportCountable('v')}
-       OPTIONAL MATCH (sd:Subdomain)-[:RESOLVES_TO]->(ip)
+       OPTIONAL MATCH (sd:Subdomain)-[dnsr:RESOLVES_TO]->(ip) WHERE ${currentDns('dnsr')}
        // Grouped on (ip, port, timestamp), not on v: in practice one
        // Vulnerability, but not by construction, and making v a grouping key
        // would split rows. Point at it when it is alone, at the IP otherwise.
@@ -109,7 +111,7 @@ export async function GET(request: NextRequest) {
       { pid: projectId, vulnTypes: NET_VULN_TYPES }
     )
 
-    const mapRow = (r: any) => {
+    const mapRow = (r: Neo4jRecord) => {
       const port = r.get('port') != null ? toNum(r.get('port')) : null
       const category = port != null ? PORT_CATEGORY[port] || null : null
       return {
@@ -142,8 +144,9 @@ export async function GET(request: NextRequest) {
     }))
 
     // Merge on (ip, port). Prefer port-row base; merge vuln tags.
-    const keyOf = (r: any) => `${r.ipAddress}|${r.port ?? ''}`
-    const merged = new Map<string, any>()
+    type Row = ReturnType<typeof mapRow>
+    const keyOf = (r: Row) => `${r.ipAddress}|${r.port ?? ''}`
+    const merged = new Map<string, Row>()
     const findingKeys = new Set<string>()
     for (const r of portRows) merged.set(keyOf(r), r)
     for (const { row: r, ipNodeId } of vulnRows) {

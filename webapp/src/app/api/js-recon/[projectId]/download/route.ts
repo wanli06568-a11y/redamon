@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { guardProject } from '@/lib/access'
+import { requireLevel, requirePermission } from '@/lib/authz/guards'
 import { createHash } from 'crypto'
 
 // Reuse the graph API's Neo4j driver
 import { getGraphSession } from '../../../graph/neo4j'
 import { notMuted } from '@/lib/graphMute'
-import { jsReconSecretFromRecord } from '@/lib/secrets/jsReconSecret'
+import { type JsReconSecretRow, jsReconSecretFromRecord } from '@/lib/secrets/jsReconSecret'
 import { internalError } from '@/lib/routeErrors'
 
 const PROJECT_ID_RE = /^[a-zA-Z0-9_-]+$/
@@ -17,6 +17,11 @@ function toNum(value: unknown): number | null {
   return typeof value === 'number' ? value : null
 }
 
+/** `@acme` for `@acme/ui`; null for an unscoped name. */
+function npmScopeOf(packageName: unknown): string | null {
+  return typeof packageName === 'string' && /^@[^/]+\//.test(packageName) ? packageName.split('/')[0] : null
+}
+
 // Simple in-memory cache (same pattern as graph route)
 interface CacheEntry {
   data: JsReconResponse
@@ -26,21 +31,28 @@ interface CacheEntry {
 const cache = new Map<string, CacheEntry>()
 const TTL = 10_000 // 10s
 
+/** One answer row: graph properties as stored, plus the id and stamp the ETag hashes. */
+interface JsReconRow {
+  nodeId: unknown
+  updatedAt: unknown
+  [field: string]: unknown
+}
+
 interface JsReconResponse {
   scan_metadata: { js_files_analyzed: number }
-  secrets: any[]
-  endpoints: any[]
-  dependencies: any[]
-  source_maps: any[]
-  dom_sinks: any[]
-  frameworks: any[]
-  dev_comments: any[]
-  emails: any[]
-  ip_addresses: any[]
-  dev_references: any[]
-  object_references: any[]
-  cloud_assets: any[]
-  external_domains: any[]
+  secrets: JsReconSecretRow[]
+  endpoints: JsReconRow[]
+  dependencies: JsReconRow[]
+  source_maps: JsReconRow[]
+  dom_sinks: JsReconRow[]
+  frameworks: JsReconRow[]
+  dev_comments: JsReconRow[]
+  emails: JsReconRow[]
+  ip_addresses: JsReconRow[]
+  dev_references: JsReconRow[]
+  object_references: JsReconRow[]
+  cloud_assets: JsReconRow[]
+  external_domains: JsReconRow[]
   summary: {
     total_secrets: number
     total_endpoints: number
@@ -49,8 +61,15 @@ interface JsReconResponse {
   }
 }
 
+/**
+ * Bump when the answer gains or changes fields. The browser revalidates its
+ * cached body by tag alone, so without it a body cached before the change gets
+ * a 304 and stays in use until the graph itself next changes.
+ */
+const RESPONSE_SHAPE = 3
+
 function generateEtag(data: JsReconResponse): string {
-  const raw = `${data.secrets.length}:${data.endpoints.length}:${data.dependencies.length}:${data.dom_sinks.length}:${data.frameworks.length}:${data.source_maps.length}:${data.dev_comments.length}:${data.emails.length}:${data.ip_addresses.length}:${data.dev_references.length}:${data.object_references.length}:${data.cloud_assets.length}:${data.external_domains.length}`
+  const raw = `shape${RESPONSE_SHAPE}:${data.secrets.length}:${data.endpoints.length}:${data.dependencies.length}:${data.dom_sinks.length}:${data.frameworks.length}:${data.source_maps.length}:${data.dev_comments.length}:${data.emails.length}:${data.ip_addresses.length}:${data.dev_references.length}:${data.object_references.length}:${data.cloud_assets.length}:${data.external_domains.length}`
   const hash = createHash('md5').update(raw)
   // A rescan recreates the nodes, usually with the same counts but new ids. A
   // count-only tag would 304 and leave the Node ID column pointing at deleted
@@ -73,8 +92,11 @@ interface RouteParams {
 
 export async function GET(request: NextRequest, { params }: RouteParams) {
   const { projectId } = await params
-  const __denied = await guardProject(projectId)
-  if (__denied) return __denied
+  const auth = await requirePermission(request, 'recon:read', { projectId })
+  if (auth instanceof NextResponse) return auth
+  // A raw output (the JS recon output): a read share needs Raw data & files (step 4.7).
+  const raw = requireLevel(auth, 'R*')
+  if (raw) return raw
   if (!PROJECT_ID_RE.test(projectId)) {
     return new NextResponse(null, { status: 400 })
   }
@@ -129,6 +151,11 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
              jf.line AS line,
              jf.user_source AS userSource,
              jf.vendor AS vendor,
+             jf.package_name AS packageName,
+             jf.package_scope AS packageScope,
+             jf.npm_exists AS npmExists,
+             jf.recommendation AS recommendation,
+             coalesce(jf.source_urls, [jf.source_url]) AS sourceUrls,
              jf.updated_at AS updatedAt
       `,
       { pid: projectId }
@@ -145,10 +172,16 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
              s.severity AS severity,
              s.sample AS redacted_value,
              s.matched_text AS matched_text,
+             coalesce(s.secret_value, s.matched_text) AS secret_value,
+             s.paired_secret AS paired_secret,
+             s.context AS context,
+             s.raw_context AS raw_context,
              s.key_type AS category,
              s.source_url AS source_url,
+             s.line_number AS line_number,
              s.confidence AS confidence,
              s.detection_method AS detection_method,
+             s.alternate_names AS alternate_names,
              s.validation_status AS validation_status,
              s.validation_info AS validation_info,
              s.public_client_key AS public_client_key,
@@ -179,17 +212,17 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
     )
 
     // Map findings by type
-    const dependencies: any[] = []
-    const source_maps: any[] = []
-    const dom_sinks: any[] = []
-    const frameworks: any[] = []
-    const dev_comments: any[] = []
-    const emails: any[] = []
-    const ip_addresses: any[] = []
-    const dev_references: any[] = []
-    const object_references: any[] = []
-    const cloud_assets: any[] = []
-    const external_domains: any[] = []
+    const dependencies: JsReconRow[] = []
+    const source_maps: JsReconRow[] = []
+    const dom_sinks: JsReconRow[] = []
+    const frameworks: JsReconRow[] = []
+    const dev_comments: JsReconRow[] = []
+    const emails: JsReconRow[] = []
+    const ip_addresses: JsReconRow[] = []
+    const dev_references: JsReconRow[] = []
+    const object_references: JsReconRow[] = []
+    const cloud_assets: JsReconRow[] = []
+    const external_domains: JsReconRow[] = []
     let jsFilesCount = 0
 
     for (const record of findingsResult.records) {
@@ -212,12 +245,24 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
         case 'js_file':
           jsFilesCount++
           break
-        case 'dependency_confusion':
+        case 'dependency_confusion': {
+          // A node written before source_urls carries only source_url, often
+          // empty; one written before package_name is named by its title.
+          // One written before package_scope / npm_exists gets its scope from
+          // the package name and npm_exists null: unknown, never "not on npm".
+          const urls = record.get('sourceUrls')
+          const packageName = record.get('packageName')
+          const npmExists = record.get('npmExists')
           dependencies.push({
             ...base,
-            package_name: base.title,
+            package_name: packageName ?? base.title,
+            scope: record.get('packageScope') ?? npmScopeOf(packageName),
+            npm_exists: typeof npmExists === 'boolean' ? npmExists : null,
+            recommendation: record.get('recommendation') ?? null,
+            source_urls: Array.isArray(urls) ? urls.filter((u: unknown) => typeof u === 'string' && u !== '') : [],
           })
           break
+        }
         case 'source_map_exposure':
         case 'source_map_reference':
           source_maps.push({
@@ -327,10 +372,10 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
     }
 
     // Map secrets
-    const secrets = secretsResult.records.map((r: any) => jsReconSecretFromRecord(k => r.get(k)))
+    const secrets = secretsResult.records.map(r => jsReconSecretFromRecord(k => r.get(k)))
 
     // Map endpoints
-    const endpoints = endpointsResult.records.map((r: any) => ({
+    const endpoints = endpointsResult.records.map(r => ({
       nodeId: r.get('nodeId') ?? null,
       method: r.get('method'),
       path: r.get('path'),
@@ -360,7 +405,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
       )
     }
 
-    const liveCount = secrets.filter((s: any) => s.validation?.status === 'validated').length
+    const liveCount = secrets.filter(s => s.validation?.status === 'validated').length
 
     const data: JsReconResponse = {
       scan_metadata: { js_files_analyzed: jsFilesCount },
@@ -404,10 +449,12 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
   }
 }
 
-export async function HEAD(_request: NextRequest, { params }: RouteParams) {
+export async function HEAD(request: NextRequest, { params }: RouteParams) {
   const { projectId } = await params
-  const __denied = await guardProject(projectId)
-  if (__denied) return __denied
+  const auth = await requirePermission(request, 'recon:read', { projectId })
+  if (auth instanceof NextResponse) return auth
+  const raw = requireLevel(auth, 'R*')
+  if (raw) return raw
   if (!PROJECT_ID_RE.test(projectId)) {
     return new NextResponse(null, { status: 400 })
   }

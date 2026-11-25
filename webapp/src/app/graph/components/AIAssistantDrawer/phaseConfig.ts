@@ -1,17 +1,23 @@
+import type { ReactNode } from 'react'
 import { Shield, Target, Zap } from 'lucide-react'
+import { LOOP_MODEL_LABEL, isLoopModel } from '@/lib/agentInTheLoop'
 
 /** Recursively extract plain text from React children (for copy-to-clipboard). */
-export function extractTextFromChildren(children: any): string {
+export function extractTextFromChildren(children: ReactNode): string {
   if (children == null) return ''
   if (typeof children === 'string') return children
   if (typeof children === 'number') return String(children)
   if (Array.isArray(children)) return children.map(extractTextFromChildren).join('')
-  if (children?.props?.children) return extractTextFromChildren(children.props.children)
+  const nested = typeof children === 'object' && 'props' in children
+    ? (children.props as { children?: ReactNode } | null)?.children
+    : undefined
+  if (nested) return extractTextFromChildren(nested)
   return ''
 }
 
 /** Format prefixed model names for display (e.g. "openrouter/meta-llama/llama-4" → "llama-4 (OR)") */
 export function formatModelDisplay(model: string): string {
+  if (isLoopModel(model)) return LOOP_MODEL_LABEL
   if (model.startsWith('openai_compat/')) {
     const parts = model.slice('openai_compat/'.length).split('/')
     return `${parts[parts.length - 1]} (OA-Compat)`

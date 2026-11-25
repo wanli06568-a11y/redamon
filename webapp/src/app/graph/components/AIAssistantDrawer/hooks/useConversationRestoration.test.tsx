@@ -316,4 +316,40 @@ describe('useConversationRestoration - failures the person is told about (G-10, 
     expect(deps.notifyError).toHaveBeenCalledWith('Could not reopen your last session: Failed to fetch conversations (P1001 · HTTP 500)')
     expect(deps.handleNewChat).toHaveBeenCalled()
   })
+
+  test('after a project switch a chosen conversation is remembered for the NEW project', async () => {
+    // The hook outlives the switch; a stale project id saved the conversation as the previous
+    // project's session, so coming back there opened a new chat instead of its own.
+    const { getProjectSession } = await import('../sessionMemory')
+    window.localStorage.clear()
+    const deps = makeDeps({ items: [] }, { ...conv, id: 'c2', messages: [] })
+    const hook = renderHook((props: { projectId: string }) => useConversationRestoration({ ...deps, projectId: props.projectId }),
+      { initialProps: { projectId: 'pA' } })
+    hook.rerender({ projectId: 'pB' })
+    await act(async () => { await hook.result.current.handleSelectConversation({ ...conv, id: 'c2' }) })
+    expect(getProjectSession('pB')).toBe('c2')
+    expect(getProjectSession('pA')).toBeNull()
+  })
+})
+
+describe('useConversationRestoration - download cards keep their project (4.9 review)', () => {
+  const fileReady = (data: any) => ({ id: `fr-${t}`, type: 'file_ready', data, createdAt: at() })
+  const files = (items: ChatItem[]) => items.filter(i => (i as any).type === 'file_download')
+
+  test('a card the agent saved with its project restores with it, so it can download', async () => {
+    const cap = { items: [] as ChatItem[] }
+    await restore([fileReady({
+      filepath: '/workspace/p1/notes/payload.exe', filename: 'payload.exe', source: 'msfvenom',
+      description: 'Generated payload: payload.exe', projectId: 'p1',
+    })], cap)
+    expect(files(cap.items)).toHaveLength(1)
+    expect((files(cap.items)[0] as any).projectId).toBe('p1')
+  })
+
+  test('a card from before (a /tmp file, no project) restores without one', async () => {
+    const cap = { items: [] as ChatItem[] }
+    await restore([fileReady({ filepath: '/tmp/payload.exe', filename: 'payload.exe', source: 'msfvenom', description: 'd' })], cap)
+    expect(files(cap.items)).toHaveLength(1)
+    expect((files(cap.items)[0] as any).projectId).toBeUndefined()
+  })
 })

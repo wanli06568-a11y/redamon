@@ -2,19 +2,23 @@
 Docker container lifecycle management for recon processes
 """
 import asyncio
+import collections.abc
 import functools
+import inspect
+import ipaddress
 import json
 import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import aclosing
 import os
 import re
 import shutil
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import AsyncGenerator, Optional
+from typing import AsyncGenerator, Iterable, Optional
 
 import docker
 from docker.errors import NotFound, APIError
@@ -22,6 +26,7 @@ from docker.errors import NotFound, APIError
 import resource_governor as rg
 from admission_ledger import ReservationLedger, AdmissionError
 from ip_denylist import classify_host
+from sandbox_contract import GUEST_SYSCTLS, RESERVATION_PREFIX, SUBNET_POOL
 
 # The TruffleHog source registry lives with the scanner and is mounted in
 # (compose: ./scanners/trufflehog_scan:/app/trufflehog_scan). Imported through a
@@ -52,6 +57,12 @@ logger = logging.getLogger(__name__)
 ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;]*m|\033\[[0-9;]*m')
 
 
+def _discard(container, *, force: bool = False) -> None:
+    """Remove a scan container together with its anonymous volumes. The recon image declares
+    VOLUME /data and /var/run/docker.sock, so a plain remove left two volumes behind per run."""
+    container.remove(force=force, v=True)
+
+
 def _env_unset_if_blank(name: str, default: str) -> str:
     """os.environ.get where a BLANK value counts as unset.
 
@@ -70,6 +81,36 @@ def _shodan_base_overrides() -> dict:
     real deployment's recon environment is unchanged."""
     return {k: os.environ[k] for k in ("SHODAN_API_BASE", "SHODAN_INTERNETDB_BASE")
             if (os.environ.get(k) or "").strip()}
+
+
+def _secret_hmac_env() -> dict:
+    """The key a recon container HMACs a secret seen in a URL with; forwarded
+    only when set, so an unset key leaves no value_hmac rather than a fixed one."""
+    key = (os.environ.get("REDAMON_SECRET_HMAC_KEY") or "").strip()
+    return {"REDAMON_SECRET_HMAC_KEY": key} if key else {}
+
+
+def scanner_key() -> str:
+    """SCANNER_API_KEY, or "" while it is unset or still the compose default."""
+    key = os.environ.get("SCANNER_API_KEY", "")
+    return key if key and key != "changeme" else ""
+
+
+#: The urlscan lab's hooks: a fake urlscan (it receives the project's urlscan key)
+#: and an extra CDN edge prefix.
+URLSCAN_LAB_HOOKS = ("URLSCAN_API_BASE", "REDAMON_LAB_CDN_PREFIXES")
+
+
+def _urlscan_lab_overrides(project_id: str) -> dict:
+    """The urlscan lab hooks, forwarded only into the scans of the projects named in
+    REDAMON_LAB_PROJECT_IDS. Empty or unset reaches nobody: every other scan this
+    orchestrator starts while the lab runs (another user's, a scheduled one) keeps
+    the real urlscan and the real CDN list, and its key never reaches the fake."""
+    listed = {p.strip() for p in (os.environ.get("REDAMON_LAB_PROJECT_IDS") or "").split(",")
+              if p.strip()}
+    if not project_id or str(project_id).strip() not in listed:
+        return {}
+    return {k: os.environ[k] for k in URLSCAN_LAB_HOOKS if (os.environ.get(k) or "").strip()}
 
 
 #: The memory-governor knobs graph_db/resource_governor.py reads inside the recon
@@ -203,9 +244,23 @@ def run_labels(project_id: str, run_id: str, kind: str) -> dict:
     """The labels a recon or partial-recon container is spawned with."""
     return {RUN_PROJECT_LABEL: project_id, RUN_KIND_LABEL: kind, RUN_ID_LABEL: run_id}
 
-# Tool-name phase patterns, for a log with no pipeline header yet (partial recon,
-# or a container from before the headers). Order matters - more specific patterns
-# should come first within each phase.
+
+# JS Recon's TruffleHog stage dirs (recon/helpers/js_recon/trufflehog_bridge.py
+# `stage_files`): js_recon_th_<run id>_<8 hex> under the shared /tmp/redamon,
+# copies of a target's JavaScript. The run id is the RECON_RUN_ID /
+# PARTIAL_RECON_RUN_ID this orchestrator handed the run, made path-safe. A
+# name without the suffix reads as a run id of its own, which no live run has.
+JS_TRUFFLEHOG_STAGE_ROOT = "/tmp/redamon"
+JS_TRUFFLEHOG_STAGE_RE = re.compile(r"^js_recon_th_(.+?)(?:_[0-9a-f]{8})?$")
+
+
+def _stage_safe_run_id(run_id: str) -> str:
+    """The run id as trufflehog_bridge.run_id() writes it into a dir name."""
+    return re.sub(r"[^A-Za-z0-9_-]", "_", str(run_id))[:64]
+
+# Tool-name phase patterns, for a log with no pipeline header yet (a container
+# from before the headers). Order matters - more specific patterns should come
+# first within each phase.
 PHASE_PATTERNS = [
     (r"\[Phase 1\]|\[PHASE 1\]|Phase 1:|domain.*discovery|Domain Reconnaissance", "Domain Discovery", 1),
     (r"\[Phase 2\]|\[PHASE 2\]|Phase 2:|NAABU PORT SCANNER|port.*scan", "Port Scanning", 2),
@@ -243,8 +298,22 @@ PIPELINE_HEADER_PHASES = [
 _PIPELINE_HEADERS = [(re.compile(p), name, n) for p, name, n in PIPELINE_HEADER_PHASES]
 _TOOL_PHASES = [(re.compile(p, re.IGNORECASE), name, n) for p, name, n in PHASE_PATTERNS]
 
+# A partial run is one tool, so its log is one phase, named after the tool. The
+# tool-name patterns above would name it from whatever a line mentions: an Httpx
+# run read "Vulnerability Scanning" once one line held "nuclei" or "vuln…scan".
+PARTIAL_RECON_PHASE_NUMBER = 1
+
 # A status poll with no log stream attached reads new log lines at most this often.
 PHASE_POLL_INTERVAL_S = 10.0
+
+# How far a log stream's reader may run ahead of its SSE client before it waits.
+LOG_STREAM_BUFFER_LINES = 1000
+# A log stream with no new line for this long asks Docker whether its container
+# still runs, so a stream whose container is gone ends.
+LOG_STREAM_IDLE_CHECK_S = 1.0
+# The reader's own liveness check, throttled: one reload() per line was a daemon
+# round-trip per line, and a 100k-line scan flooded Docker (the parallel-scan freeze).
+LOG_STREAM_LIVENESS_S = 30.0
 
 
 class PhaseTracker:
@@ -304,6 +373,16 @@ def _stamp_datetime(stamp: str) -> Optional[datetime]:
         return datetime.fromisoformat(key[:26] + "+00:00")
     except ValueError:
         return None
+
+
+def _split_docker_stamp(line: str) -> tuple[Optional[datetime], str]:
+    """A `timestamps=True` Docker log line as (time, text), or (None, line) when
+    it carries no stamp. A blank print() arrives as the stamp alone once its
+    trailing space is stripped, so the text can be empty: callers skip it
+    rather than show the stamp as the line."""
+    stamp, _, text = line.partition(" ")
+    at = _stamp_datetime(stamp)
+    return (at, text) if at is not None else (None, line)
 
 
 class _PhaseCursor:
@@ -387,6 +466,33 @@ def _env_size(name: str, default: str) -> str:
     return raw if raw else default
 
 
+def _with_sandbox_pool(blocked_ips: str) -> str:
+    """The capture proxy's always-on denylist with the per-user Kali sandbox pool
+    appended (TD-24). The proxy joins every sandbox network, so without the pool
+    one person's sandbox could have it carry a request to another's. Operator
+    entries are kept as given and in order; the pool is never added twice."""
+    entries = [e.strip() for e in (blocked_ips or "").split(",") if e.strip()]
+    pool = ipaddress.ip_network(SUBNET_POOL)
+    for entry in entries:
+        try:
+            if ipaddress.ip_network(entry, strict=False) == pool:
+                return ",".join(entries)
+        except ValueError:
+            continue
+    return ",".join(entries + [SUBNET_POOL])
+
+
+def _positive_int(value) -> Optional[int]:
+    """`value` as a positive int, or None when absent, blank, malformed or not positive."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
 def _stop_grace_s() -> float:
     """How long a stopped recon or partial-recon run may drain before SIGKILL.
 
@@ -402,6 +508,10 @@ def _stop_grace_s() -> float:
         value = 45.0
     return value if value > 0 else 45.0
 
+
+# Docker container states in which a scan process still exists (or is about to
+# run again), so its container must not be removed to make room for a new one.
+_LIVE_CONTAINER_STATUSES = frozenset({"running", "paused", "restarting"})
 
 # A run in any of these is live: its container exists and may still write the
 # graph, so it keeps its reservation and blocks a conflicting start. STOPPING is
@@ -462,6 +572,10 @@ class ContainerManager:
         # Set by api.py after construction: the on-demand Ollama judge manager
         # (Step 1). The AI attack lifecycle ref-counts a judge lease through it.
         self.local_llm_manager = None
+        # Set by api.py to the sandbox manager's attach_capture_proxy_everywhere:
+        # a proxy this class (re)starts is a new container, on no per-user Kali
+        # sandbox network yet. May return an awaitable.
+        self.on_capture_proxy_started = lambda: None
         # Set by api.py after construction: the AUTO-DETECTED host path of graph_db
         # (from the orchestrator's own /app/graph_db mount). Empty means it could
         # not be detected -- see _graph_db_mount for what happens then.
@@ -610,20 +724,46 @@ class ContainerManager:
         return f"partial_recon:{tool_id}" if tool_id else "partial_recon"
 
     async def _admit_scan(self, kind: str, project_id: str, run_id: Optional[str] = None,
-                          user_id: Optional[str] = None) -> str:
+                          user_id: Optional[str] = None, max_per_user: Optional[int] = None) -> str:
         """Reserve RAM for a scan of `kind`; raise AdmissionError if it doesn't fit.
         Returns the reservation key (release via reconcile / release_nowait).
-        `user_id` (D3) subjects the scan to the per-user concurrent-scan ceiling."""
+        `user_id` (D3) subjects the scan to the per-user concurrent-scan ceiling: the
+        start's ACTOR (step 5.5, D-14), never its tenant, so a collaborator's scans on
+        another person's project count against the collaborator. `max_per_user` is that
+        actor's maxConcurrentScans quota (step 6.8), when the webapp sent one."""
         key = self._scan_key(kind, project_id, run_id)
         envelope = self.ledger.envelope_for(kind)
-        result = await self.ledger.try_admit(key, envelope, user_id=user_id)
+        result = await self.ledger.try_admit(key, envelope, user_id=user_id, max_per_user=max_per_user)
         if not result.admitted:
-            logger.info(f"[governor] admission denied for {key}: {result.limit_type} - {result.detail}")
+            logger.info(f"[governor] admission denied for {key} for {user_id or '-'}: "
+                        f"{result.limit_type} - {result.detail}")
             raise AdmissionError(result)
-        logger.info(f"[governor] admitted {key} (envelope {envelope // (1024**2)} MB, "
+        logger.info(f"[governor] admitted {key} for {user_id or '-'} (envelope {envelope // (1024**2)} MB, "
                     f"committed {self.ledger.committed_bytes() // (1024**2)} MB / "
                     f"pool {self.ledger.scan_pool() // (1024**2)} MB)")
         return key
+
+    def extra_reservation_keys(self) -> Iterable[str]:
+        """Reservation keys owned outside this class (per-user Kali sandboxes): the
+        sandbox manager answers for them, so the 30 s reaper never frees a live one.
+        The orchestrator replaces this on the instance with the sandbox manager's
+        reservation_keys once that manager runs; until then no one holds such a key."""
+        return set()
+
+    def _sandbox_reservation_keys(self) -> set:
+        """The hook's answer, cut to sandbox keys: it vouches for sandboxes only,
+        so a scan key in it never keeps a finished scan's bytes. An answer that is
+        not a collection of keys raises (the caller then keeps every sandbox key):
+        a bare string would be read as its characters, an async hook as a
+        coroutine that keeps nothing."""
+        answer = self.extra_reservation_keys()
+        if inspect.isawaitable(answer):
+            if inspect.iscoroutine(answer):
+                answer.close()
+            raise TypeError("the reservation hook must be synchronous")
+        if isinstance(answer, (str, bytes)) or not isinstance(answer, collections.abc.Iterable):
+            raise TypeError("the reservation hook must return a collection of keys")
+        return {k for k in answer if isinstance(k, str) and k.startswith(RESERVATION_PREFIX)}
 
     def _active_scan_keys(self) -> set:
         """All reservation keys whose scan is genuinely still RUNNING/STARTING.
@@ -669,6 +809,14 @@ class ContainerManager:
         # until the sandbox is stopped/reaped, or the reaper would free live bytes.
         for job_id in self.codefix_sandboxes:
             keys.add(self._scan_key("codefix", job_id))
+        try:
+            keys |= self._sandbox_reservation_keys()
+        except Exception as e:  # noqa: BLE001
+            # Keep every sandbox reservation the hook could not vouch for (over-count,
+            # never under-count) and still let the reaper free finished scans' bytes.
+            logger.warning(f"[governor] extra reservation keys unavailable, keeping every "
+                           f"sandbox reservation this pass: {type(e).__name__}")
+            keys |= self.ledger.sandbox_keys()
         return keys
 
     def active_scan_projects(self) -> set:
@@ -838,16 +986,21 @@ class ContainerManager:
             return 512
 
     def _scanner_env(self) -> dict:
-        """S3/E6: give scan spawns the SCOPED scanner token instead of the master
+        """S3/E6: give scan spawns the SCOPED scanner token, never the master
         INTERNAL_API_KEY, so a compromised scanner cannot mint an admin, harvest
-        LLM-provider keys, or reach the control plane. Falls back to the master
-        key ONLY when SCANNER_API_KEY is unset/placeholder (pre-secret installs),
-        so an operator who runs `up` before `update` is never hard-broken; the
-        scope closes automatically once redamon.sh generates the key."""
-        scanner = os.environ.get("SCANNER_API_KEY", "")
-        if scanner and scanner != "changeme":
-            return {"SCANNER_API_KEY": scanner}
-        return {"INTERNAL_API_KEY": os.environ.get("INTERNAL_API_KEY", "")}
+        LLM-provider keys, or reach the control plane. Without a configured
+        scanner key they get no key at all (NF-16): the API refuses the starts
+        whose container calls back first (`scanner_key_missing`), so this only
+        keeps any other caller from handing out the master key."""
+        key = scanner_key()
+        return {"SCANNER_API_KEY": key} if key else {}
+
+    @staticmethod
+    def _job_env(job_credential: Optional[str]) -> dict:
+        """The scan's job credential (step 1.16): its calls back to the webapp and
+        the agent send it as X-Redamon-Job, and the scanner key opens nothing
+        there without it."""
+        return {"REDAMON_JOB_CREDENTIAL": job_credential} if job_credential else {}
 
     # The dirty-analyzer knobs an operator may pin in .env. They are read from
     # os.environ by BOTH spawn implementations (this module for the SDK path,
@@ -1047,6 +1200,12 @@ class ContainerManager:
                     if container.status == "paused":
                         state.status = ReconStatus.PAUSED
                     elif container.status == "running":
+                        # The container is the truth while it lives: a resume,
+                        # or a failed Pause call, may have left another status.
+                        if state.status != ReconStatus.RUNNING:
+                            state.status = ReconStatus.RUNNING
+                            state.error = None
+                            state.completed_at = None
                         self._poll_phase_cursor(project_id, container)
                     elif container.status != "running":
                         # Container stopped - check exit code
@@ -1060,8 +1219,9 @@ class ContainerManager:
                             state.completed_at = datetime.now(timezone.utc)
 
                         # Auto-cleanup: remove finished container
+                        self._remove_trufflehog_stages(self._run_id_of(container))
                         try:
-                            container.remove()
+                            _discard(container)
                             logger.info(f"Auto-removed finished container for project {project_id}")
                         except Exception as e:
                             logger.warning(f"Failed to auto-remove container: {e}")
@@ -1072,10 +1232,12 @@ class ContainerManager:
                         state.status = ReconStatus.ERROR
                         state.error = "Container not found"
                 except APIError as e:
-                    logger.warning(f"Docker API error checking recon container for {project_id}: {e}")
-                    if state.status not in (ReconStatus.COMPLETED, ReconStatus.ERROR):
-                        state.status = ReconStatus.ERROR
-                        state.error = f"Docker API error: {e}"
+                    # A daemon 5xx says nothing about the scan. Failing it here
+                    # recorded a live run as failed, refused its Stop and let the
+                    # next start remove it, so the last status stands until
+                    # Docker answers again (NotFound is the real "gone").
+                    logger.warning(f"Docker API error checking recon container for {project_id}, "
+                                   f"keeping status {state.status.value}: {e}")
 
             return state
 
@@ -1097,6 +1259,23 @@ class ContainerManager:
             status=ReconStatus.IDLE,
         )
 
+    def _leftover_recon_container(self, project_id: str, container_name: str):
+        """The finished container still holding this project's recon name, for
+        the start to remove, or None. Blocking: call through _run_blocking.
+
+        Raises ValueError while that container is live, whatever the in-memory
+        state says: a stale `error` (or a lost entry) must never let a start
+        force-remove a running scan. An APIError propagates for the same reason:
+        a start that cannot tell whether the old run lives removes nothing.
+        """
+        try:
+            container = self.client.containers.get(container_name)
+        except NotFound:
+            return None
+        if container.status in _LIVE_CONTAINER_STATUSES:
+            raise ValueError(f"Recon already active for project {project_id}")
+        return container
+
     async def start_recon(
         self,
         project_id: str,
@@ -1105,6 +1284,9 @@ class ContainerManager:
         recon_path: str,
         custom_templates_path: str = "",
         scan_mode: Optional[str] = None,
+        job_credential: Optional[str] = None,
+        actor_user_id: Optional[str] = None,
+        actor_max_concurrent: Optional[int] = None,
     ) -> ReconState:
         """Start a recon container for a project.
 
@@ -1125,8 +1307,13 @@ class ContainerManager:
         if self._count_active_partial_recons(project_id) > 0:
             raise ValueError(f"Partial recon(s) running for project {project_id}. Stop them first.")
 
+        container_name = self._get_container_name(project_id)
+        leftover = await self._run_blocking(
+            self._leftover_recon_container, project_id, container_name)
+
         # Memory admission (Part 1): reserve this scan's RAM envelope or reject.
-        await self._admit_scan("full_recon", project_id, user_id=user_id)
+        actor = actor_user_id or user_id
+        await self._admit_scan("full_recon", project_id, user_id=actor, max_per_user=actor_max_concurrent)
 
         # Lazy-on-scan OSV DB + incident-intel refresh for the L2 supply-chain
         # module (GROUP 5.5). Fired in the BACKGROUND so a >24h-old feed's delta
@@ -1140,20 +1327,20 @@ class ContainerManager:
         # transaction with it so the /traffic UI can group "this scan's traffic".
         recon_run_id = str(uuid.uuid4())
 
-        # Clean up any existing container
-        container_name = self._get_container_name(project_id)
-        try:
-            old_container = self.client.containers.get(container_name)
-            old_container.remove(force=True)
-            logger.info(f"Removed old container {container_name}")
-        except NotFound:
-            pass
+        # By id, not by name: the name may already belong to a newer container.
+        if leftover is not None:
+            try:
+                _discard(leftover, force=True)
+                logger.info(f"Removed old container {container_name}")
+            except NotFound:
+                pass
 
         # Create new state
         state = ReconState(
             project_id=project_id,
             status=ReconStatus.STARTING,
             started_at=datetime.now(timezone.utc),
+            actor_user_id=actor,
         )
         self.running_states[project_id] = state
         # The previous run's log position means nothing for this container.
@@ -1171,6 +1358,8 @@ class ContainerManager:
                     rm=True,
                 )
 
+            capture_env = await self._run_blocking(self._capture_recon_env)
+
             # Start container with environment variables
             container = self.client.containers.run(
                 self.recon_image,
@@ -1187,10 +1376,6 @@ class ContainerManager:
                     "PROJECT_ID": project_id,
                     "USER_ID": user_id,
                     "WEBAPP_API_URL": webapp_api_url,
-                    # V3: operator-approved extra tool images (empty = strict
-                    # shipped-only allowlist). Server-controlled; forwarded to the
-                    # recon pipeline so air-gapped/private-registry deployments work.
-                    "RECON_EXTRA_ALLOWED_IMAGES": os.environ.get("RECON_EXTRA_ALLOWED_IMAGES", ""),
                     # Operator off switch for the recon circuit breakers; only
                     # the exact value "off" disables them (compose defaults "on").
                     "RECON_CIRCUIT_BREAKERS": os.environ.get("RECON_CIRCUIT_BREAKERS", "on"),
@@ -1198,6 +1383,8 @@ class ContainerManager:
                     # the grace this orchestrator waits before its SIGKILL.
                     "RECON_STOP_GRACE_S": str(RECON_STOP_GRACE_S),
                     **_shodan_base_overrides(),
+                    **_urlscan_lab_overrides(project_id),
+                    **_secret_hmac_env(),
                     **_governor_overrides(),
                     "RECON_RUN_ID": recon_run_id,
                     # Scan Timeline telemetry only (see start_recon docstring).
@@ -1213,6 +1400,7 @@ class ContainerManager:
                     "NEO4J_USER": os.environ.get("NEO4J_USER", "neo4j"),
                     "NEO4J_PASSWORD": os.environ.get("NEO4J_PASSWORD", ""),
                     **self._scanner_env(),  # S3/E6: scoped scanner token
+                    **self._job_env(job_credential),
                     # Agent API for AI hooks (FFuf AI extensions, etc.)
                     "AGENT_API_URL": os.environ.get("AGENT_API_URL", "http://localhost:8090"),
                     # The recon CLI (docker run/pull/info) honors DOCKER_HOST, so
@@ -1230,6 +1418,7 @@ class ContainerManager:
                     # OAST providers). Sourced from the DB by api.py's
                     # capture-config reconciler; empty = shipped defaults.
                     "CAPTURE_IOC_IGNORE_SUFFIXES": getattr(self, "sca_intel_ignore_suffixes", "") or "",
+                    **capture_env,
                     # Operator overrides for the dirty analyzer L2 spawns itself.
                     **self._analyzer_env(),
                 },
@@ -1255,8 +1444,8 @@ class ContainerManager:
                     # Mount /tmp for Docker-in-Docker temp files (avoids spaces in paths)
                     "/tmp/redamon": {"bind": "/tmp/redamon", "mode": "rw"},
                     # JS Recon shared volumes with webapp
-                    "redamon_js_recon_uploads": {"bind": "/data/js-recon-uploads", "mode": "ro"},
-                    "redamon_js_recon_custom": {"bind": "/data/js-recon-custom", "mode": "ro"},
+                    self._compose_object("js_recon_uploads"): {"bind": "/data/js-recon-uploads", "mode": "ro"},
+                    self._compose_object("js_recon_custom"): {"bind": "/data/js-recon-custom", "mode": "ro"},
                     # Official nuclei-templates volume (read-only) for the AI tag
                     # selector to read TEMPLATES-STATS.json. Populated by
                     # ensure_templates_volume() before any nuclei pass.
@@ -1356,7 +1545,7 @@ class ContainerManager:
         # Best-effort: a leftover container with this name blocks the run.
         try:
             old = self.client.containers.get(name)
-            old.remove(force=True)
+            _discard(old, force=True)
         except NotFound:
             pass
         except APIError as e:
@@ -1442,7 +1631,7 @@ class ContainerManager:
         if entry:
             try:
                 container = self.client.containers.get(entry["container_id"])
-                container.remove(force=True)
+                _discard(container, force=True)
                 logger.info(f"[codefix] removed sandbox for job {job_id}")
             except NotFound:
                 pass
@@ -1496,11 +1685,69 @@ class ContainerManager:
             filters={"label": [f"{BROKER_OWNED_LABEL}=1", f"{RUN_ID_LABEL}={run_id}"]},
         )
 
-    def _remove_run_tools_sync(self, run_id: Optional[str]) -> int:
-        """Kill and remove every tool container of one run. Blocking: call
-        through _run_blocking. Returns how many were removed."""
+    @staticmethod
+    def _trufflehog_stage_run(name: str) -> Optional[str]:
+        m = JS_TRUFFLEHOG_STAGE_RE.match(name)
+        return m.group(1) if m else None
+
+    def _remove_trufflehog_stages(self, run_id: Optional[str], root: Optional[str] = None) -> int:
+        """Delete one run's JS Recon TruffleHog stage dirs: copies of a target's
+        JavaScript the recon container could not remove itself (killed at the
+        stop grace, crashed). Returns how many were removed."""
         if not run_id:
             return 0
+        wanted = _stage_safe_run_id(run_id)
+        removed = 0
+        try:
+            entries = list(os.scandir(root or JS_TRUFFLEHOG_STAGE_ROOT))
+        except OSError:
+            return 0
+        for entry in entries:
+            if self._trufflehog_stage_run(entry.name) == wanted and entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path, ignore_errors=True)
+                removed += 1
+        if removed:
+            logger.info(f"Removed {removed} JS Recon TruffleHog stage dir(s) of run {run_id}")
+        return removed
+
+    def sweep_trufflehog_stages(self, root: Optional[str] = None) -> int:
+        """At startup: delete the stage dirs whose run has no live recon or
+        partial-recon container. A scan outlives an orchestrator restart but
+        the new process does not adopt it, so liveness comes from the daemon's
+        container list, not the state dicts: a run whose container is neither
+        exited nor dead keeps its dir. When the containers cannot be listed
+        nothing is deleted."""
+        try:
+            live = set()
+            for prefix in ("redamon-recon-", "redamon-partial-recon-"):
+                for container in self.client.containers.list(all=True, filters={"name": prefix}):
+                    if container.status in ("exited", "dead"):
+                        continue
+                    run_id = self._run_id_of(container)
+                    if run_id:
+                        live.add(_stage_safe_run_id(run_id))
+            entries = list(os.scandir(root or JS_TRUFFLEHOG_STAGE_ROOT))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"JS Recon TruffleHog stage sweep skipped: {e}")
+            return 0
+        removed = 0
+        for entry in entries:
+            run = self._trufflehog_stage_run(entry.name)
+            if run is None or run in live or not entry.is_dir(follow_symlinks=False):
+                continue
+            shutil.rmtree(entry.path, ignore_errors=True)
+            removed += 1
+        if removed:
+            logger.info(f"Startup sweep removed {removed} orphaned JS Recon TruffleHog stage dir(s)")
+        return removed
+
+    def _remove_run_tools_sync(self, run_id: Optional[str]) -> int:
+        """Kill and remove every tool container of one run, and the run's JS
+        Recon TruffleHog stage dirs. Blocking: call through _run_blocking.
+        Returns how many containers were removed."""
+        if not run_id:
+            return 0
+        self._remove_trufflehog_stages(run_id)
         removed = 0
         try:
             containers = self._run_tool_containers(run_id)
@@ -1512,7 +1759,7 @@ class ContainerManager:
                 # A frozen process cannot take the kill a forced remove sends.
                 if container.status == "paused":
                     container.unpause()
-                container.remove(force=True)
+                _discard(container, force=True)
                 removed += 1
                 logger.info(f"Removed tool container {container.name} of run {run_id}")
             except NotFound:
@@ -1765,10 +2012,22 @@ class ContainerManager:
     # =======================================================================
     CAPTURE_PROXY_NAME = "redamon-capture-proxy"
     TRAFFIC_INGEST_NAME = "redamon-traffic-ingest"
-    # Compose network names: `redamon` is explicitly named "redamon-network";
-    # `pentest-net` has no explicit name so Compose derives "redamon_pentest-net".
-    _CAPTURE_PROXY_NETWORK = "redamon_pentest-net"
+    # `redamon` is explicitly named "redamon-network"; `pentest-net` has no
+    # explicit name, so compose names it "<project>_pentest-net" after the stack's
+    # compose project (api.py sets compose_project from the orchestrator's own
+    # labels). A clone under another project name has no "redamon_pentest-net", or
+    # worse, another stack's. The js_recon volumes are named the same way.
+    _PENTEST_NETWORK_KEY = "pentest-net"
+    _DEFAULT_COMPOSE_PROJECT = "redamon"
     _CAPTURE_INGEST_NETWORK = "redamon-network"
+    compose_project: Optional[str] = None
+
+    def _compose_object(self, key: str) -> str:
+        """The name compose gives a network or volume of this stack declared with no `name:`."""
+        return f"{self.compose_project or self._DEFAULT_COMPOSE_PROJECT}_{key}"
+
+    def _capture_proxy_network(self) -> str:
+        return self._compose_object(self._PENTEST_NETWORK_KEY)
 
     def _capture_image(self) -> str:
         return os.environ.get("CAPTURE_PROXY_IMAGE", "redamon-capture-proxy:latest")
@@ -1779,9 +2038,61 @@ class ContainerManager:
         except (TypeError, ValueError):
             return 8888
 
+    def _capture_published_port(self) -> Optional[int]:
+        """The host port Docker publishes the capture proxy on, or None.
+        Blocking. A compose-started proxy publishes CAPTURE_PROXY_PORT in front
+        of mitmdump's fixed 8888, so the host side is the one recon dials."""
+        try:
+            attrs = self.client.containers.get(self.CAPTURE_PROXY_NAME).attrs
+        except Exception:  # noqa: BLE001 - absent, or Docker cannot say
+            return None
+        bindings = (attrs.get("HostConfig") or {}).get("PortBindings") if isinstance(attrs, dict) else None
+        if not isinstance(bindings, dict):
+            return None
+        for published in bindings.values():
+            for binding in published or []:
+                port = _positive_int(binding.get("HostPort")) if isinstance(binding, dict) else None
+                if port:
+                    return port
+        return None
+
+    def _capture_effective_port(self) -> int:
+        """The port the capture proxy answers on: Docker's own record (it
+        outlives an orchestrator restart), else the last start's, else compose's.
+        Blocking."""
+        return (self._capture_published_port()
+                or _positive_int(getattr(self, "_capture_started_port", None))
+                or self._capture_port())
+
+    @staticmethod
+    def _capture_config_max_body_kb() -> Optional[int]:
+        """The operator's body cap from the capture config api.py's reconciler
+        writes from the DB. Read at each spawn: a cap change restarts no proxy."""
+        path = os.environ.get("CAPTURE_CONFIG_FILE", "/spool/.capture-config.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                body = json.load(f).get("body") or {}
+            return _positive_int(body.get("max_body_kb"))
+        except Exception:  # noqa: BLE001 - absent or malformed: the compose value
+            return None
+
+    def _capture_recon_env(self) -> dict:
+        """CAPTURE_PROXY_PORT and CAPTURE_PROXY_MAX_BODY_KB for a recon container.
+
+        Recon reads both from its environment (helpers/proxy_routing.py,
+        helpers/traffic_capture.py) and dials the proxy's loopback publish from
+        the host network, so without them a proxy on any port but 8888 looked
+        unreachable and the scan ran uncaptured. Blocking; never raises.
+        """
+        max_body_kb = (self._capture_config_max_body_kb()
+                       or _positive_int(os.environ.get("CAPTURE_PROXY_MAX_BODY_KB"))
+                       or 64)
+        return {"CAPTURE_PROXY_PORT": str(self._capture_effective_port()),
+                "CAPTURE_PROXY_MAX_BODY_KB": str(max_body_kb)}
+
     def _remove_container_if_exists(self, name: str) -> None:
         try:
-            self.client.containers.get(name).remove(force=True)
+            _discard(self.client.containers.get(name), force=True)
         except NotFound:
             pass
         except APIError as e:
@@ -1841,7 +2152,7 @@ class ContainerManager:
         image = self._capture_image()  # trusted env only, never from `config`
         port = int(config.get("port") or self._capture_port())
         redact = self._bool_env(config.get("redactSecrets"), os.environ.get("CAPTURE_PROXY_REDACT_SECRETS", "true"))
-        blocked_ips = config.get("blockedIps") or os.environ.get("CAPTURE_BLOCKED_IPS", "")
+        blocked_ips = _with_sandbox_pool(config.get("blockedIps") or os.environ.get("CAPTURE_BLOCKED_IPS", ""))
         # NOTE: the egress-guard toggles + body-storage policy are NO LONGER injected
         # as proxy env. They are the DB single-source-of-truth (Global Settings >
         # TrafficMind), materialised to the shared /spool/.capture-config.json by
@@ -1866,10 +2177,16 @@ class ContainerManager:
             name=self.CAPTURE_PROXY_NAME,
             detach=True,
             command=["mitmdump", "--quiet", "--set", "confdir=/ca",
-                     "--set", "connection_strategy=lazy",  # so the IP pin applies (§20.5)
+                     # lazy: nothing is dialed for a request the guard refuses; the
+                     # IP pin itself is set in server_connect on every dial (§20.5).
+                     "--set", "connection_strategy=lazy",
                      "--set", "stream_large_bodies=5m",
+                     # The egress guard runs on HTTP requests only: after a CONNECT, a
+                     # stream that is not HTTP would be relayed raw to any address, a
+                     # per-user Kali sandbox's included (the proxy is on every one).
+                     "--set", "rawtcp=false",
                      "--listen-port", str(port), "-s", "/app/capture_addon.py"],
-            network=self._CAPTURE_PROXY_NETWORK,
+            network=self._capture_proxy_network(),
             # Loopback publish so host-net recon containers reach 127.0.0.1:<port>.
             ports={f"{port}/tcp": ("127.0.0.1", port)},
             environment={
@@ -1888,7 +2205,12 @@ class ContainerManager:
             pids_limit=256,
             restart_policy={"Name": "unless-stopped"},
             labels={"redamon.capture": "proxy"},
+            # It joins every per-user Kali sandbox network: no forwarding between
+            # them (TD-23). The sandbox manager attaches no proxy without it.
+            sysctls=dict(GUEST_SYSCTLS),
         )
+        self._capture_started_port = port
+        await self._capture_proxy_started()
 
         # --- Ingest: redamon-network, scoped INSERT-only role + verify keys ---
         self.client.containers.run(
@@ -1932,13 +2254,28 @@ class ContainerManager:
         logger.info(f"[capture] started proxy + ingest (port {port})")
         return await self.capture_proxy_status()
 
+    async def _capture_proxy_started(self) -> None:
+        """Hand a freshly started proxy to the sandbox manager, which attaches it to
+        every live per-user sandbox network (TD-25). Never fails the capture
+        toggle: the sandbox idle check attaches it within a minute anyway."""
+        hook = getattr(self, "on_capture_proxy_started", None)
+        if hook is None:
+            return
+        try:
+            result = hook()
+            if inspect.isawaitable(result):
+                await result
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[capture] attaching the proxy to the Kali sandbox networks failed: "
+                           f"{type(e).__name__}; the sandbox idle check retries")
+
     async def stop_capture_proxy(self) -> dict:
         """Stop + remove the capture proxy and ingest (toggle off)."""
         for name in (self.CAPTURE_PROXY_NAME, self.TRAFFIC_INGEST_NAME):
             try:
                 c = self.client.containers.get(name)
                 c.stop(timeout=10)
-                c.remove()
+                _discard(c)
             except NotFound:
                 pass
             except Exception as e:
@@ -1962,7 +2299,7 @@ class ContainerManager:
             "proxy": proxy,
             "ingest": ingest,
             "running": proxy == "running" and ingest == "running",
-            "port": self._capture_port(),
+            "port": self._capture_effective_port(),
         }
 
     def _parse_log_line(self, line: str, current_phase: Optional[str], current_phase_num: Optional[int],
@@ -2071,6 +2408,100 @@ class ContainerManager:
             if line.strip():
                 self._feed_phase_cursor(project_id, line.rstrip())
 
+    @staticmethod
+    def _container_running(container) -> bool:
+        """Reload and report whether a container is still running or paused.
+        Blocking: call through _run_blocking. An error reads as stopped."""
+        try:
+            container.reload()
+            return container.status in ("running", "paused")
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def _follow_container_logs(self, container, **log_kwargs) -> AsyncGenerator[bytes, None]:
+        """A container's raw log lines as Docker writes them (follow=True),
+        until the container stops or the consumer goes away. The one reader
+        behind every SSE log stream.
+
+        docker-py blocks, so a worker of the log-stream pool reads, at most
+        LOG_STREAM_BUFFER_LINES ahead of the consumer. When the consumer leaves
+        (it closes the generator, or its task is cancelled because the SSE
+        client disconnected) the reader is told to stop and the Docker log
+        stream is closed, which wakes a reader blocked on a quiet container.
+        Without that, a dropped stream held its worker, and queued lines, until
+        the scan ended, and enough reconnects left no worker for any log stream.
+
+        Wrap it in contextlib.aclosing, so the reader stops when the caller
+        exits rather than whenever the abandoned generator is collected.
+        """
+        loop = asyncio.get_running_loop()
+        lines: asyncio.Queue = asyncio.Queue()
+        room = threading.Semaphore(LOG_STREAM_BUFFER_LINES)
+        stop = threading.Event()
+        opened: list = []
+        opened_lock = threading.Lock()
+        end = object()
+
+        def close_streams() -> None:
+            with opened_lock:
+                streams = list(opened)
+            for stream in streams:
+                close = getattr(stream, "close", None)
+                if close is not None:
+                    try:
+                        close()
+                    except Exception:  # noqa: BLE001 - already closed or torn down
+                        pass
+
+        def read() -> None:
+            try:
+                stream = container.logs(stream=True, follow=True, **log_kwargs)
+                with opened_lock:
+                    opened.append(stream)
+                # After publishing the stream: a consumer that left before this
+                # found nothing to close, so the reader must notice and stop.
+                if stop.is_set():
+                    return
+                next_liveness = time.monotonic() + LOG_STREAM_LIVENESS_S
+                for line in stream:
+                    while not room.acquire(timeout=0.5):
+                        if stop.is_set():
+                            return
+                    if stop.is_set():
+                        return
+                    loop.call_soon_threadsafe(lines.put_nowait, line)
+                    if time.monotonic() >= next_liveness:
+                        next_liveness = time.monotonic() + LOG_STREAM_LIVENESS_S
+                        if not self._container_running(container):
+                            break
+            except Exception as e:  # noqa: BLE001
+                if not stop.is_set():
+                    logger.error(f"Error in log reader thread for container "
+                                 f"{getattr(container, 'id', '?')}: {e}")
+            finally:
+                close_streams()
+                try:
+                    loop.call_soon_threadsafe(lines.put_nowait, end)
+                except RuntimeError:  # the event loop is already closed
+                    pass
+
+        loop.run_in_executor(self._log_stream_executor, read)
+        try:
+            while True:
+                try:
+                    item = await asyncio.wait_for(lines.get(), timeout=LOG_STREAM_IDLE_CHECK_S)
+                except asyncio.TimeoutError:
+                    if not await self._run_blocking(self._container_running, container):
+                        break
+                    continue
+                if item is end:
+                    break
+                room.release()
+                yield item
+        finally:
+            stop.set()
+            close_streams()
+
     async def stream_logs(self, project_id: str) -> AsyncGenerator[ReconLogEvent, None]:
         """Stream logs from a recon container"""
         state = await self.get_status(project_id)
@@ -2092,102 +2523,23 @@ class ContainerManager:
         try:
             container = self.client.containers.get(state.container_id)
 
-            # Use asyncio queue to bridge sync Docker logs to async generator
-            log_queue: asyncio.Queue[Optional[bytes]] = asyncio.Queue()
-
-            # Capture the event loop before starting the thread
-            loop = asyncio.get_running_loop()
-
-            def read_logs():
-                """Synchronous function to read logs and put them in the queue"""
-                try:
-                    # Throttle the per-line liveness reload() below: next allowed
-                    # Docker status poll, in monotonic seconds (list = mutable box).
-                    _log_status_gate = [time.monotonic() + 30.0]
-                    for line in container.logs(stream=True, follow=True, timestamps=True):
-                        asyncio.run_coroutine_threadsafe(
-                            log_queue.put(line),
-                            loop
-                        ).result(timeout=5)
-                        # Check if container is still running
-                        # Liveness check, THROTTLED to once per ~30s. Previously
-                        # reload() ran on EVERY log line -- a Docker round-trip per
-                        # line. A scan emitting 100k+ lines flooded the daemon,
-                        # slowing every request and starving the event loop (the
-                        # parallel-scan freeze). The stream generator ending already
-                        # stops the loop when a container exits, so a 30s liveness
-                        # poll loses nothing but the wasted daemon load.
-                        if time.monotonic() >= _log_status_gate[0]:
-                            _log_status_gate[0] = time.monotonic() + 30.0
-                            try:
-                                container.reload()
-                                if container.status not in ("running", "paused"):
-                                    break
-                            except Exception:
-                                break
-                except Exception as e:
-                    logger.error(f"Error in log reader thread: {e}")
-                finally:
-                    # Signal end of logs
-                    try:
-                        asyncio.run_coroutine_threadsafe(
-                            log_queue.put(None),
-                            loop
-                        ).result(timeout=5)
-                    except Exception:
-                        pass
-
-            # Start log reader in a thread
-            loop.run_in_executor(self._log_stream_executor, read_logs)
-
-            # Process logs from queue
-            while True:
-                try:
-                    line = await asyncio.wait_for(log_queue.get(), timeout=1.0)
-                    if line is None:
-                        break
-
+            async with aclosing(self._follow_container_logs(container, timestamps=True)) as lines:
+                async for line in lines:
                     decoded_line = line.decode("utf-8", errors="replace").rstrip()
-                    if decoded_line:
-                        # Parse Docker timestamp prefix (RFC3339Nano format)
-                        docker_ts = None
-                        log_text = decoded_line
-                        # Docker timestamps look like: 2024-01-15T10:30:00.123456789Z <log line>
-                        if len(decoded_line) > 30 and decoded_line[4] == '-' and decoded_line[10] == 'T':
-                            space_idx = decoded_line.find(' ')
-                            if space_idx > 0:
-                                ts_str = decoded_line[:space_idx]
-                                try:
-                                    # Truncate nanoseconds to microseconds for stdlib compatibility
-                                    # Docker: 2024-01-15T10:30:00.123456789Z -> 2024-01-15T10:30:00.123456+00:00
-                                    ts_clean = ts_str.replace('Z', '+00:00')
-                                    dot_idx = ts_clean.find('.')
-                                    plus_idx = ts_clean.find('+', dot_idx) if dot_idx > 0 else -1
-                                    if dot_idx > 0 and plus_idx > 0:
-                                        frac = ts_clean[dot_idx + 1:plus_idx][:6]  # max 6 digits
-                                        ts_clean = ts_clean[:dot_idx + 1] + frac + ts_clean[plus_idx:]
-                                    docker_ts = datetime.fromisoformat(ts_clean)
-                                    log_text = decoded_line[space_idx + 1:]
-                                except (ValueError, OverflowError):
-                                    pass
+                    if not decoded_line:
+                        continue
+                    docker_ts, log_text = _split_docker_stamp(decoded_line)
 
-                        # The run's shared cursor parses each line once; a line
-                        # it saw already (a stream attached late replays the log
-                        # from the start) is shown with the current phase.
-                        changed = self._feed_phase_cursor(project_id, decoded_line)
-                        tracker = self._phase_cursor(project_id).tracker
-                        yield self._log_event(
-                            ANSI_ESCAPE.sub('', log_text), tracker.phase, tracker.phase_number,
-                            changed, docker_ts or datetime.now(timezone.utc))
-
-                except asyncio.TimeoutError:
-                    # Check if container is still running or paused
-                    try:
-                        container.reload()
-                        if container.status not in ("running", "paused"):
-                            break
-                    except Exception:
-                        break
+                    # The run's shared cursor parses each line once; a line it
+                    # saw already (a stream attached late replays the log from
+                    # the start) is shown with the current phase.
+                    changed = self._feed_phase_cursor(project_id, decoded_line)
+                    if not log_text:
+                        continue
+                    tracker = self._phase_cursor(project_id).tracker
+                    yield self._log_event(
+                        ANSI_ESCAPE.sub('', log_text), tracker.phase, tracker.phase_number,
+                        changed, docker_ts or datetime.now(timezone.utc))
 
         except (NotFound, APIError):
             yield ReconLogEvent(
@@ -2299,8 +2651,9 @@ class ContainerManager:
                     state.status = PartialReconStatus.ERROR
                     state.error = _exit_reason_of(container)
                     state.completed_at = datetime.now(timezone.utc)
+                self._remove_trufflehog_stages(state.run_id)
                 try:
-                    container.remove()
+                    _discard(container)
                     logger.info(f"Auto-removed partial recon container for {state.project_id}/{state.run_id}")
                 except Exception as e:
                     logger.warning(f"Failed to auto-remove partial container: {e}")
@@ -2364,6 +2717,9 @@ class ContainerManager:
         config: dict,
         recon_path: str,
         custom_templates_path: str = "",
+        job_credential: Optional[str] = None,
+        actor_user_id: Optional[str] = None,
+        actor_max_concurrent: Optional[int] = None,
     ) -> PartialReconState:
         """Start a partial recon container for a specific tool.
 
@@ -2393,7 +2749,9 @@ class ContainerManager:
         # Memory admission (Part 1): reserve this run's RAM envelope or reject.
         # Tool-qualified: SupplyChainRecon costs ~3x a normal partial step.
         partial_kind = self._partial_kind(tool_id)
-        await self._admit_scan(partial_kind, project_id, run_id, user_id=config.get("user_id"))
+        actor = actor_user_id or config.get("user_id")
+        await self._admit_scan(partial_kind, project_id, run_id, user_id=actor,
+                               max_per_user=actor_max_concurrent)
 
         # Lazy-on-scan OSV DB refresh, but ONLY for the supply-chain partial tool -
         # other partial tools have nothing to do with the OSV feed. TTL-guarded +
@@ -2408,6 +2766,7 @@ class ContainerManager:
             status=PartialReconStatus.STARTING,
             started_at=datetime.now(timezone.utc),
             roots=list(config.get("domains") or []),
+            actor_user_id=actor,
         )
         self.partial_recon_states.setdefault(project_id, {})[run_id] = state
 
@@ -2430,6 +2789,8 @@ class ContainerManager:
             config_path = config_dir / f"partial_{project_id}_{run_id}.json"
             with open(config_path, "w") as f:
                 json.dump(config, f)
+
+            capture_env = await self._run_blocking(self._capture_recon_env)
 
             # Start container with the partial_recon.py entry point. containers.run
             # is blocking; run it in the thread pool so the spawn never stalls the
@@ -2455,6 +2816,8 @@ class ContainerManager:
                     "RECON_CIRCUIT_BREAKERS": os.environ.get("RECON_CIRCUIT_BREAKERS", "on"),
                     "RECON_STOP_GRACE_S": str(RECON_STOP_GRACE_S),
                     **_shodan_base_overrides(),
+                    **_urlscan_lab_overrides(project_id),
+                    **_secret_hmac_env(),
                     **_governor_overrides(),
                     "UPDATE_GRAPH_DB": "true",
                     "HOST_RECON_OUTPUT_PATH": f"{recon_path}/output",
@@ -2467,6 +2830,7 @@ class ContainerManager:
                     "NEO4J_USER": os.environ.get("NEO4J_USER", "neo4j"),
                     "NEO4J_PASSWORD": os.environ.get("NEO4J_PASSWORD", ""),
                     **self._scanner_env(),  # S3/E6: scoped scanner token
+                    **self._job_env(job_credential),
                     # Agent API for AI hooks (FFuf AI extensions, etc.)
                     "AGENT_API_URL": os.environ.get("AGENT_API_URL", "http://localhost:8090"),
                     # The recon CLI (docker run/pull/info) honors DOCKER_HOST, so
@@ -2484,6 +2848,7 @@ class ContainerManager:
                     # OAST providers). Sourced from the DB by api.py's
                     # capture-config reconciler; empty = shipped defaults.
                     "CAPTURE_IOC_IGNORE_SUFFIXES": getattr(self, "sca_intel_ignore_suffixes", "") or "",
+                    **capture_env,
                     # Operator overrides for the dirty analyzer L2 spawns itself.
                     **self._analyzer_env(),
                 },
@@ -2503,8 +2868,8 @@ class ContainerManager:
                     self.sca_intel_volume: {"bind": "/sca-intel", "mode": "ro"},
                     "/tmp/redamon": {"bind": "/tmp/redamon", "mode": "rw"},
                     # JS Recon shared volumes with webapp (uploaded files + custom patterns)
-                    "redamon_js_recon_uploads": {"bind": "/data/js-recon-uploads", "mode": "ro"},
-                    "redamon_js_recon_custom": {"bind": "/data/js-recon-custom", "mode": "ro"},
+                    self._compose_object("js_recon_uploads"): {"bind": "/data/js-recon-uploads", "mode": "ro"},
+                    self._compose_object("js_recon_custom"): {"bind": "/data/js-recon-custom", "mode": "ro"},
                     # Official nuclei-templates volume (read-only) for the AI tag
                     # selector to read TEMPLATES-STATS.json.
                     "nuclei-templates": {"bind": "/opt/nuclei-templates-official", "mode": "ro"},
@@ -2585,8 +2950,8 @@ class ContainerManager:
                 pass
 
     async def stream_partial_logs(self, project_id: str, run_id: str) -> AsyncGenerator[ReconLogEvent, None]:
-        """Stream logs from a specific partial recon container.
-        Reuses the same log parsing logic as full recon.
+        """Stream logs from a specific partial recon container, every line in
+        the one phase named after the run's tool (PARTIAL_RECON_PHASE_NUMBER).
         """
         state = await self.get_partial_recon_status(project_id, run_id)
 
@@ -2598,113 +2963,38 @@ class ContainerManager:
             )
             return
 
-        current_phase: Optional[str] = "Partial Recon"
-        current_phase_num: Optional[int] = 1
-        tracker = PhaseTracker(current_phase, current_phase_num)
+        phase = state.tool_id or "Partial Recon"
+        announced = False
 
         try:
             container = self.client.containers.get(state.container_id)
-
-            log_queue: asyncio.Queue[Optional[bytes]] = asyncio.Queue()
-            loop = asyncio.get_running_loop()
 
             # On reconnect, resume from the last timestamp we already emitted so
             # the SSE client doesn't receive duplicate history. Docker's `since`
             # is second-granular, so advance by 1us to avoid re-emitting the
             # boundary line (timestamps we tracked are sub-second precise).
-            since_ts = None
+            log_kwargs = {"timestamps": True}
             if state.last_log_timestamp is not None:
-                since_ts = state.last_log_timestamp + timedelta(microseconds=1)
+                log_kwargs["since"] = state.last_log_timestamp + timedelta(microseconds=1)
 
-            def read_logs():
-                try:
-                    log_stream_kwargs = {"stream": True, "follow": True, "timestamps": True}
-                    if since_ts is not None:
-                        log_stream_kwargs["since"] = since_ts
-                    _log_status_gate = [time.monotonic() + 30.0]
-                    for line in container.logs(**log_stream_kwargs):
-                        asyncio.run_coroutine_threadsafe(
-                            log_queue.put(line), loop
-                        ).result(timeout=5)
-                        # Liveness check, THROTTLED to once per ~30s. Previously
-                        # reload() ran on EVERY log line -- a Docker round-trip per
-                        # line. A scan emitting 100k+ lines flooded the daemon,
-                        # slowing every request and starving the event loop (the
-                        # parallel-scan freeze). The stream generator ending already
-                        # stops the loop when a container exits, so a 30s liveness
-                        # poll loses nothing but the wasted daemon load.
-                        if time.monotonic() >= _log_status_gate[0]:
-                            _log_status_gate[0] = time.monotonic() + 30.0
-                            try:
-                                container.reload()
-                                if container.status not in ("running", "paused"):
-                                    break
-                            except Exception:
-                                break
-                except Exception as e:
-                    logger.error(f"Error in partial recon log reader: {e}")
-                finally:
-                    try:
-                        asyncio.run_coroutine_threadsafe(
-                            log_queue.put(None), loop
-                        ).result(timeout=5)
-                    except Exception:
-                        pass
-
-            loop.run_in_executor(self._log_stream_executor, read_logs)
-
-            while True:
-                try:
-                    line = await asyncio.wait_for(log_queue.get(), timeout=1.0)
-                    if line is None:
-                        break
-
+            async with aclosing(self._follow_container_logs(container, **log_kwargs)) as lines:
+                async for line in lines:
                     decoded_line = line.decode("utf-8", errors="replace").rstrip()
-                    if decoded_line:
-                        # Parse Docker timestamp
-                        docker_ts = None
-                        log_text = decoded_line
-                        if len(decoded_line) > 30 and decoded_line[4] == '-' and decoded_line[10] == 'T':
-                            space_idx = decoded_line.find(' ')
-                            if space_idx > 0:
-                                ts_str = decoded_line[:space_idx]
-                                try:
-                                    ts_clean = ts_str.replace('Z', '+00:00')
-                                    dot_idx = ts_clean.find('.')
-                                    plus_idx = ts_clean.find('+', dot_idx) if dot_idx > 0 else -1
-                                    if dot_idx > 0 and plus_idx > 0:
-                                        frac = ts_clean[dot_idx + 1:plus_idx][:6]
-                                        ts_clean = ts_clean[:dot_idx + 1] + frac + ts_clean[plus_idx:]
-                                    docker_ts = datetime.fromisoformat(ts_clean)
-                                    log_text = decoded_line[space_idx + 1:]
-                                except (ValueError, OverflowError):
-                                    pass
-
-                        event = self._parse_log_line(log_text, current_phase, current_phase_num,
-                                                     timestamp=docker_ts, tracker=tracker)
-                        # Partial recon always runs a single tool/phase, so pin
-                        # phase_number to 1 regardless of which full-pipeline
-                        # pattern the line happens to match (e.g. NUCLEI => 5).
-                        event.phase_number = 1
-                        if event.is_phase_start:
-                            current_phase = event.phase
-                            current_phase_num = 1
-                        # Track the high-water mark so a reconnecting SSE client
-                        # resumes after this line instead of replaying history.
-                        if docker_ts is not None:
-                            if project_id in self.partial_recon_states and run_id in self.partial_recon_states[project_id]:
-                                cur = self.partial_recon_states[project_id][run_id].last_log_timestamp
-                                if cur is None or docker_ts > cur:
-                                    self.partial_recon_states[project_id][run_id].last_log_timestamp = docker_ts
-                        yield event
-
-                except asyncio.TimeoutError:
-                    try:
-                        container.reload()
-                        if container.status not in ("running", "paused"):
-                            break
-                    except Exception:
-                        break
+                    docker_ts, log_text = _split_docker_stamp(decoded_line)
+                    if not log_text:
+                        continue
+                    event = self._log_event(
+                        ANSI_ESCAPE.sub('', log_text), phase, PARTIAL_RECON_PHASE_NUMBER,
+                        not announced, docker_ts or datetime.now(timezone.utc))
+                    announced = True
+                    # Track the high-water mark so a reconnecting SSE client
+                    # resumes after this line instead of replaying history.
+                    if docker_ts is not None:
+                        if project_id in self.partial_recon_states and run_id in self.partial_recon_states[project_id]:
+                            cur = self.partial_recon_states[project_id][run_id].last_log_timestamp
+                            if cur is None or docker_ts > cur:
+                                self.partial_recon_states[project_id][run_id].last_log_timestamp = docker_ts
+                    yield event
 
         except (NotFound, APIError):
             yield ReconLogEvent(
@@ -2773,7 +3063,7 @@ class ContainerManager:
                 # Job ended on its own -> free the shared judge lease.
                 self._release_llm(state)
                 try:
-                    container.remove()
+                    _discard(container)
                     logger.info(f"Auto-removed AI attack container for {state.project_id}/{state.run_id}")
                 except Exception as e:
                     logger.warning(f"Failed to auto-remove AI attack container: {e}")
@@ -2820,6 +3110,8 @@ class ContainerManager:
         webapp_api_url: str,
         run_config: dict,
         ai_attack_path: str,
+        actor_user_id: Optional[str] = None,
+        actor_max_concurrent: Optional[int] = None,
     ) -> AiAttackSurfaceState:
         """Spawn an AI Attack Surface job: ensure the Ollama judge is up
         (ref-counted), write the run config, and start the scan container.
@@ -2842,12 +3134,15 @@ class ContainerManager:
         tool = run_config.get("tool", "skeleton")
 
         # Memory admission (Part 1): reserve this run's RAM envelope or reject.
-        await self._admit_scan("ai_attack", project_id, run_id, user_id=user_id)
+        actor = actor_user_id or user_id
+        await self._admit_scan("ai_attack", project_id, run_id, user_id=actor,
+                               max_per_user=actor_max_concurrent)
 
         state = AiAttackSurfaceState(
             project_id=project_id, run_id=run_id, tool=tool,
             status=AiAttackSurfaceStatus.STARTING,
             started_at=datetime.now(timezone.utc),
+            actor_user_id=actor,
         )
         self.ai_attack_states.setdefault(project_id, {})[run_id] = state
         config_path = None   # set once written; may be None if we fail before that
@@ -2905,10 +3200,6 @@ class ContainerManager:
                     "PROJECT_ID": project_id,
                     "USER_ID": user_id,
                     "WEBAPP_API_URL": webapp_api_url,
-                    # V3: operator-approved extra tool images (empty = strict
-                    # shipped-only allowlist). Server-controlled; forwarded to the
-                    # recon pipeline so air-gapped/private-registry deployments work.
-                    "RECON_EXTRA_ALLOWED_IMAGES": os.environ.get("RECON_EXTRA_ALLOWED_IMAGES", ""),
                     "PYTHONUNBUFFERED": "1",
                     "AI_ATTACK_CONFIG": str(config_path),
                     "AI_ATTACK_RUN_ID": run_id,
@@ -2916,7 +3207,8 @@ class ContainerManager:
                     "NEO4J_URI": os.environ.get("NEO4J_URI", "bolt://localhost:7687"),
                     "NEO4J_USER": os.environ.get("NEO4J_USER", "neo4j"),
                     "NEO4J_PASSWORD": os.environ.get("NEO4J_PASSWORD", ""),
-                    **self._scanner_env(),  # S3/E6: scoped scanner token
+                    # No scanner key: this run calls nothing back, and the bare key
+                    # would still sign a `source=recon` capture tag for any tenant.
                 },
                 volumes={
                     "/tmp/redamon": {"bind": "/tmp/redamon", "mode": "rw"},
@@ -2963,7 +3255,7 @@ class ContainerManager:
                 def _kill(cid: str):
                     container = self.client.containers.get(cid)
                     container.stop(timeout=timeout)
-                    container.remove()
+                    _discard(container)
                 try:
                     await asyncio.to_thread(_kill, state.container_id)
                     state.status = AiAttackSurfaceStatus.IDLE
@@ -3059,69 +3351,17 @@ class ContainerManager:
 
         try:
             container = self.client.containers.get(state.container_id)
-            log_queue: asyncio.Queue[Optional[bytes]] = asyncio.Queue()
-            loop = asyncio.get_running_loop()
 
             # Always replay from the start of the container's logs on every
             # (re)connect, so a page refresh restores the FULL status + phase +
             # log history (the client resets its log view on stream open to avoid
             # duplicates). This makes a running scan stateful across reloads.
-            def read_logs():
-                try:
-                    log_stream_kwargs = {"stream": True, "follow": True, "timestamps": True}
-                    _log_status_gate = [time.monotonic() + 30.0]
-                    for line in container.logs(**log_stream_kwargs):
-                        asyncio.run_coroutine_threadsafe(log_queue.put(line), loop).result(timeout=5)
-                        # Liveness check, THROTTLED to once per ~30s. Previously
-                        # reload() ran on EVERY log line -- a Docker round-trip per
-                        # line. A scan emitting 100k+ lines flooded the daemon,
-                        # slowing every request and starving the event loop (the
-                        # parallel-scan freeze). The stream generator ending already
-                        # stops the loop when a container exits, so a 30s liveness
-                        # poll loses nothing but the wasted daemon load.
-                        if time.monotonic() >= _log_status_gate[0]:
-                            _log_status_gate[0] = time.monotonic() + 30.0
-                            try:
-                                container.reload()
-                                if container.status not in ("running", "paused"):
-                                    break
-                            except Exception:
-                                break
-                except Exception as e:
-                    logger.error(f"Error in AI attack log reader: {e}")
-                finally:
-                    try:
-                        asyncio.run_coroutine_threadsafe(log_queue.put(None), loop).result(timeout=5)
-                    except Exception:
-                        pass
-
-            loop.run_in_executor(self._log_stream_executor, read_logs)
-
-            while True:
-                try:
-                    line = await asyncio.wait_for(log_queue.get(), timeout=1.0)
-                    if line is None:
-                        break
+            async with aclosing(self._follow_container_logs(container, timestamps=True)) as lines:
+                async for line in lines:
                     decoded_line = line.decode("utf-8", errors="replace").rstrip()
-                    if not decoded_line:
+                    docker_ts, log_text = _split_docker_stamp(decoded_line)
+                    if not log_text:
                         continue
-                    docker_ts = None
-                    log_text = decoded_line
-                    if len(decoded_line) > 30 and decoded_line[4] == '-' and decoded_line[10] == 'T':
-                        space_idx = decoded_line.find(' ')
-                        if space_idx > 0:
-                            ts_str = decoded_line[:space_idx]
-                            try:
-                                ts_clean = ts_str.replace('Z', '+00:00')
-                                dot_idx = ts_clean.find('.')
-                                plus_idx = ts_clean.find('+', dot_idx) if dot_idx > 0 else -1
-                                if dot_idx > 0 and plus_idx > 0:
-                                    frac = ts_clean[dot_idx + 1:plus_idx][:6]
-                                    ts_clean = ts_clean[:dot_idx + 1] + frac + ts_clean[plus_idx:]
-                                docker_ts = datetime.fromisoformat(ts_clean)
-                                log_text = decoded_line[space_idx + 1:]
-                            except (ValueError, OverflowError):
-                                pass
 
                     event = self._parse_ai_attack_log_line(log_text, current_phase, current_phase_num, timestamp=docker_ts)
                     if event.is_phase_start:
@@ -3134,14 +3374,6 @@ class ContainerManager:
                             if cur is None or docker_ts > cur:
                                 runs[run_id].last_log_timestamp = docker_ts
                     yield event
-
-                except asyncio.TimeoutError:
-                    try:
-                        container.reload()
-                        if container.status not in ("running", "paused"):
-                            break
-                    except Exception:
-                        break
 
         except (NotFound, APIError):
             yield AiAttackSurfaceLogEvent(
@@ -3203,7 +3435,7 @@ class ContainerManager:
                             state.completed_at = datetime.now(timezone.utc)
 
                         try:
-                            container.remove()
+                            _discard(container)
                             logger.info(f"Auto-removed finished GVM container for project {project_id}")
                         except Exception as e:
                             logger.warning(f"Failed to auto-remove GVM container: {e}")
@@ -3244,6 +3476,9 @@ class ContainerManager:
         webapp_api_url: str,
         recon_path: str,
         gvm_scan_path: str,
+        job_credential: Optional[str] = None,
+        actor_user_id: Optional[str] = None,
+        actor_max_concurrent: Optional[int] = None,
     ) -> GvmState:
         """Start a GVM vulnerability scanner container for a project"""
 
@@ -3257,13 +3492,14 @@ class ContainerManager:
             raise ValueError(f"GVM scan for project {project_id} is still stopping")
 
         # Memory admission (Part 1): reserve this scan's RAM envelope or reject.
-        await self._admit_scan("gvm", project_id, user_id=user_id)
+        actor = actor_user_id or user_id
+        await self._admit_scan("gvm", project_id, user_id=actor, max_per_user=actor_max_concurrent)
 
         # Clean up any existing container
         container_name = self._get_gvm_container_name(project_id)
         try:
             old_container = self.client.containers.get(container_name)
-            old_container.remove(force=True)
+            _discard(old_container, force=True)
             logger.info(f"Removed old GVM container {container_name}")
         except NotFound:
             pass
@@ -3273,6 +3509,7 @@ class ContainerManager:
             project_id=project_id,
             status=GvmStatus.STARTING,
             started_at=datetime.now(timezone.utc),
+            actor_user_id=actor,
         )
         self.gvm_states[project_id] = state
 
@@ -3303,16 +3540,13 @@ class ContainerManager:
                     "PROJECT_ID": project_id,
                     "USER_ID": user_id,
                     "WEBAPP_API_URL": webapp_api_url,
-                    # V3: operator-approved extra tool images (empty = strict
-                    # shipped-only allowlist). Server-controlled; forwarded to the
-                    # recon pipeline so air-gapped/private-registry deployments work.
-                    "RECON_EXTRA_ALLOWED_IMAGES": os.environ.get("RECON_EXTRA_ALLOWED_IMAGES", ""),
                     "PYTHONUNBUFFERED": "1",
                     # Forward Neo4j credentials from orchestrator environment
                     "NEO4J_URI": os.environ.get("NEO4J_URI", "bolt://localhost:7687"),
                     "NEO4J_USER": os.environ.get("NEO4J_USER", "neo4j"),
                     "NEO4J_PASSWORD": os.environ.get("NEO4J_PASSWORD", ""),
                     **self._scanner_env(),  # S3/E6: scoped scanner token
+                    **self._job_env(job_credential),
                     # GVM connection settings
                     # Operator pin for the stall watchdog. Forwarded ONLY when set,
                     # so an unset knob reaches the scan as "use the shipped default"
@@ -3442,7 +3676,7 @@ class ContainerManager:
                 # each target is the only copy of what it found.
                 if claim.ingest:
                     self._ingest_gvm_after_stop(state, container)
-                container.remove()
+                _discard(container)
             try:
                 # Off the event loop: the stop waits out the grace period and the
                 # backstop may write a whole run.
@@ -3592,93 +3826,26 @@ class ContainerManager:
         try:
             container = self.client.containers.get(state.container_id)
 
-            log_queue: asyncio.Queue[Optional[bytes]] = asyncio.Queue()
-            loop = asyncio.get_running_loop()
-
-            def read_logs():
-                try:
-                    # Throttle the per-line liveness reload() below: next allowed
-                    # Docker status poll, in monotonic seconds (list = mutable box).
-                    _log_status_gate = [time.monotonic() + 30.0]
-                    for line in container.logs(stream=True, follow=True, timestamps=True):
-                        asyncio.run_coroutine_threadsafe(
-                            log_queue.put(line),
-                            loop
-                        ).result(timeout=5)
-                        # Liveness check, THROTTLED to once per ~30s. Previously
-                        # reload() ran on EVERY log line -- a Docker round-trip per
-                        # line. A scan emitting 100k+ lines flooded the daemon,
-                        # slowing every request and starving the event loop (the
-                        # parallel-scan freeze). The stream generator ending already
-                        # stops the loop when a container exits, so a 30s liveness
-                        # poll loses nothing but the wasted daemon load.
-                        if time.monotonic() >= _log_status_gate[0]:
-                            _log_status_gate[0] = time.monotonic() + 30.0
-                            try:
-                                container.reload()
-                                if container.status not in ("running", "paused"):
-                                    break
-                            except Exception:
-                                break
-                except Exception as e:
-                    logger.error(f"Error in GVM log reader thread: {e}")
-                finally:
-                    try:
-                        asyncio.run_coroutine_threadsafe(
-                            log_queue.put(None),
-                            loop
-                        ).result(timeout=5)
-                    except Exception:
-                        pass
-
-            loop.run_in_executor(self._log_stream_executor, read_logs)
-
-            while True:
-                try:
-                    line = await asyncio.wait_for(log_queue.get(), timeout=1.0)
-                    if line is None:
-                        break
-
+            async with aclosing(self._follow_container_logs(container, timestamps=True)) as lines:
+                async for line in lines:
                     decoded_line = line.decode("utf-8", errors="replace").rstrip()
-                    if decoded_line:
-                        # Parse Docker timestamp prefix
-                        docker_ts = None
-                        log_text = decoded_line
-                        if len(decoded_line) > 30 and decoded_line[4] == '-' and decoded_line[10] == 'T':
-                            space_idx = decoded_line.find(' ')
-                            if space_idx > 0:
-                                ts_str = decoded_line[:space_idx]
-                                try:
-                                    ts_clean = ts_str.replace('Z', '+00:00')
-                                    dot_idx = ts_clean.find('.')
-                                    plus_idx = ts_clean.find('+', dot_idx) if dot_idx > 0 else -1
-                                    if dot_idx > 0 and plus_idx > 0:
-                                        frac = ts_clean[dot_idx + 1:plus_idx][:6]
-                                        ts_clean = ts_clean[:dot_idx + 1] + frac + ts_clean[plus_idx:]
-                                    docker_ts = datetime.fromisoformat(ts_clean)
-                                    log_text = decoded_line[space_idx + 1:]
-                                except (ValueError, OverflowError):
-                                    pass
+                    if not decoded_line:
+                        continue
+                    docker_ts, log_text = _split_docker_stamp(decoded_line)
+                    if not log_text:
+                        continue
 
-                        event = self._parse_gvm_log_line(log_text, current_phase, current_phase_num, timestamp=docker_ts)
+                    event = self._parse_gvm_log_line(log_text, current_phase, current_phase_num, timestamp=docker_ts)
 
-                        if event.is_phase_start:
-                            current_phase = event.phase
-                            current_phase_num = event.phase_number
+                    if event.is_phase_start:
+                        current_phase = event.phase
+                        current_phase_num = event.phase_number
 
-                            if project_id in self.gvm_states:
-                                self.gvm_states[project_id].current_phase = current_phase
-                                self.gvm_states[project_id].phase_number = current_phase_num
+                        if project_id in self.gvm_states:
+                            self.gvm_states[project_id].current_phase = current_phase
+                            self.gvm_states[project_id].phase_number = current_phase_num
 
-                        yield event
-
-                except asyncio.TimeoutError:
-                    try:
-                        container.reload()
-                        if container.status not in ("running", "paused"):
-                            break
-                    except Exception:
-                        break
+                    yield event
 
         except (NotFound, APIError):
             yield GvmLogEvent(
@@ -3696,6 +3863,15 @@ class ContainerManager:
     def get_gvm_running_count(self) -> int:
         """Get count of running GVM scan processes"""
         return sum(1 for s in self.gvm_states.values() if s.status == GvmStatus.RUNNING)
+
+    def is_trufflehog_available(self) -> bool:
+        """Whether JS Recon's TruffleHog image is present. Uncached: an install
+        or an update builds it while the orchestrator runs."""
+        try:
+            self.client.images.get(self.trufflehog_image)
+            return True
+        except Exception:  # noqa: BLE001 - NotFound, or a daemon that did not answer
+            return False
 
     def is_gvm_available(self) -> bool:
         """Check if GVM stack is installed by looking for the gvmd container"""
@@ -3745,7 +3921,7 @@ class ContainerManager:
                         self._ingest_github_hunt(state)
 
                         try:
-                            container.remove()
+                            _discard(container)
                             logger.info(f"Auto-removed finished GitHub hunt container for project {project_id}")
                         except Exception as e:
                             logger.warning(f"Failed to auto-remove GitHub hunt container: {e}")
@@ -3785,6 +3961,9 @@ class ContainerManager:
         user_id: str,
         webapp_api_url: str,
         github_hunt_path: str,
+        job_credential: Optional[str] = None,
+        actor_user_id: Optional[str] = None,
+        actor_max_concurrent: Optional[int] = None,
     ) -> GithubHuntState:
         """Start a GitHub secret hunt container for a project"""
 
@@ -3794,13 +3973,14 @@ class ContainerManager:
             raise ValueError(f"GitHub hunt already active for project {project_id}")
 
         # Memory admission (Part 1): reserve this scan's RAM envelope or reject.
-        await self._admit_scan("github_hunt", project_id, user_id=user_id)
+        actor = actor_user_id or user_id
+        await self._admit_scan("github_hunt", project_id, user_id=actor, max_per_user=actor_max_concurrent)
 
         # Clean up any existing container
         container_name = self._get_github_hunt_container_name(project_id)
         try:
             old_container = self.client.containers.get(container_name)
-            old_container.remove(force=True)
+            _discard(old_container, force=True)
             logger.info(f"Removed old GitHub hunt container {container_name}")
         except NotFound:
             pass
@@ -3811,6 +3991,7 @@ class ContainerManager:
             status=GithubHuntStatus.STARTING,
             started_at=datetime.now(timezone.utc),
             user_id=user_id,
+            actor_user_id=actor,
         )
         self.github_hunt_states[project_id] = state
 
@@ -3841,16 +4022,13 @@ class ContainerManager:
                     "PROJECT_ID": project_id,
                     "USER_ID": user_id,
                     "WEBAPP_API_URL": webapp_api_url,
-                    # V3: operator-approved extra tool images (empty = strict
-                    # shipped-only allowlist). Server-controlled; forwarded to the
-                    # recon pipeline so air-gapped/private-registry deployments work.
-                    "RECON_EXTRA_ALLOWED_IMAGES": os.environ.get("RECON_EXTRA_ALLOWED_IMAGES", ""),
                     "PYTHONUNBUFFERED": "1",
                     # Forward Neo4j credentials from orchestrator environment
                     "NEO4J_URI": os.environ.get("NEO4J_URI", "bolt://localhost:7687"),
                     "NEO4J_USER": os.environ.get("NEO4J_USER", "neo4j"),
                     "NEO4J_PASSWORD": os.environ.get("NEO4J_PASSWORD", ""),
                     **self._scanner_env(),  # S3/E6: scoped scanner token
+                    **self._job_env(job_credential),
                 },
                 volumes={
                     # GitHub hunt output (read-write, for saving results)
@@ -3947,7 +4125,7 @@ class ContainerManager:
                 # last chance to keep the run's findings.
                 if ingest:
                     self._ingest_github_hunt(state)
-                container.remove()
+                _discard(container)
                 state.status = GithubHuntStatus.IDLE
                 state.completed_at = datetime.now(timezone.utc)
                 logger.info(f"Stopped GitHub hunt container for project {project_id}")
@@ -4020,93 +4198,26 @@ class ContainerManager:
         try:
             container = self.client.containers.get(state.container_id)
 
-            log_queue: asyncio.Queue[Optional[bytes]] = asyncio.Queue()
-            loop = asyncio.get_running_loop()
-
-            def read_logs():
-                try:
-                    # Throttle the per-line liveness reload() below: next allowed
-                    # Docker status poll, in monotonic seconds (list = mutable box).
-                    _log_status_gate = [time.monotonic() + 30.0]
-                    for line in container.logs(stream=True, follow=True, timestamps=True):
-                        asyncio.run_coroutine_threadsafe(
-                            log_queue.put(line),
-                            loop
-                        ).result(timeout=5)
-                        # Liveness check, THROTTLED to once per ~30s. Previously
-                        # reload() ran on EVERY log line -- a Docker round-trip per
-                        # line. A scan emitting 100k+ lines flooded the daemon,
-                        # slowing every request and starving the event loop (the
-                        # parallel-scan freeze). The stream generator ending already
-                        # stops the loop when a container exits, so a 30s liveness
-                        # poll loses nothing but the wasted daemon load.
-                        if time.monotonic() >= _log_status_gate[0]:
-                            _log_status_gate[0] = time.monotonic() + 30.0
-                            try:
-                                container.reload()
-                                if container.status not in ("running", "paused"):
-                                    break
-                            except Exception:
-                                break
-                except Exception as e:
-                    logger.error(f"Error in GitHub hunt log reader thread: {e}")
-                finally:
-                    try:
-                        asyncio.run_coroutine_threadsafe(
-                            log_queue.put(None),
-                            loop
-                        ).result(timeout=5)
-                    except Exception:
-                        pass
-
-            loop.run_in_executor(self._log_stream_executor, read_logs)
-
-            while True:
-                try:
-                    line = await asyncio.wait_for(log_queue.get(), timeout=1.0)
-                    if line is None:
-                        break
-
+            async with aclosing(self._follow_container_logs(container, timestamps=True)) as lines:
+                async for line in lines:
                     decoded_line = line.decode("utf-8", errors="replace").rstrip()
-                    if decoded_line:
-                        # Parse Docker timestamp prefix
-                        docker_ts = None
-                        log_text = decoded_line
-                        if len(decoded_line) > 30 and decoded_line[4] == '-' and decoded_line[10] == 'T':
-                            space_idx = decoded_line.find(' ')
-                            if space_idx > 0:
-                                ts_str = decoded_line[:space_idx]
-                                try:
-                                    ts_clean = ts_str.replace('Z', '+00:00')
-                                    dot_idx = ts_clean.find('.')
-                                    plus_idx = ts_clean.find('+', dot_idx) if dot_idx > 0 else -1
-                                    if dot_idx > 0 and plus_idx > 0:
-                                        frac = ts_clean[dot_idx + 1:plus_idx][:6]
-                                        ts_clean = ts_clean[:dot_idx + 1] + frac + ts_clean[plus_idx:]
-                                    docker_ts = datetime.fromisoformat(ts_clean)
-                                    log_text = decoded_line[space_idx + 1:]
-                                except (ValueError, OverflowError):
-                                    pass
+                    if not decoded_line:
+                        continue
+                    docker_ts, log_text = _split_docker_stamp(decoded_line)
+                    if not log_text:
+                        continue
 
-                        event = self._parse_github_hunt_log_line(log_text, current_phase, current_phase_num, timestamp=docker_ts)
+                    event = self._parse_github_hunt_log_line(log_text, current_phase, current_phase_num, timestamp=docker_ts)
 
-                        if event.is_phase_start:
-                            current_phase = event.phase
-                            current_phase_num = event.phase_number
+                    if event.is_phase_start:
+                        current_phase = event.phase
+                        current_phase_num = event.phase_number
 
-                            if project_id in self.github_hunt_states:
-                                self.github_hunt_states[project_id].current_phase = current_phase
-                                self.github_hunt_states[project_id].phase_number = current_phase_num
+                        if project_id in self.github_hunt_states:
+                            self.github_hunt_states[project_id].current_phase = current_phase
+                            self.github_hunt_states[project_id].phase_number = current_phase_num
 
-                        yield event
-
-                except asyncio.TimeoutError:
-                    try:
-                        container.reload()
-                        if container.status not in ("running", "paused"):
-                            break
-                    except Exception:
-                        break
+                    yield event
 
         except (NotFound, APIError):
             yield GithubHuntLogEvent(
@@ -4384,7 +4495,7 @@ class ContainerManager:
                         self._ingest_trufflehog(state)
 
                         try:
-                            container.remove()
+                            _discard(container)
                             state.container_removed = True
                             logger.info(
                                 f"Auto-removed finished TruffleHog container for {project_id}/{source}")
@@ -4527,7 +4638,7 @@ class ContainerManager:
         finally:
             if container is not None:
                 try:
-                    container.remove(force=True)
+                    _discard(container, force=True)
                 except APIError:
                     pass
 
@@ -4630,7 +4741,7 @@ class ContainerManager:
         finally:
             if container is not None:
                 try:
-                    container.remove(force=True)
+                    _discard(container, force=True)
                 except APIError:
                     pass
 
@@ -4829,7 +4940,7 @@ exit $RC
             self._osv_db_refresh_lock.release()
             if container is not None:
                 try:
-                    container.remove(force=True)
+                    _discard(container, force=True)
                 except APIError:
                     pass
 
@@ -4985,7 +5096,7 @@ exit $RC
             self._sca_intel_refresh_lock.release()
             if container is not None:
                 try:
-                    container.remove(force=True)
+                    _discard(container, force=True)
                 except APIError:
                     pass
 
@@ -5024,12 +5135,16 @@ exit $RC
                                  repo_override_host: Optional[str] = None,
                                  repo_override_ref: Optional[str] = None,
                                  repo_override_scope: Optional[str] = None,
-                                 repo_override_deep: Optional[bool] = None) -> "SupplyChainState":
+                                 repo_override_deep: Optional[bool] = None,
+                                 job_credential: Optional[str] = None,
+                                 actor_user_id: Optional[str] = None,
+                                 actor_max_concurrent: Optional[int] = None) -> "SupplyChainState":
         current = await self.get_supply_chain_status(project_id)
         if current.status in (SupplyChainStatus.RUNNING, SupplyChainStatus.PAUSED):
             raise ValueError(f"Supply-chain scan already active for project {project_id}")
 
-        await self._admit_scan("supply_chain", project_id, user_id=user_id)
+        actor = actor_user_id or user_id
+        await self._admit_scan("supply_chain", project_id, user_id=actor, max_per_user=actor_max_concurrent)
 
         # Lazy-on-scan: refresh the offline OSV DB if it is stale (TTL-guarded, so
         # this is a ~1s no-op when already fresh). Best-effort - never blocks the
@@ -5041,13 +5156,13 @@ exit $RC
         container_name = self._get_supply_chain_container_name(project_id)
         try:
             old = self.client.containers.get(container_name)
-            old.remove(force=True)
+            _discard(old, force=True)
         except NotFound:
             pass
 
         state = SupplyChainState(
             project_id=project_id, status=SupplyChainStatus.STARTING,
-            started_at=datetime.now(timezone.utc))
+            started_at=datetime.now(timezone.utc), actor_user_id=actor)
         self.supply_chain_states[project_id] = state
 
         # Scan Queue Phase 6: per-repo override for an org-batch item. When set, the
@@ -5102,6 +5217,7 @@ exit $RC
                     "NEO4J_USER": os.environ.get("NEO4J_USER", "neo4j"),
                     "NEO4J_PASSWORD": os.environ.get("NEO4J_PASSWORD", ""),
                     **self._scanner_env(),
+                    **self._job_env(job_credential),
                     # Operator overrides for the dirty analyzer this scan spawns.
                     **self._analyzer_env(),
                     # Per-repo override for an org-batch item (Phase 6); empty otherwise.
@@ -5163,7 +5279,7 @@ exit $RC
                             state.error = _exit_reason_of(container)
                         state.completed_at = datetime.now(timezone.utc)
                         try:
-                            container.remove()
+                            _discard(container)
                         except Exception as e:
                             logger.warning(f"Failed to auto-remove Supply-Chain container: {e}")
                 except NotFound:
@@ -5212,7 +5328,7 @@ exit $RC
                 if container.status == "paused":
                     container.unpause()
                 container.stop(timeout=timeout)
-                container.remove()
+                _discard(container)
             except NotFound:
                 pass
             except Exception as e:
@@ -5227,42 +5343,18 @@ exit $RC
         return state
 
     async def stream_supply_chain_logs(self, project_id: str) -> AsyncGenerator["SupplyChainLogEvent", None]:
-        # L1-4: the blocking container.logs(follow=True) iterator must run in the
-        # log-stream executor and bridge via an asyncio.Queue, or it blocks the
-        # single event loop between log lines (freezing every other request -
-        # the exact hazard the dual-threadpool design prevents). Mirrors
-        # stream_trufflehog_logs / stream_logs.
         state = await self.get_supply_chain_status(project_id)
         if not state.container_id:
             return
-        container_id = state.container_id
-        loop = asyncio.get_event_loop()
-        queue: asyncio.Queue = asyncio.Queue()
-        _SENTINEL = object()
-
-        def _reader():
-            try:
-                container = self.client.containers.get(container_id)
-                for raw in container.logs(stream=True, follow=True):
-                    try:
-                        line = raw.decode("utf-8", errors="replace").rstrip("\n")
-                    except Exception:
-                        continue
-                    if line:
-                        loop.call_soon_threadsafe(queue.put_nowait, line)
-            except (NotFound, APIError):
-                pass
-            except Exception as exc:  # pragma: no cover - defensive
-                logger.warning(f"[supply-chain] log reader error: {exc}")
-            finally:
-                loop.call_soon_threadsafe(queue.put_nowait, _SENTINEL)
-
-        self._log_stream_executor.submit(_reader)
-        while True:
-            item = await queue.get()
-            if item is _SENTINEL:
-                break
-            yield SupplyChainLogEvent(log=item, timestamp=datetime.now(timezone.utc))
+        try:
+            container = await self._run_blocking(self.client.containers.get, state.container_id)
+        except (NotFound, APIError):
+            return
+        async with aclosing(self._follow_container_logs(container)) as lines:
+            async for raw in lines:
+                line = raw.decode("utf-8", errors="replace").rstrip("\n")
+                if line:
+                    yield SupplyChainLogEvent(log=line, timestamp=datetime.now(timezone.utc))
 
     def get_supply_chain_running_count(self) -> int:
         return sum(1 for st in self.supply_chain_states.values()
@@ -5349,6 +5441,8 @@ exit $RC
         config: Optional[dict] = None,
         common: Optional[dict] = None,
         secrets: Optional[dict] = None,
+        actor_user_id: Optional[str] = None,
+        actor_max_concurrent: Optional[int] = None,
     ) -> TrufflehogState:
         """Start ONE TruffleHog source for a project.
 
@@ -5416,9 +5510,11 @@ exit $RC
             raise ValueError(
                 f"A {src.label} scan is already running for project {project_id}"
             )
+        actor = actor_user_id or user_id
         state = TrufflehogState(
             project_id=project_id,
             user_id=user_id,
+            actor_user_id=actor,
             source=source,
             run_id=source,
             target=target,
@@ -5432,7 +5528,7 @@ exit $RC
             # Memory admission on the source-qualified kind; the reconcile key in
             # _active_scan_keys is built the same way or the reaper frees this.
             await self._admit_scan(self._trufflehog_kind(source), project_id, source,
-                                   user_id=user_id)
+                                   user_id=actor, max_per_user=actor_max_concurrent)
         except Exception:
             # Release the slot: a rejected admission must not leave a phantom
             # STARTING run that blocks every later start of this source.
@@ -5441,7 +5537,7 @@ exit $RC
 
         container_name = self._get_trufflehog_container_name(project_id, source)
         try:
-            self.client.containers.get(container_name).remove(force=True)
+            _discard(self.client.containers.get(container_name), force=True)
             logger.info(f"Removed old TruffleHog container {container_name}")
         except NotFound:
             pass
@@ -5778,7 +5874,7 @@ exit $RC
                     if container.status == "paused":
                         container.unpause()
                     container.stop(timeout=timeout)
-                    container.remove()
+                    _discard(container)
                 try:
                     await asyncio.to_thread(_kill, state.container_id)
                     state.status = TrufflehogStatus.IDLE
@@ -5878,96 +5974,29 @@ exit $RC
         try:
             container = self.client.containers.get(state.container_id)
 
-            log_queue: asyncio.Queue[Optional[bytes]] = asyncio.Queue()
-            loop = asyncio.get_running_loop()
-
-            def read_logs():
-                try:
-                    # Throttle the per-line liveness reload() below: next allowed
-                    # Docker status poll, in monotonic seconds (list = mutable box).
-                    _log_status_gate = [time.monotonic() + 30.0]
-                    for line in container.logs(stream=True, follow=True, timestamps=True):
-                        asyncio.run_coroutine_threadsafe(
-                            log_queue.put(line),
-                            loop
-                        ).result(timeout=5)
-                        # Liveness check, THROTTLED to once per ~30s. Previously
-                        # reload() ran on EVERY log line -- a Docker round-trip per
-                        # line. A scan emitting 100k+ lines flooded the daemon,
-                        # slowing every request and starving the event loop (the
-                        # parallel-scan freeze). The stream generator ending already
-                        # stops the loop when a container exits, so a 30s liveness
-                        # poll loses nothing but the wasted daemon load.
-                        if time.monotonic() >= _log_status_gate[0]:
-                            _log_status_gate[0] = time.monotonic() + 30.0
-                            try:
-                                container.reload()
-                                if container.status not in ("running", "paused"):
-                                    break
-                            except Exception:
-                                break
-                except Exception as e:
-                    logger.error(f"Error in TruffleHog log reader thread: {e}")
-                finally:
-                    try:
-                        asyncio.run_coroutine_threadsafe(
-                            log_queue.put(None),
-                            loop
-                        ).result(timeout=5)
-                    except Exception:
-                        pass
-
-            loop.run_in_executor(self._log_stream_executor, read_logs)
-
-            while True:
-                try:
-                    line = await asyncio.wait_for(log_queue.get(), timeout=1.0)
-                    if line is None:
-                        break
-
+            async with aclosing(self._follow_container_logs(container, timestamps=True)) as lines:
+                async for line in lines:
                     decoded_line = line.decode("utf-8", errors="replace").rstrip()
-                    if decoded_line:
-                        # Parse Docker timestamp prefix
-                        docker_ts = None
-                        log_text = decoded_line
-                        if len(decoded_line) > 30 and decoded_line[4] == '-' and decoded_line[10] == 'T':
-                            space_idx = decoded_line.find(' ')
-                            if space_idx > 0:
-                                ts_str = decoded_line[:space_idx]
-                                try:
-                                    ts_clean = ts_str.replace('Z', '+00:00')
-                                    dot_idx = ts_clean.find('.')
-                                    plus_idx = ts_clean.find('+', dot_idx) if dot_idx > 0 else -1
-                                    if dot_idx > 0 and plus_idx > 0:
-                                        frac = ts_clean[dot_idx + 1:plus_idx][:6]
-                                        ts_clean = ts_clean[:dot_idx + 1] + frac + ts_clean[plus_idx:]
-                                    docker_ts = datetime.fromisoformat(ts_clean)
-                                    log_text = decoded_line[space_idx + 1:]
-                                except (ValueError, OverflowError):
-                                    pass
+                    if not decoded_line:
+                        continue
+                    docker_ts, log_text = _split_docker_stamp(decoded_line)
+                    if not log_text:
+                        continue
 
-                        if th_sources is not None:
-                            log_text = th_sources.redact(log_text, dict(os.environ))
-                        event = self._parse_trufflehog_log_line(log_text, current_phase, current_phase_num, timestamp=docker_ts)
+                    if th_sources is not None:
+                        log_text = th_sources.redact(log_text, dict(os.environ))
+                    event = self._parse_trufflehog_log_line(log_text, current_phase, current_phase_num, timestamp=docker_ts)
 
-                        if event.is_phase_start:
-                            current_phase = event.phase
-                            current_phase_num = event.phase_number
+                    if event.is_phase_start:
+                        current_phase = event.phase
+                        current_phase_num = event.phase_number
 
-                            run = self.trufflehog_states.get(project_id, {}).get(source)
-                            if run is not None:
-                                run.current_phase = current_phase
-                                run.phase_number = current_phase_num
+                        run = self.trufflehog_states.get(project_id, {}).get(source)
+                        if run is not None:
+                            run.current_phase = current_phase
+                            run.phase_number = current_phase_num
 
-                        yield event
-
-                except asyncio.TimeoutError:
-                    try:
-                        container.reload()
-                        if container.status not in ("running", "paused"):
-                            break
-                    except Exception:
-                        break
+                    yield event
 
         except (NotFound, APIError):
             yield TrufflehogLogEvent(

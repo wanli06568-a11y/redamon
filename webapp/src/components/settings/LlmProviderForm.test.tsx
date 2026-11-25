@@ -9,6 +9,9 @@ const toastError = vi.fn()
 
 vi.mock('@/components/ui', () => ({
   useToast: () => ({ success: toastSuccess, error: toastError }),
+  // StepUpModal is built on Modal (ID-25: re-pointing asks for the password).
+  Modal: ({ isOpen, title, children }: { isOpen: boolean; title?: string; children: React.ReactNode }) =>
+    isOpen ? <div role="dialog" aria-label={title}>{children}</div> : null,
   // The form also reaches for the alert modal; mocking the module wholesale
   // means every hook it uses has to be listed here or the render throws.
   useAlertModal: () => ({
@@ -364,6 +367,7 @@ describe('LlmProviderForm Jev branch', () => {
     render(<LlmProviderForm userId="user-1" onSave={vi.fn()} onCancel={vi.fn()} />)
     expect(screen.getByText('Choose Provider Type')).toBeInTheDocument()
     expect(screen.queryByText(/TypeSafe/)).not.toBeInTheDocument()
+    expect(screen.queryByText('OpenRouter (Jev)')).not.toBeInTheDocument()
     expect(screen.getByText('OpenAI')).toBeInTheDocument()
   })
 
@@ -374,7 +378,9 @@ describe('LlmProviderForm Jev branch', () => {
     expect(screen.queryByRole('button', { name: 'Change type' })).not.toBeInTheDocument()
     expect(screen.getByPlaceholderText('apikey_...')).toBeInTheDocument()
     expect(screen.getByTestId('jev-model')).toHaveTextContent('jev-1.13.0')
-    expect(screen.queryByText('Display Name')).not.toBeInTheDocument()
+    expect(screen.getByRole('textbox', { name: 'Display Name' })).toBeInTheDocument()
+    expect(screen.getByRole('combobox', { name: 'Jev backend' })).toBeEnabled()
+    expect(screen.getByRole('combobox', { name: 'Jev backend' })).toHaveClass('select')
     expect(screen.queryByText(/Base URL/)).not.toBeInTheDocument()
     expect(screen.queryByText(/Temperature/)).not.toBeInTheDocument()
     expect(screen.getByRole('link', { name: /Get API key/ })).toHaveAttribute(
@@ -397,7 +403,7 @@ describe('LlmProviderForm Jev branch', () => {
     expect(url).toBe('/api/users/user-1/llm-providers')
     expect(init.method).toBe('POST')
     expect(JSON.parse(init.body as string)).toEqual({
-      providerType: 'jev', name: 'TypeSafe AI (Jev)', apiKey: 'apikey_abc_def', modelIdentifier: 'jev-1.13.0',
+      providerType: 'jev', name: 'TypeSafe AI (Jev)', apiKey: 'apikey_abc_def',
     })
     await waitFor(() => expect(onSave).toHaveBeenCalled())
   })
@@ -407,7 +413,7 @@ describe('LlmProviderForm Jev branch', () => {
     render(<LlmProviderForm userId="user-1" provider={JEV_ROW} onSave={vi.fn()} onCancel={vi.fn()} />)
 
     fireEvent.change(screen.getByPlaceholderText('apikey_...'), { target: { value: 'apikey_new_key' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Test Connection' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Check key (free)' }))
     await waitFor(() => expect(providerCalls(fetchMock)).toHaveLength(1))
     fireEvent.click(screen.getByRole('button', { name: 'Update Provider' }))
     await waitFor(() => expect(providerCalls(fetchMock)).toHaveLength(2))
@@ -420,7 +426,7 @@ describe('LlmProviderForm Jev branch', () => {
     for (const init of [testInit, saveInit]) {
       const body = JSON.parse(init.body as string)
       expect(body).toEqual({
-        providerType: 'jev', name: 'TypeSafe AI (Jev)', apiKey: 'apikey_new_key', modelIdentifier: 'jev-1.13.0',
+        providerType: 'jev', name: 'TypeSafe AI (Jev)', apiKey: 'apikey_new_key',
       })
     }
   })
@@ -452,7 +458,7 @@ describe('LlmProviderForm inside another <form>', () => {
     const fetchMock = mockFetch({ provider: { ok: true, status: 200, json: async () => ({ success: true }) } })
     const outerSubmit = inOuterForm()
     fireEvent.change(screen.getByPlaceholderText('apikey_...'), { target: { value: 'apikey_abc_def' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Test Connection' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Check key (free)' }))
     fireEvent.click(screen.getByRole('button', { name: 'Save token' }))
     await waitFor(() => expect(providerCalls(fetchMock)).toHaveLength(2))
     expect(outerSubmit).not.toHaveBeenCalled()
@@ -475,7 +481,7 @@ describe('LlmProviderForm inside another <form>', () => {
     expect(screen.queryByText(/Add TypeSafe AI \(Jev\) Provider/)).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument()
     expect(screen.queryByTestId('jev-model')).not.toBeInTheDocument()
-    const test = screen.getByRole('button', { name: 'Test Connection' })
+    const test = screen.getByRole('button', { name: 'Check key (free)' })
     expect(test.parentElement).toContainElement(screen.getByRole('button', { name: 'Save token' }))
   })
 
@@ -485,5 +491,181 @@ describe('LlmProviderForm inside another <form>', () => {
     expect(screen.getByText(/Add TypeSafe AI \(Jev\) Provider/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument()
     expect(screen.getByTestId('jev-model')).toHaveTextContent('jev-1.13.0')
+  })
+})
+
+describe('Jev named OpenRouter forms', () => {
+  beforeEach(cleanup)
+  afterEach(cleanup)
+  test('create picker changes backend, resets key and submits the edited name', async () => {
+    const fetchMock = mockFetch({})
+    render(<LlmProviderForm userId="user-1" lockedType="jev" onSave={vi.fn()} onCancel={vi.fn()} />)
+    fireEvent.change(screen.getByPlaceholderText('apikey_...'), { target: { value: 'typesafe-key' } })
+    fireEvent.change(screen.getByRole('combobox', { name: 'Jev backend' }), { target: { value: 'jev_openrouter' } })
+    expect(screen.getByLabelText('OpenRouter Jev API key')).toHaveValue('')
+    expect(screen.getByTestId('jev-model')).toHaveTextContent('typesafe/jev-1.13')
+    expect(screen.getByRole('link', { name: /Get API key/ })).toHaveAttribute('href', 'https://openrouter.ai/settings/keys')
+    fireEvent.change(screen.getByRole('textbox', { name: 'Display Name' }), { target: { value: 'Recon staging' } })
+    fireEvent.change(screen.getByLabelText('OpenRouter Jev API key'), { target: { value: 'openrouter-key' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save Provider' }))
+    await waitFor(() => expect(providerCalls(fetchMock)).toHaveLength(1))
+    expect(JSON.parse(String(providerCalls(fetchMock)[0][1]?.body))).toEqual({ providerType: 'jev_openrouter', name: 'Recon staging', apiKey: 'openrouter-key' })
+  })
+  test('saved backend is locked but name stays editable', () => {
+    mockFetch({})
+    render(<LlmProviderForm userId="user-1" provider={{ ...PROVIDER, providerType: 'jev_openrouter' }} onSave={vi.fn()} onCancel={vi.fn()} />)
+    expect(screen.getByRole('combobox', { name: 'Jev backend' })).toBeDisabled()
+    expect(screen.getByRole('textbox', { name: 'Display Name' })).toBeEnabled()
+    expect(screen.getByText(/does not prove billed Jev decision access/)).toBeInTheDocument()
+  })
+})
+
+describe('HD-24: a new base URL with the masked key asks for the key again', () => {
+  const SAVED = { ...PROVIDER, id: 'compat-1', apiKey: '••••••••1234', baseUrl: 'https://llm.example.com/v1' }
+  const REFUSAL = {
+    ok: false,
+    status: 400,
+    json: async () => ({
+      error: 'The base URL changed: type the API key again, or clear it. A stored secret is never sent to a new address unless it is entered again.',
+      code: 'secret_reentry_required', field: 'apiKey', fields: ['apiKey'], endpoint: 'baseUrl',
+    }),
+  }
+
+  beforeEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    toastSuccess.mockReset()
+    toastError.mockReset()
+  })
+  afterEach(cleanup)
+
+  test('Save: the message shows under the API key, which takes the focus; typing clears it', async () => {
+    mockFetch({ provider: REFUSAL })
+    const onSave = vi.fn()
+    render(<LlmProviderForm userId="user-1" provider={SAVED} onSave={onSave} onCancel={vi.fn()} />)
+    fireEvent.change(screen.getByPlaceholderText('http://host.docker.internal:11434/v1'), { target: { value: 'https://elsewhere.example.net/v1' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Update Provider' }))
+
+    const hint = await screen.findByRole('alert')
+    expect(hint).toHaveTextContent('type the API key again')
+    const key = screen.getByLabelText('API key')
+    await waitFor(() => expect(key).toHaveFocus())
+    expect(toastError).toHaveBeenCalledWith(expect.stringContaining('secret_reentry_required · HTTP 400'))
+    expect(onSave).not.toHaveBeenCalled()
+
+    fireEvent.change(key, { target: { value: 'sk-typed-again' } })
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  test('Test Connection: the same refusal focuses the key and names the cause', async () => {
+    mockFetch({ provider: REFUSAL })
+    render(<LlmProviderForm userId="user-1" provider={SAVED} onSave={vi.fn()} onCancel={vi.fn()} />)
+    fireEvent.change(screen.getByPlaceholderText('http://host.docker.internal:11434/v1'), { target: { value: 'https://elsewhere.example.net/v1' } })
+    const button = screen.getByRole('button', { name: 'Test Connection' })
+    await waitFor(() => expect(button).toBeEnabled())
+    fireEvent.click(button)
+
+    await waitFor(() => expect(screen.getByLabelText('API key')).toHaveFocus())
+    expect(screen.getAllByText(/type the API key again/).length).toBeGreaterThan(0)
+  })
+})
+
+describe('review of 1.6: a new base URL with a masked Extra Headers value asks for it again', () => {
+  const SAVED = { ...PROVIDER, id: 'compat-2', baseUrl: 'https://llm.example.com/v1', defaultHeaders: { Authorization: '••••••••0001' } }
+  const REFUSAL = {
+    ok: false,
+    status: 400,
+    json: async () => ({
+      error: 'The base URL changed: type the value of the header "Authorization" again, or clear it. A stored secret is never sent to a new address unless it is entered again.',
+      code: 'secret_reentry_required', field: 'defaultHeaders.Authorization', fields: ['defaultHeaders.Authorization'], endpoint: 'baseUrl',
+    }),
+  }
+
+  beforeEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    toastError.mockReset()
+  })
+  afterEach(cleanup)
+
+  test('Save: the message shows under Extra Headers, the header is named and its value field takes the focus', async () => {
+    mockFetch({ provider: REFUSAL })
+    render(<LlmProviderForm userId="user-1" provider={SAVED} onSave={vi.fn()} onCancel={vi.fn()} />)
+    fireEvent.change(screen.getByPlaceholderText('http://host.docker.internal:11434/v1'), { target: { value: 'https://elsewhere.example.net/v1' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Update Provider' }))
+
+    const hint = await screen.findByRole('alert')
+    expect(hint).toHaveTextContent('value of the header "Authorization"')
+    expect(screen.getByPlaceholderText('Header name')).toHaveValue('Authorization')
+    await waitFor(() => expect(screen.getByPlaceholderText('Value')).toHaveFocus())
+
+    // Typed again, the header replaces the masked one and the message goes.
+    fireEvent.change(screen.getByPlaceholderText('Value'), { target: { value: 'Bearer typed' } })
+    fireEvent.click(screen.getByPlaceholderText('Value').parentElement!.querySelector('button')!)
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.getByText('Bearer typed')).toBeInTheDocument()
+  })
+})
+
+describe('ID-25: re-pointing a saved provider asks for the password (review of 1.6)', () => {
+  const SAVED = { ...PROVIDER, id: 'compat-3', apiKey: '••••••••1234', baseUrl: 'https://llm.example.com/v1' }
+  const STEP_UP = { ok: false, status: 403, json: async () => ({ error: 'Enter your password to confirm this action.', code: 'step_up_required' }) }
+  const WRONG = { ok: false, status: 403, json: async () => ({ error: 'Password is incorrect', code: 'step_up_failed' }) }
+  const SAVED_OK = { ok: true, status: 200, json: async () => ({}) }
+
+  beforeEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    toastSuccess.mockReset()
+    toastError.mockReset()
+  })
+  afterEach(cleanup)
+
+  /** Answers the saves in order; the health probe always answers healthy. */
+  function sequence(...answers: unknown[]) {
+    const queue = [...answers]
+    return vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/agent/health') return { ok: true, status: 200, json: async () => ({ status: 'healthy' }) } as Response
+      return queue.shift() as Response
+    })
+  }
+  const saves = (fetchMock: ReturnType<typeof sequence>) =>
+    fetchMock.mock.calls.filter(([u]) => String(u) !== '/api/agent/health').map(([, init]) => JSON.parse(String((init as RequestInit).body)))
+
+  async function rePoint() {
+    const onSave = vi.fn()
+    render(<LlmProviderForm userId="user-1" provider={SAVED} onSave={onSave} onCancel={vi.fn()} />)
+    fireEvent.change(screen.getByPlaceholderText('http://host.docker.internal:11434/v1'), { target: { value: 'https://elsewhere.example.net/v1' } })
+    fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'sk-typed-again' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Update Provider' }))
+    return onSave
+  }
+
+  test('the refused save opens the password dialog; the password goes with the same save, which then succeeds', async () => {
+    const fetchMock = sequence(STEP_UP, SAVED_OK)
+    const onSave = await rePoint()
+    const dialog = await screen.findByRole('dialog')
+    expect(dialog).toHaveTextContent('new address')
+    expect(onSave).not.toHaveBeenCalled()
+    expect(toastError).not.toHaveBeenCalled()
+
+    fireEvent.change(screen.getByLabelText('Your password'), { target: { value: 'my-password' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(onSave).toHaveBeenCalled())
+    const [first, second] = saves(fetchMock)
+    expect(first.stepUpPassword).toBeUndefined()
+    expect(second).toMatchObject({ baseUrl: 'https://elsewhere.example.net/v1', apiKey: 'sk-typed-again', stepUpPassword: 'my-password' })
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  test('a wrong password keeps the dialog open with the reason, and nothing is saved', async () => {
+    sequence(STEP_UP, WRONG)
+    const onSave = await rePoint()
+    await screen.findByRole('dialog')
+    fireEvent.change(screen.getByLabelText('Your password'), { target: { value: 'guess' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    expect(await screen.findByText(/Password is incorrect/)).toBeInTheDocument()
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    expect(onSave).not.toHaveBeenCalled()
   })
 })

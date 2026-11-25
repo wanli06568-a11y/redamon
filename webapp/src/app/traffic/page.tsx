@@ -4,7 +4,8 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { Network, PanelRightOpen, Copy, Settings } from 'lucide-react'
 import { useProject } from '@/providers/ProjectProvider'
-import { useAuth } from '@/providers/AuthProvider'
+import { useCan } from '@/hooks/useCan'
+import { useRefusal } from '@/hooks/useRefusal'
 import { Drawer, useToast, useAlertModal, WikiInfoButton } from '@/components/ui'
 import { TrafficCaptureStatus } from '@/components/traffic/TrafficCaptureStatus'
 import { TrafficMindSettingsModal } from '@/components/traffic/TrafficMindSettingsModal'
@@ -64,7 +65,9 @@ function toCurl(d: TrafficDetail): string {
 
 export default function TrafficPage() {
   const { projectId, userId, currentProject, isLoading: projectLoading } = useProject()
-  const { isAdmin } = useAuth()
+  const canManageCapture = useCan('platform:traffic_capture')
+  // A read share with Raw data & files reads and exports the owner's traffic and deletes none (4.11).
+  const deleteRefusal = useRefusal('traffic:delete', projectId)?.text ?? null
   const router = useRouter()
   const toast = useToast()
 
@@ -72,6 +75,9 @@ export default function TrafficPage() {
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [settingsOpen, setSettingsOpen] = useState(false)
+  // Bumped when the settings dialog closes: its matrix may have switched this project's capture,
+  // so the status in the top bar reads the project again.
+  const [statusRead, setStatusRead] = useState(0)
 
   const list = useTrafficList(projectId, filters)
   const facets = useTrafficFacets(projectId)
@@ -183,25 +189,34 @@ export default function TrafficPage() {
         <WikiInfoButton target="https://github.com/samugit83/redamon/wiki/TrafficMind" title="Open TrafficMind wiki page" />
         <div className={styles.spacer} />
         {projectId && (
-          <TrafficCaptureStatus projectId={projectId} projectName={currentProject?.name} />
+          <TrafficCaptureStatus key={statusRead} projectId={projectId} projectName={currentProject?.name} />
         )}
         <span className={styles.count}>{total.toLocaleString()} transactions</span>
         <a className={styles.pageBtn} href={exportUrl('csv')}>Export CSV</a>
         <a className={styles.pageBtn} href={exportUrl('json')}>Export JSON</a>
         {selected.size > 0 && (
-          <button className={styles.clearBtn} onClick={handleDeleteSelected}>Delete selected ({selected.size})</button>
+          <button className={styles.clearBtn} onClick={handleDeleteSelected} disabled={!!deleteRefusal}
+            title={deleteRefusal ?? undefined}>Delete selected ({selected.size})</button>
         )}
         {total > 0 && (
-          <button className={styles.clearBtn} onClick={handleDeleteAllMatching}>Delete all matching</button>
+          <button className={styles.clearBtn} onClick={handleDeleteAllMatching} disabled={!!deleteRefusal}
+            title={deleteRefusal ?? undefined}>Delete all matching</button>
         )}
-        {isAdmin && (
-          <button className={styles.settingsBtn} onClick={() => setSettingsOpen(true)} title="TrafficMind global settings (admin)">
+        {canManageCapture && (
+          <button className={styles.settingsBtn} onClick={() => setSettingsOpen(true)} title="TrafficMind global settings">
             <Settings size={15} /> Settings
           </button>
         )}
       </div>
 
-      <TrafficMindSettingsModal isOpen={settingsOpen} onClose={() => setSettingsOpen(false)} userId={userId} />
+      {/* Mounted only for platform:traffic_capture: it reads the global capture settings on open. */}
+      {canManageCapture && (
+        <TrafficMindSettingsModal
+          isOpen={settingsOpen}
+          onClose={() => { setSettingsOpen(false); setStatusRead((n) => n + 1) }}
+          userId={userId}
+        />
+      )}
 
       {/* Filters */}
       <div className={styles.filters}>

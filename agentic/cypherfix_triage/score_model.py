@@ -53,7 +53,7 @@ from urllib.parse import urlparse
 
 #: Bump on ANY change to a table, a threshold or a rule below. Stored with each
 #: run so two runs are only comparable when this matches.
-SCORE_MODEL_VERSION = "v3.10.0"
+SCORE_MODEL_VERSION = "v3.12.0"
 
 
 # ===========================================================================
@@ -397,6 +397,18 @@ SECURITY_CHECK_CLASSES = {
     "tls_wildcard_overbroad": FindingClass("misconfig", 0.3, 0.3, caps_impact=True),
     "tls_weak_version_supported": FindingClass("misconfig", 0.3, 0.3, caps_impact=True),
     "tls_weak_cipher_supported": FindingClass("misconfig", 0.3, 0.3, caps_impact=True),
+    # Page Content (item 5), on the rows of the findings they resemble: an open
+    # console or an installer anyone can finish runs code like an exposed debug
+    # console; a debug page or a listing leaks like a debug error page; a
+    # deleted-service page is a takeover; a defacement is someone else's write.
+    "open_console": FindingClass("rce", 0.7, 0.75),
+    "unfinished_installer": FindingClass("rce", 0.7, 0.75),
+    "debug_page": FindingClass("info_disclosure", 0.3, 0.3, caps_impact=True),
+    "directory_listing": FindingClass("info_disclosure", 0.3, 0.3, caps_impact=True),
+    "takeover_error_page": FindingClass("takeover", 0.7, 0.75),
+    "defaced_page": FindingClass("unauthenticated_access", 0.5, 0.75),
+    "dev_server": FindingClass("misconfig", 0.3, 0.3, caps_impact=True),
+    "test_certificate": FindingClass("misconfig", 0.3, 0.3, caps_impact=True),
 }
 
 #: Secret class by detector / secret_type. The `identifier` row is the fix for
@@ -505,6 +517,27 @@ ROUTE_EXPOSURE_CLASSES = {
     "debug_error_page": FindingClass("info_disclosure", 0.3, 0.3, caps_impact=True),
     "exposed_route_catalog": FindingClass("info_disclosure", 0.3, 0.3, caps_impact=True),
 }
+
+#: urlscan history (source "urlscan_leak") `type` -> class. A public record of
+#: what someone opened, never confirmed live by RedAmon: likelihood stays below
+#: the confirmed rows, and the history writer already caps severity at high.
+#: Routed by source BEFORE the type and exploitable-class gates, since
+#: `_is_exploitable_class` matches substrings and "takeover_page_seen" would
+#: otherwise read as a confirmed takeover by its name.
+URLSCAN_LEAK_CLASSES = {
+    "leaked_one_time_link": FindingClass("credential_exposure", 0.4, 0.75),
+    "sensitive_file_seen": FindingClass("data_exposure", 0.4, 0.75),
+    "open_redirect_seen": FindingClass("open_redirect", 0.3, 0.3, caps_impact=True),
+    "takeover_page_seen": FindingClass("possible_takeover", 0.4, 0.75),
+    "open_console_seen": FindingClass("rce", 0.4, 0.75),
+    "installer_seen": FindingClass("rce", 0.4, 0.75),
+    "debug_page_seen": FindingClass("info_disclosure", 0.3, 0.3, caps_impact=True),
+    "directory_listing_seen": FindingClass("info_disclosure", 0.3, 0.3, caps_impact=True),
+    "dev_server_seen": FindingClass("misconfig", 0.2, 0.3, caps_impact=True),
+    "test_certificate_seen": FindingClass("misconfig", 0.2, 0.3, caps_impact=True),
+    "defaced_page_seen": FindingClass("unauthenticated_access", 0.4, 0.75),
+}
+URLSCAN_LEAK_DEFAULT = FindingClass("urlscan_history", 0.2, 0.3, caps_impact=True)
 
 #: Directly exploitable classes. Reaching one of these, CONFIRMED, is the 0.7
 #: row of the L table.
@@ -616,6 +649,8 @@ CONFIDENCE_BY_SOURCE = {
     "zoomeye": 0.4,
     "uncover": 0.4,
     "urlscan": 0.4,
+    # urlscan's history: a public record of what someone opened, not a test
+    "urlscan_leak": 0.4,
     "otx": 0.4,
     "vulners": 0.4,
     "nvd": 0.4,
@@ -662,6 +697,13 @@ SECURITY_CHECK_CONFIDENCE = {
     "kubernetes_api_exposed": (0.6, "a keyword in the /api response, not a verified API"),
     "ip_api_exposed": (0.6, "an API inferred from a status code or a content type"),
     "no_rate_limiting": (0.6, "ten logins went unthrottled; a limit may start later"),
+    # A page title is strong evidence of what the page is, not proof of access.
+    "open_console": (0.75, "the page title names a console; the console itself was not used"),
+    "unfinished_installer": (0.75, "the page title names an installer; it was not completed"),
+    "debug_page": (0.75, "the page title names a debug page"),
+    "directory_listing": (0.75, "the page title names a folder listing"),
+    "defaced_page": (0.75, "the page title says the site was defaced"),
+    "takeover_error_page": (0.75, "the page is the provider's deleted-service page; the name was not claimed"),
 }
 
 #: waf_bypass by the `detection_method` the producer recorded. A node with none
@@ -743,9 +785,13 @@ class ProjectFacts:
     #: IP addresses no current DNS name of the target points at (never an
     #: IP-mode target, which the operator listed by address)
     no_dns_name_hosts: set = field(default_factory=set)
-    #: hosts the run skipped (a tripped breaker), lower-case names and
-    #: addresses: not re-checked, so their reachability is unknown
+    #: hosts the run skipped whole (a tripped breaker's bare-host key),
+    #: lower-case names and addresses: not re-checked, so the reachability of
+    #: every finding on them is unknown
     skipped_hosts: set = field(default_factory=set)
+    #: (host, port number) the run skipped (a `host:port` key): unknown for the
+    #: findings on that port only
+    skipped_ports: set = field(default_factory=set)
     #: DNS name -> the attribution tags of the IPs it currently resolves to,
     #: '' for an IP no run has attributed yet
     name_ownership: dict = field(default_factory=dict)
@@ -882,7 +928,23 @@ def _passive_unconfirmed(finding: dict) -> bool:
     """A passive CVE no port scan of this run confirmed open."""
     verdict = finding.get("port_confirmed")
     return (_lower(finding.get("source")) in PASSIVE_CVE_SOURCES
-            and not (verdict is True or _lower(verdict) == "true"))
+            and (_ip_left_the_run(finding)
+                 or not (verdict is True or _lower(verdict) == "true")))
+
+
+def _ip_left_the_run(finding: dict) -> bool:
+    """A passive CVE whose IP has no node in the project's graph any more.
+
+    A full run rebuilds the IP nodes from its own targets, and the
+    positive-coverage prune keeps a passive CVE on an IP it did not re-check,
+    so the CVE outlives its IP: nothing of this run says whether it is
+    reachable, and its `port_confirmed` is the last run's that had the IP. A
+    row without `target_ip_in_graph` (no `target_ip`, an older reader) is not
+    one.
+    """
+    present = finding.get("target_ip_in_graph")
+    return (_lower(finding.get("source")) in PASSIVE_CVE_SOURCES
+            and (present is False or _lower(present) == "false"))
 
 
 def _validator_rejected_it(finding: dict) -> bool:
@@ -963,6 +1025,15 @@ def detector_key(finding: dict) -> str:
         check = part(finding.get("type"), finding.get("name"))
         return f"check:{check}" if check else "security_check"
 
+    if source == "urlscan_leak":
+        # Per type AND kind: a "false positive" on a folder listing, or on a
+        # config file, must not teach down leaked reset links or .env files.
+        kind_type = part(finding.get("type"))
+        kind = part(finding.get("finding_kind"))
+        if kind:
+            return f"urlscan_leak:{kind_type}:{kind}"
+        return f"urlscan_leak:{kind_type}" if kind_type else "urlscan_leak"
+
     if label in ("Secret", "GithubSecret", "GithubSensitiveFile",
                  "MultiscannerFinding") or source in ("trufflehog", "github_hunt"):
         detector = part(finding.get("detector_name"), finding.get("secret_type"),
@@ -1034,6 +1105,11 @@ def _rule_confidence(finding: dict, facts: ProjectFacts) -> Factor:
 
     if is_proven(finding, facts):
         return Factor(1.0, "proven: an exploit or a validated credential")
+
+    # Keyed on the type, not the source: origin discovery and the security
+    # check MERGE the same waf_bypass node, and `source` is set on create only.
+    if _lower(finding.get("type")) == "waf_bypass" and _truthy(finding.get("file_match")):
+        return Factor(0.9, "the suspect served the site's own build file byte for byte")
 
     if source == "security_check":
         return _security_check_confidence(finding)
@@ -1303,6 +1379,14 @@ def _best_cve_intel(cve_ids: Iterable[str], intel: dict) -> dict:
 
 
 def _is_exploitable_class(finding: dict, klass: FindingClass) -> bool:
+    if _lower(finding.get("source")) == "urlscan_leak":
+        # A historical record: its type names what was seen, not a weakness a
+        # tool reached ("takeover_page_seen" is not a takeover).
+        return klass.name in EXPLOITABLE_CLASSES
+    if _lower(finding.get("type")) == "takeover_error_page":
+        # A provider that now asks for a DNS verification record (Netlify,
+        # Azure, Shopify, Fastly) leaves the name dangling, not claimable.
+        return _lower(finding.get("outcome")) != "dangling_dns"
     haystack = " ".join([
         _lower(finding.get("category")),
         _lower(finding.get("type")),
@@ -1431,12 +1515,19 @@ def _host_address(host: str) -> str:
 
 
 def reach(finding: dict, facts: ProjectFacts, cvss: Cvss) -> Factor:
-    """R, capped when the IP attribution tag says the address may not be the target's.
+    """R, capped when the IP attribution tag says the address may not be the
+    target's, or when a passive CVE's IP is no longer in the graph.
 
     The cap reads the IP itself (or a URL on it), never a hostname: a site
     served through a CDN is still the target's application.
     """
     factor = _reach(finding, facts, cvss)
+    if _ip_left_the_run(finding):
+        # Said even when R is already lower: R's evidence is what the reviewer
+        # reads about reach, and this run has no fact about the address at all.
+        return Factor(min(factor.value, LEFT_TARGET_MAX_REACH),
+                      f"the IP is no longer among this run's targets, so reach unknown "
+                      f"({factor.evidence})")
     address = _host_address(finding.get("triage_host") or finding.get("host") or "")
     if address in facts.shared_edge_hosts and factor.value > SHARED_EDGE_MAX_REACH:
         return Factor(SHARED_EDGE_MAX_REACH,
@@ -1531,8 +1622,7 @@ _ATTRIBUTED_TAGS = frozenset({"dedicated", "unknown"})
 
 def _gate_name(host: str) -> str:
     """The host's name or address, lower-case, with no scheme, port or IPv6
-    brackets: how the coverage record spells a skipped host
-    (circuit_breaker.hostname_of) and how the IP and DNS facts are keyed."""
+    brackets: how the skipped-host facts and the IP and DNS facts are keyed."""
     text = str(host or "").strip()
     if "://" in text:
         try:
@@ -1546,6 +1636,41 @@ def _gate_name(host: str) -> str:
     return text.lower()
 
 
+#: circuit_breaker._DEFAULT_PORTS (recon image, not importable here): the port
+#: a skipped key gives a URL that names none.
+_SCHEME_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443, "ftp": 21}
+
+
+def _gate_port(finding: dict, host: str) -> int:
+    """The port a finding sits on, as circuit_breaker.host_key keys it: the
+    row's target_port, else the port its host spelling names, a URL's scheme
+    default included. 0 for a finding on the host itself."""
+    port = as_int(finding.get("target_port"), 0)
+    if port > 0:
+        return port
+    text = str(host or "").strip()
+    if "://" in text:
+        try:
+            parts = urlparse(text)
+            return parts.port or _SCHEME_PORTS.get(parts.scheme.lower(), 0)
+        except ValueError:
+            return 0
+    if text.startswith("["):
+        rest = text.partition("]")[2]
+        return max(0, as_int(rest[1:], 0)) if rest.startswith(":") else 0
+    if text.count(":") == 1:
+        return max(0, as_int(text.partition(":")[2], 0))
+    return 0
+
+
+def _skipped(facts: ProjectFacts, name: str, port: int) -> bool:
+    """Did the run skip what this finding sits on? A bare-host key covers the
+    whole host, a `host:port` key only that port: one dead port must not turn
+    every finding on its address unknown."""
+    return bool(name) and (name in facts.skipped_hosts
+                           or (port > 0 and (name, port) in facts.skipped_ports))
+
+
 def _behind_a_login(facts: ProjectFacts, host: str) -> bool:
     """The matched URL answered, with 401/403: `_reach`'s login rule."""
     return bool(host) and host in facts.live_hosts and host in facts.auth_required_hosts
@@ -1555,16 +1680,20 @@ def _reachable_now(finding: dict, facts: ProjectFacts, cvss: Cvss, host: str,
                    name: str) -> Optional[bool]:
     if host and host in facts.gone_hosts:
         return False
-    if name and name in facts.skipped_hosts:
+    if _skipped(facts, name, _gate_port(finding, host)):
         return None
     if _lower(finding.get("source")) in PASSIVE_CVE_SOURCES:
         # A banner is as current as the port scan that found its port again,
         # whatever else on the host answers.
         verdict = finding.get("port_confirmed")
-        if verdict is True or _lower(verdict) == "true":
-            return True
         if verdict is False or _lower(verdict) == "false":
             return False
+        # Only an "open" is discounted: a stale "closed" keeps the finding
+        # resolved (finding_state), and this gate agrees with it.
+        if _ip_left_the_run(finding):
+            return None
+        if verdict is True or _lower(verdict) == "true":
+            return True
         return None
     if _behind_a_login(facts, host):
         # It answered: the login is the impact gate's business.
@@ -1811,6 +1940,9 @@ def _class_for(finding: dict) -> FindingClass:
     # node, so the reason that gate exists does not apply to it.
     if source == "route_exposure":
         return _route_exposure_class(finding)
+    # The same holds for urlscan's history, whose ids no other writer produces.
+    if source == "urlscan_leak":
+        return URLSCAN_LEAK_CLASSES.get(_lower(finding.get("type")), URLSCAN_LEAK_DEFAULT)
 
     # By type before source: origin_discovery MERGEs the same waf_bypass node as
     # security_check and `source` is set on create only, so routing by source

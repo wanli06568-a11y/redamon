@@ -57,9 +57,9 @@ const MUTED_FETCH_CEILING = 2000
  * context, and `triage_ai_quote` is literally quoted target output - it is
  * behind an explicit argument and never travels without the untrusted-data
  * note. No property outside this list reaches a caller (bar `nodeId`, which
- * `graphNodeId` admits only as digits, and the `disposition` and `blocker`
- * derived from the row), which is also what keeps `Secret.matched_text` and
- * its kind off this surface by construction.
+ * `graphNodeId` admits only as digits, the `detector` of a non-Secret, and the
+ * `disposition` and `blocker` derived from the row), which is also what keeps
+ * `Secret.matched_text` and its kind off this surface by construction.
  */
 const FINDING_FIELDS = [
   'id', 'label', 'name', 'severity', 'source', 'location', 'host', 'section',
@@ -97,6 +97,12 @@ function projectFinding(raw: TriageFinding, includeQuote: boolean): Record<strin
   }
   const nodeId = graphNodeId(raw.node_id)
   if (nodeId) out.nodeId = nodeId
+  // What kind of finding it is, in the score model's words (`check:waf_bypass`,
+  // `urlscan_leak:leaked_one_time_link:invite`). Not for a Secret, whose kind
+  // stays off this surface.
+  if (raw.label !== 'Secret' && typeof raw.triage_detector === 'string' && raw.triage_detector) {
+    out.detector = raw.triage_detector
+  }
   const section = typeof raw.section === 'number' ? raw.section : null
   if (section !== null) out.sectionName = SECTION_NAMES[section] ?? 'unknown'
   // Can it go in a report? The same answer the report and the board give.
@@ -190,7 +196,7 @@ export async function listFindings(
 ) {
   requireScope(ctx.token, 'recon:read')
   enforceRate(ctx, 'read')
-  await assertMcpProjectAccess(ctx.token.userId, projectId)
+  const project = await assertMcpProjectAccess(ctx.token, projectId, 'R')
 
   const limit = clampLimit(args.limit)
   const offset = Math.max(0, Math.trunc(args.offset ?? 0))
@@ -233,7 +239,7 @@ export async function listFindings(
     ...(args.reviewedVia ? { reviewed_via: args.reviewedVia } : {}),
     ...(args.reviewCurrent ? { review_current: args.reviewCurrent } : {}),
   }
-  const { findings: raw, total } = await listTriageFindings(ctx.token.userId, projectId, want, pushed)
+  const { findings: raw, total } = await listTriageFindings(project.userId, projectId, want, pushed)
   const triageState = await resolveTriageState(
     projectId, raw.some(f => typeof f.triage_run_id === 'string' && f.triage_run_id !== ''))
 
@@ -322,10 +328,10 @@ export async function listMuted(
 ) {
   requireScope(ctx.token, 'triage:read')
   enforceRate(ctx, 'read')
-  await assertMcpProjectAccess(ctx.token.userId, projectId)
+  const project = await assertMcpProjectAccess(ctx.token, projectId, 'R')
 
   const { findings: all, total: exactTotal } =
-    await listMutedFindings(ctx.token.userId, projectId, MUTED_FETCH_CEILING)
+    await listMutedFindings(project.userId, projectId, MUTED_FETCH_CEILING)
   const doc = await loadMutedRuleDoc(projectId)
   // With the agent's uncapped count the total is exact; without it (an older
   // agent), a full window can only say "at least". Saying "42 muted" when

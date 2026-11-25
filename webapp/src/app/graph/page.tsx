@@ -3,11 +3,15 @@
 import { useState, useRef, useCallback, useEffect, useMemo } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { GraphToolbar } from './components/GraphToolbar'
+import {
+  agentStopFailureLabel, agentStopSummary, isEmergencyStopScope, sandboxStopSummary, type EmergencyStopScope,
+} from './components/GraphToolbar/emergencyStopScope'
+import { useOwnSandboxRunning } from './components/GraphToolbar/useOwnSandboxRunning'
 import { FileSystemDrawer } from './components/FileSystemDrawer'
 import { GraphCanvas, AUTO_2D_THRESHOLD } from './components/GraphCanvas'
 import { GraphEmptyState } from './components/GraphEmptyState'
 import { NodeDrawer } from './components/NodeDrawer'
-import { AIAssistantDrawer } from './components/AIAssistantDrawer'
+import { AgentDrawer } from './components/AIAssistantDrawer'
 import type { PendingNodeQuery } from './components/AIAssistantDrawer/types'
 import { PageBottomBar } from './components/PageBottomBar'
 import { ReconConfirmModal } from './components/ReconConfirmModal'
@@ -18,6 +22,8 @@ import { DataTable } from './components/DataTable'
 import { NodeDetailsTable } from './components/NodeDetailsTable'
 import { JsReconTable, exportJsReconCsv, exportJsReconJson, exportJsReconMarkdown } from './components/JsReconTable'
 import type { JsReconData } from './components/JsReconTable'
+import type { GraphData } from './types'
+import type { Conversation } from '@/hooks/useConversations'
 import {
   KillChainTable,
   BlastRadiusTable,
@@ -43,6 +49,7 @@ import { RoeViewer } from './components/RoeViewer'
 import { KaliTerminal } from './components/KaliTerminal'
 import { GraphViews } from './components/GraphViews'
 import { GitHubStarBanner } from './components/GitHubStarBanner'
+import { ProjectWriters } from '@/components/projects/ProjectWriters'
 import { useGraphData, useDimensions, useNodeSelection, useTableData, useGraphViews } from './hooks'
 import { useScanVersions } from './hooks/useScanVersions'
 import { useUnseenCounts } from './hooks/useUnseenCounts'
@@ -66,6 +73,10 @@ import { useTheme, useSession, useReconStatus, useReconSSE, useGvmStatus, useGvm
 import { useErrorToast } from '@/hooks/useErrorToast'
 import { useProjectById } from '@/hooks/useProjects'
 import { useScanStartFailure } from '@/hooks/useScanStartFailure'
+import { usePermissionRefused } from '@/hooks/useCan'
+import { useProjectAccess, useRefusal } from '@/hooks/useRefusal'
+import { OwnerCatalogContext } from '@/hooks/useOwnerCatalog'
+import { useProjectOwnerCatalog } from '@/hooks/useProjectOwnerCatalog'
 import { useDrawerOffsets } from '@/hooks/useDrawerOffsets'
 import { useGraphTypeFilterPrefs, useGraphViewPrefs } from '@/hooks/useUserPreferences'
 import { useProject } from '@/providers/ProjectProvider'
@@ -77,6 +88,7 @@ import { OtherScansModal } from './components/OtherScansModal/OtherScansModal'
 import { parseScanModal } from '@/lib/scanModalLink'
 import { useAlertModal, useToast } from '@/components/ui'
 import { readApiError, toApiError } from '@/lib/apiError'
+import { useProjectFieldSave } from '@/hooks/useProjectFieldSave'
 import {
   downloadScanFile, fetchGvmAvailability, probeScanData, scanFailureToast, type GvmAvailability,
 } from '@/components/scans/scanErrors'
@@ -101,6 +113,15 @@ export default function GraphPage() {
   const { projectId, userId, currentProject, setCurrentProject, isLoading: projectLoading } = useProject()
   // Scan Queue (Phase 3): on a temporary start failure, offer Cancel / Add to queue.
   const { handleStartFailure } = useScanStartFailure(projectId)
+  // What the start routes and the agent socket's ticket ask (route manifest). The buttons and the
+  // drawer refuse on their own; the page keeps a deep link from opening a dialog whose start is refused.
+  const reconRefused = usePermissionRefused('recon:scan', projectId)
+  const gvmRefused = usePermissionRefused('scan:gvm', projectId)
+  const agentRefused = usePermissionRefused('agent:chat', projectId)
+  // A read share (step 4.11) mutes nothing and deletes no node: the mute buttons say whose read access
+  // it is, and node delete is not offered, as on a saved version.
+  const muteRefusal = useRefusal('triage:mute', projectId)
+  const graphEditRefused = usePermissionRefused('graph:edit', projectId)
 
   const [activeView, setActiveView] = useState<ViewMode>('graph')
 
@@ -118,6 +139,12 @@ export default function GraphPage() {
     isLoading: graphPrefsLoading,
   } = useGraphViewPrefs(projectId)
   const [isAIOpen, setIsAIOpen] = useState(false)
+  // On a project the person does not own, scans and agent runs spend the OWNER's keys, models,
+  // skills and MCP servers, so Other Scans and the AI drawer show the owner's, read once here by the
+  // settings form's rule (step 5.7); null for the owner and with sharing off (DV-30). The owner's
+  // models only while the drawer, where they are picked, is open.
+  const ownerCatalog = useProjectOwnerCatalog(projectId, useProjectAccess(projectId), { models: isAIOpen })
+  const readsOwnerCatalog = ownerCatalog !== null
   const [pendingNodeQuery, setPendingNodeQuery] = useState<PendingNodeQuery | null>(null)
   const [isFileSystemOpen, setIsFileSystemOpen] = useState(false)
   const [isReconModalOpen, setIsReconModalOpen] = useState(false)
@@ -199,7 +226,7 @@ export default function GraphPage() {
     [graphViews, currentProject?.scopeGroups],
   )
   const [selectedFilterId, setSelectedFilterId] = useState<string | null>(null)
-  const [filterGraphData, setFilterGraphData] = useState<{ nodes: any[]; links: any[]; projectId: string } | null>(null)
+  const [filterGraphData, setFilterGraphData] = useState<GraphData | null>(null)
   const [filterLoading, setFilterLoading] = useState(false)
 
   // Resolve the Cypher query for the selected filter (stable across graphViews refetches)
@@ -244,20 +271,25 @@ export default function GraphPage() {
   }>({ activeCount: 0, conversations: [] })
 
   useEffect(() => {
+    // The list asks agent:chat (route manifest): without it there is no chat to show and nothing to poll.
+    if (agentRefused) {
+      setAgentSummary({ activeCount: 0, conversations: [] })
+      return
+    }
     if (!projectId || !userId) return
     const fetchStatus = async () => {
       try {
         const res = await fetch(`/api/conversations?projectId=${projectId}&userId=${userId}`)
         if (!res.ok) return
-        const convs = await res.json()
-        const active = convs.filter((c: any) => c.agentRunning)
+        const convs: Conversation[] = await res.json()
+        const active = convs.filter((c) => c.agentRunning)
         setAgentSummary({ activeCount: active.length, conversations: convs })
       } catch { /* ignore fetch errors */ }
     }
     fetchStatus()
     const interval = setInterval(fetchStatus, 5000)
     return () => clearInterval(interval)
-  }, [projectId, userId])
+  }, [projectId, userId, agentRefused])
 
   // Tunnel status polling - check every 10s which tunnels are active
   const [tunnelStatus, setTunnelStatus] = useState<TunnelStatus>()
@@ -274,9 +306,10 @@ export default function GraphPage() {
     return () => clearInterval(interval)
   }, [])
 
-  // Check if user has a GitHub access token configured in global settings
+  // Check if user has a GitHub access token configured in global settings (the owner's, on a
+  // project the person does not own: answered by the owner catalog).
   useEffect(() => {
-    if (!userId) return
+    if (!userId || readsOwnerCatalog) return
     const checkToken = async () => {
       try {
         const res = await fetch(`/api/users/${userId}/settings`)
@@ -287,7 +320,8 @@ export default function GraphPage() {
       } catch { /* ignore */ }
     }
     checkToken()
-  }, [userId])
+  }, [userId, readsOwnerCatalog])
+  const githubTokenSet = ownerCatalog ? ownerCatalog.catalog?.keys.githubAccessToken === true : hasGithubToken
 
   // Recon status hook - must be before useGraphData to provide isReconRunning
   const {
@@ -605,11 +639,14 @@ export default function GraphPage() {
   // the only place that knows which source is selected and whether it is
   // populated. Duplicating that here could only disagree with it.
 
-  // Active sessions hook - polls kali-sandbox session list
+  // The sessions and jobs of every Kali sandbox the viewer may see
   const activeSessions = useActiveSessions({
     enabled: true,
     fastPoll: activeView === 'sessions',
   })
+  const refetchSessions = activeSessions.refetch
+  const ownSandbox = useOwnSandboxRunning(!!projectId)
+  const isKaliActive = ownSandbox.running || activeSessions.totalCount > 0 || activeSessions.jobs.length > 0
 
   // ── Table view state (lifted from DataTable) ──────────────────────────
   const tableRows = useTableData(data)
@@ -1208,54 +1245,27 @@ export default function GraphPage() {
   // and hand it the seed message. The drawer sends it once that socket is up.
   const handleStartAgentSession = useCallback((request: string, context: string, nodeLabel: string) => {
     clearSelection()
+    // The drawer shows the refusal; a fresh session and a seeded message would wait there for nothing.
+    if (agentRefused) {
+      setIsAIOpen(true)
+      return
+    }
     resetSession()
     setIsAIOpen(true)
     setPendingNodeQuery({ token: Date.now(), nodeLabel, context, request })
-  }, [clearSelection, resetSession])
+  }, [clearSelection, resetSession, agentRefused])
 
   const handlePendingNodeQueryConsumed = useCallback(() => setPendingNodeQuery(null), [])
 
-  const handleToggleStealth = useCallback(async (newValue: boolean) => {
-    if (!projectId) return
-    try {
-      const res = await fetch(`/api/projects/${projectId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ stealthMode: newValue }),
-      })
-      if (!res.ok) {
-        toast.error((await readApiError(res, 'Could not change Stealth Mode')).message)
-        return
-      }
-      if (currentProject) {
-        setCurrentProject({ ...currentProject, stealthMode: newValue })
-      }
-    } catch (error) {
-      console.error('Failed to toggle stealth mode:', error)
-      toast.error(toApiError(error, 'Could not change Stealth Mode').message)
-    }
-  }, [projectId, currentProject, setCurrentProject, toast])
+  const saveProjectField = useProjectFieldSave(projectId, currentProject, setCurrentProject)
 
-  const handleModelChange = useCallback(async (modelId: string) => {
-    if (!projectId) return
-    try {
-      const res = await fetch(`/api/projects/${projectId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ agentOpenaiModel: modelId }),
-      })
-      if (!res.ok) {
-        toast.error((await readApiError(res, 'Could not change the agent model')).message)
-        return
-      }
-      if (currentProject) {
-        setCurrentProject({ ...currentProject, agentOpenaiModel: modelId })
-      }
-    } catch (error) {
-      console.error('Failed to change model:', error)
-      toast.error(toApiError(error, 'Could not change the agent model').message)
-    }
-  }, [projectId, currentProject, setCurrentProject, toast])
+  const handleToggleStealth = useCallback(
+    (newValue: boolean) => saveProjectField('stealthMode', newValue, 'Could not change Stealth Mode'),
+    [saveProjectField])
+
+  const handleModelChange = useCallback(
+    (modelId: string) => saveProjectField('agentOpenaiModel', modelId, 'Could not change the agent model'),
+    [saveProjectField])
 
   const handleStartRecon = useCallback(() => {
     setIsReconModalOpen(true)
@@ -1297,6 +1307,11 @@ export default function GraphPage() {
     if (scanParam && projectId) {
       if (scanParam === 'gvm') { setGvmConfirmAttempted(false); setIsGvmModalOpen(true) }
       else setIsOtherScansModalOpen(true)
+      router.replace(`/graph?project=${projectId}`)
+    }
+    // AI Navigator's "Open the AI Agent": the drawer shows its own refusal when the agent is refused.
+    if (searchParams.get('agent') === 'open' && projectId) {
+      setIsAIOpen(true)
       router.replace(`/graph?project=${projectId}`)
     }
   }, [searchParams, projectId, router])
@@ -1576,6 +1591,20 @@ export default function GraphPage() {
     }
   }, [isEmergencyPausing, isAnyPipelineRunning])
 
+  // Whose agent runs a press stops (every user's for an admin, otherwise the person's
+  // own), for the tooltip. A failed read leaves it unknown and the tooltip says both.
+  const [emergencyStopScope, setEmergencyStopScope] = useState<EmergencyStopScope | undefined>()
+  useEffect(() => {
+    let live = true
+    fetch('/api/agent/emergency-stop-all')
+      .then(res => (res.ok ? res.json() : null))
+      .then(answer => { if (live && isEmergencyStopScope(answer?.scope)) setEmergencyStopScope(answer.scope) })
+      .catch(() => {})
+    return () => { live = false }
+  }, [])
+
+  // The Retry of a sandbox stop that did not happen presses again (the stop is idempotent).
+  const emergencyPauseRef = useRef<(() => Promise<void>) | null>(null)
   const handleEmergencyPauseAll = useCallback(async () => {
     setIsEmergencyPausing(true)
     // Each target answers with the reason it did not stop, or null when it did:
@@ -1611,19 +1640,43 @@ export default function GraphPage() {
         tasks.push(stopPartialRecon(run.run_id).then(r => { if (!r) partialFailed = true; return null }, () => { partialFailed = true; return null }))
       }
     }
-    // Stop all running AI agent conversations
+    // Stop the AI agent runs the person may stop: every user's, or their own.
+    let agentSummary: string | null = null
+    let sandboxes: ReturnType<typeof sandboxStopSummary> = null
+    const agentLabel = agentStopFailureLabel(emergencyStopScope)
     tasks.push(fetch('/api/agent/emergency-stop-all', { method: 'POST' }).then(
-      async res => res.ok ? null : `AI agents: ${(await readApiError(res, 'Failed to stop agents')).message}`,
-      err => `AI agents: ${toApiError(err, 'Failed to stop agents').message}`,
+      async res => {
+        // The route names the sandbox outcome on a failed agent call too: read it before the error.
+        const answer = await res.clone().json().catch(() => null)
+        sandboxes = sandboxStopSummary(answer, isEmergencyStopScope(answer?.scope) ? answer.scope : emergencyStopScope)
+        if (!res.ok) return `${agentLabel}: ${(await readApiError(res, 'Failed to stop agents')).message}`
+        if (isEmergencyStopScope(answer?.scope)) setEmergencyStopScope(answer.scope)
+        agentSummary = agentStopSummary(answer)
+        return null
+      },
+      err => `${agentLabel}: ${toApiError(err, 'Failed to stop agents').message}`,
     ))
     const failures = (await Promise.allSettled(tasks))
       .map(r => r.status === 'fulfilled' ? r.value : `${toApiError(r.reason, 'request failed').message}`)
       .filter((f): f is string => !!f)
+    const sandboxOutcome = sandboxes as ReturnType<typeof sandboxStopSummary>
     if (failures.length) toast.error(failures.join('; '), 'Emergency pause: not everything stopped')
+    if (sandboxOutcome && !sandboxOutcome.ok) {
+      // A stop the orchestrator did not do is never retried by itself: the press offers it.
+      toast.addToast({
+        type: 'error', title: 'Emergency pause: Kali sandboxes not stopped', message: sandboxOutcome.text, duration: 0,
+        action: { label: 'Retry', onClick: () => { void emergencyPauseRef.current?.() } },
+      })
+    }
+    const summary = [agentSummary, sandboxOutcome?.ok ? sandboxOutcome.text : null].filter(Boolean).join(' ')
+    if (summary) toast.info(summary)
+    ownSandbox.refresh()
+    void refetchSessions()
     // The recon hooks keep their reason for the next render (see reportReconFailure).
     if (reconFailed) reportReconFailure('Emergency pause: recon did not pause', 'recon')
     if (partialFailed) reportReconFailure('Emergency pause: a partial recon did not stop', 'partial')
-  }, [reconState?.status, gvmState?.status, githubHuntState?.status, trufflehogRuns, activePartialRecons, pauseRecon, pauseGvm, pauseGithubHunt, stopTrufflehog, stopPartialRecon, getGvmActionError, getGithubActionError, getTrufflehogActionError, reportReconFailure, toast])
+  }, [reconState?.status, gvmState?.status, githubHuntState?.status, trufflehogRuns, activePartialRecons, pauseRecon, pauseGvm, pauseGithubHunt, stopTrufflehog, stopPartialRecon, getGvmActionError, getGithubActionError, getTrufflehogActionError, reportReconFailure, toast, emergencyStopScope, ownSandbox.refresh, refetchSessions])
+  useEffect(() => { emergencyPauseRef.current = handleEmergencyPauseAll }, [handleEmergencyPauseAll])
 
   // Show message if no project is selected
   if (!projectLoading && !projectId) {
@@ -1722,7 +1775,9 @@ export default function GraphPage() {
         // Emergency Pause All
         onEmergencyPauseAll={handleEmergencyPauseAll}
         isAnyPipelineRunning={isAnyPipelineRunning}
+        isKaliActive={isKaliActive}
         isEmergencyPausing={isEmergencyPausing}
+        emergencyStopScope={emergencyStopScope}
         tunnelStatus={tunnelStatus}
         // Scan Timeline (version switch)
         scanVersions={scanVersions}
@@ -1736,11 +1791,12 @@ export default function GraphPage() {
         agentConversations={agentSummary.conversations}
       />
 
+      <OwnerCatalogContext.Provider value={ownerCatalog}>
       <OtherScansModal
         isOpen={isOtherScansModalOpen}
         onClose={() => setIsOtherScansModalOpen(false)}
         hasReconData={hasReconData}
-        hasGithubToken={hasGithubToken}
+        hasGithubToken={githubTokenSet}
         // Scan Timeline: past versions are read-only; the raw JSON is latest-only.
         viewingPastVersion={isViewingPastVersion}
         isActivatingVersion={isActivatingVersion}
@@ -1784,6 +1840,9 @@ export default function GraphPage() {
         projectId={projectId || undefined}
         isSupplyChainLogsOpen={activeLogsDrawer === 'supplyChain'}
       />
+      </OwnerCatalogContext.Provider>
+
+      <ProjectWriters projectId={projectId} />
 
       <ViewTabs
         activeView={activeView}
@@ -1841,7 +1900,7 @@ export default function GraphPage() {
             node={selectedNode}
             isOpen={drawerOpen}
             onClose={clearSelection}
-            onDeleteNode={isViewingPastVersion ? undefined : handleDeleteNode}
+            onDeleteNode={isViewingPastVersion || graphEditRefused ? undefined : handleDeleteNode}
             expandedChild={expandedChild}
             onExpandChild={expandChild}
             onCollapseChild={collapseChild}
@@ -2017,9 +2076,10 @@ export default function GraphPage() {
               sessions={activeSessions.sessions}
               jobs={activeSessions.jobs}
               nonMsfSessions={activeSessions.nonMsfSessions}
-              agentBusy={activeSessions.agentBusy}
+              busyInstances={activeSessions.busyInstances}
               isLoading={activeSessions.isLoading}
               error={activeSessions.error}
+              unavailable={activeSessions.unavailableCount}
               projectId={projectId || ''}
               onInteract={activeSessions.interactWithSession}
               onKillSession={activeSessions.killSession}
@@ -2132,7 +2192,7 @@ export default function GraphPage() {
           isOpen={activeLogsDrawer === `partialRecon:${run.run_id}`}
           onClose={() => setActiveLogsDrawer(null)}
           logs={partialReconLogsMap[run.run_id] || []}
-          currentPhase={partialReconPhaseMap[run.run_id]?.phase || null}
+          currentPhase={WORKFLOW_TOOLS.find(t => t.id === run.tool_id)?.label || run.tool_id || null}
           currentPhaseNumber={partialReconPhaseMap[run.run_id]?.phaseNumber || null}
           status={(run.status as ReconStatus) || 'idle'}
           errorMessage={run.error}
@@ -2146,7 +2206,8 @@ export default function GraphPage() {
         />
       ))}
 
-      <AIAssistantDrawer
+      <OwnerCatalogContext.Provider value={ownerCatalog}>
+      <AgentDrawer
         isOpen={isAIOpen}
         onClose={handleCloseAI}
         userId={userId || ''}
@@ -2169,6 +2230,7 @@ export default function GraphPage() {
         pendingNodeQuery={pendingNodeQuery}
         onPendingNodeQueryConsumed={handlePendingNodeQueryConsumed}
       />
+      </OwnerCatalogContext.Provider>
 
       <FileSystemDrawer
         isOpen={isFileSystemOpen}
@@ -2177,7 +2239,7 @@ export default function GraphPage() {
       />
 
       <ReconConfirmModal
-        isOpen={isReconModalOpen}
+        isOpen={isReconModalOpen && !reconRefused}
         onClose={() => setIsReconModalOpen(false)}
         onConfirm={handleConfirmRecon}
         projectName={currentProject?.name || 'Unknown'}
@@ -2203,7 +2265,7 @@ export default function GraphPage() {
       />
 
       <GvmConfirmModal
-        isOpen={isGvmModalOpen}
+        isOpen={isGvmModalOpen && !gvmRefused}
         onClose={() => setIsGvmModalOpen(false)}
         onConfirm={handleConfirmGvm}
         projectName={currentProject?.name || 'Unknown'}
@@ -2241,7 +2303,8 @@ export default function GraphPage() {
   return (
     <MuteNodeProvider
       projectId={projectId}
-      readOnly={isViewingPastVersion}
+      readOnly={isViewingPastVersion || muteRefusal !== null}
+      readOnlyReason={isViewingPastVersion ? undefined : muteRefusal?.text}
       onViewMuted={viewMutedNodes}
       onGraphChanged={refetchGraph}
       onOpenMuteRules={openMuteRulesKind}

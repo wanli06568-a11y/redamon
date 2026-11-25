@@ -94,6 +94,8 @@ Every AI signal is a property annotation on existing graph nodes (Endpoint, Tech
     // --- JS recon ---
     jsReconEnabled: true,
     jsReconAiSdkDetectionEnabled: true,
+    jsReconTrufflehogEnabled: true,
+    jsReconTrufflehogResults: ['verified', 'unknown', 'unverified'],
 
     // --- Vuln / security ---
     nucleiEnabled: true,
@@ -120,7 +122,6 @@ Every AI signal is a property annotation on existing graph nodes (Endpoint, Tech
     aiSurfaceReconVectorDbReadEnabled: true,
     aiSurfaceReconJuliusProbePackEnabled: true,
     aiSurfaceReconLatencyBaselineEnabled: true,
-    aiSurfaceReconCacheEnabled: true,
     aiSurfaceReconProbePackVersion: 'latest',
   },
 }

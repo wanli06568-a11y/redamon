@@ -23,6 +23,16 @@ import {
 import { DENY_REASON_DOC } from '@/lib/reconSettings/filter'
 import { field, type RegistryField } from '@/lib/reconSettings/registry'
 import { validateValue } from '@/lib/reconSettings/validators'
+import { isLoopModel } from '@/lib/agentInTheLoop'
+
+/**
+ * A preset is applied by people who often do not read it, so it must not
+ * choose the brain: a loop model is refused on save over MCP, dropped from a UI
+ * save or an import, and never written by an apply (applyPresetSettings).
+ */
+const LOOP_MODEL_KEYS: ReadonlySet<string> = new Set(['agentOpenaiModel', 'aiPipelineModel'])
+const PRESET_LOOP_REFUSAL =
+  'cannot be Agent in the Loop: a preset cannot choose it; a person selects it in the project form'
 import { validateCrossFieldRules } from '@/lib/reconSettings/crossField'
 import { JEV_VERIFY_FAILED, jevSwitchedOn, validateJevEngineChange } from '@/lib/reconSettings/jevEngine'
 
@@ -64,6 +74,9 @@ export function presetNameKey(name: string): string {
  * A caller told only "not allowed" goes looking for the wrong fix.
  */
 function exclusionReason(key: string, spec: RegistryField): string {
+  if (spec.validator === 'provider_reference') {
+    return `'${key}' is an account-scoped provider selection. Select it explicitly on the receiving project.`
+  }
   if (spec.mcp === 'create_only') {
     return `'${key}' is part of the engagement scope, which a preset never carries: a preset ` +
       'loaded into another project would re-point it. It is fixed at creation by create_project.'
@@ -92,6 +105,7 @@ function exclusionReason(key: string, spec: RegistryField): string {
  * may only name a built-in preset.
  */
 function checkPresetValue(key: string, spec: RegistryField, value: unknown, projectId?: string): string | null {
+  if (LOOP_MODEL_KEYS.has(key) && isLoopModel(value)) return PRESET_LOOP_REFUSAL
   if (value === null && spec.optional) return null
   if (key === 'reconPresetId') {
     return typeof value === 'string' && getPresetById(value)
@@ -174,7 +188,16 @@ export function presetSettingsForStorage(
   if (Buffer.byteLength(JSON.stringify(settings), 'utf8') > PRESET_MAX_BYTES) {
     return { ok: false, error: `A preset is at most ${PRESET_MAX_BYTES / 1024} KiB` }
   }
-  return { ok: true, settings, dropped: ignoredKeys.length }
+  // Saved from a loop project's form: keep the preset, without the brain. An
+  // apply then keeps each project's own model (KEPT_WHEN_ABSENT).
+  let dropped = ignoredKeys.length
+  for (const key of LOOP_MODEL_KEYS) {
+    if (isLoopModel(settings[key])) {
+      delete settings[key]
+      dropped += 1
+    }
+  }
+  return { ok: true, settings, dropped }
 }
 
 export type ResolvedPreset =
@@ -394,15 +417,15 @@ export async function validateApplication(
   if (crossField) return { key: '', error: crossField }
   if ('attackSkillConfig' in application.data) application.data.attackSkillConfig = nextRow.attackSkillConfig
 
-  // A saved preset may name an engine flag. Switching a hook onto Jev needs a
-  // token on the project OWNER's account, and the row selected for an apply is
-  // limited to readable fields, so the owner is looked up here, only when a
-  // switch-on is actually in play. The key stays '' so the caller does not tell
-  // the person to re-save the preset: the fix is a token, not a different preset.
+  // Presets cannot choose an account-scoped provider. A switch-on uses the
+  // receiving project's explicit selection, bound to its owner. The empty key
+  // tells the caller to configure the project rather than rewrite the preset.
   if (jevSwitchedOn(currentRow, application.data).length > 0) {
     let owner: string | null = null
     try {
-      owner = (await prisma.project.findUnique({ where: { id: projectId }, select: { userId: true } }))?.userId ?? null
+      const project = await prisma.project.findUnique({ where: { id: projectId }, select: { userId: true, jevProviderId: true } })
+      owner = project?.userId ?? null
+      currentRow = { ...currentRow, jevProviderId: project?.jevProviderId ?? null }
     } catch {
       return { key: '', error: JEV_VERIFY_FAILED.replace(/\.$/, '') }
     }

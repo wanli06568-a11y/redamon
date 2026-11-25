@@ -48,6 +48,8 @@ Bug bounty hunters and pentesters targeting modern web applications built with R
     jsReconConcurrency: 10,
     jsReconValidateKeys: true,
     jsReconValidationTimeout: 5,
+    jsReconTrufflehogEnabled: true,
+    jsReconTrufflehogResults: ['verified', 'unknown', 'unverified'],
     jsReconExtractEndpoints: true,
     jsReconRegexPatterns: true,
     jsReconSourceMaps: true,
@@ -59,7 +61,6 @@ Bug bounty hunters and pentesters targeting modern web applications built with R
     jsReconIncludeFrameworkJs: true,
     jsReconIncludeArchivedJs: true,
     jsReconMinConfidence: 'low',
-    jsReconStandaloneCrawlDepth: 3,
 
     // Katana: deeper crawl for JS discovery
     katanaEnabled: true,

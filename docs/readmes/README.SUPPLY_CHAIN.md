@@ -33,7 +33,7 @@ of RedAmon.
 
 | Layer | Name | What it is | Where it runs | Writes graph nodes? |
 |---|---|---|---|---|
-| **L3** | Agent tools | On-demand tools the AI agent calls mid-engagement | `kali-sandbox` (OSV) + `recon-orchestrator` -> analyzer (GuardDog) | No - returns text to the agent |
+| **L3** | Agent tools | On-demand tools the AI agent calls mid-engagement | the person's Kali sandbox (OSV) + `recon-orchestrator` -> analyzer (GuardDog) | No - returns text to the agent |
 | **L1** | Supply-Chain Scan | Standalone audit of an uploaded SBOM / lockfile | `redamon-supply-chain-PID` (spawned) | Yes - `Package`, `MalPackageFinding` |
 | **L2** | Supply-Chain Recon | Black-box harvest of a live target's served packages | `redamon-recon-PID` (recon GROUP 5.5) | Yes - `Package`, `MalPackageFinding` |
 
@@ -86,7 +86,7 @@ flowchart TB
     end
 
     subgraph L3Z[L3 agent tools]
-      KALI[kali-sandbox - execute_osv_scanner only]
+      KALI[person's Kali sandbox - execute_osv_scanner only]
     end
 
     UI -->|start scan / upload SBOM| ORCH
@@ -168,7 +168,7 @@ scan-spawn path**, TTL-guarded:
 | Full recon (`start_recon`) | Yes - the L2 module runs in GROUP 5.5 |
 | Partial recon | Only for `tool_id == SupplyChainRecon` |
 | L1 Supply-Chain scan (`start_supply_chain`) | Yes |
-| L3 agent tools | No - `execute_osv_scanner` runs in `kali-sandbox`, deliberately off the orchestrator network, so it rides the L1/L2 refreshes. `execute_guarddog` is behavioural and does not read the OSV DB at all. |
+| L3 agent tools | No - `execute_osv_scanner` runs in the person's Kali sandbox (the OSV volume mounted read-only at `/osv-db`), deliberately off the orchestrator network, so it rides the L1/L2 refreshes. `execute_guarddog` is behavioural and does not read the OSV DB at all. |
 
 Semantics:
 
@@ -441,11 +441,14 @@ flowchart LR
 | **DIRTY->CLEAN boundary** (S5) - schema-validate the artifact | `validate_artifact` |
 | **SSRF guard** (S4) - L2 makes no new fetches; it parses data JS-recon already downloaded | `harvest.py` (no `requests.get`) |
 | **Tenant isolation** (S10) - every MERGE key includes `user_id` + `project_id` | `supply_chain_mixin.py` |
-| **Broker allowlist** - `redamon-supply-chain-analyzer` + `redamon-supply-chain` images + `redamon-osv-db` volume | `services/docker_broker/broker.py` |
+| **Broker allowlist** - `redamon-supply-chain-analyzer` image, `redamon-osv-db` and `redamon-sca-intel` volumes read-only, `redamon-supply-chain-net` network | `services/docker_broker/broker.py` |
 
-The `redamon-supply-chain-analyzer` and `redamon-supply-chain` images and the
-`redamon-osv-db` volume are on the docker-broker allowlist; a non-allowlisted
-image is denied.
+The `redamon-supply-chain-analyzer` image is on the docker-broker allowlist; a
+non-allowlisted image is denied. The L1 `redamon-supply-chain` image is not on it:
+the orchestrator starts L1 on the real socket. Through the broker the
+`redamon-osv-db` volume (and the `redamon-sca-intel` incident intel) mount
+read-only only, so a spawned scanner cannot poison the database every tenant's
+verdicts are computed from; the broker refuses a read-write mount of either.
 
 ---
 
@@ -465,7 +468,7 @@ They run in **two different lanes**, split by trust, not by convenience:
 ```mermaid
 sequenceDiagram
     participant AG as AI Agent
-    participant KALI as kali-sandbox (MCP)
+    participant KALI as person's Kali sandbox (MCP)
     participant WEB as webapp (internal passthrough)
     participant ORCH as recon-orchestrator (holds Docker socket)
     participant OSVDB as redamon-osv-db (ro)
@@ -797,7 +800,7 @@ flowchart TB
       RECON[redamon-recon-PID - CLEAN]
       AN[redamon-supply-chain-analyzer - DIRTY, isolated net]
     end
-    KALI[kali-sandbox - L3 MCP tools]
+    KALI[person's Kali sandbox - L3 MCP tools]
 
     WEBAPP -->|writes SBOM| UPL
     WEBAPP -->|start/stop/status/logs| ORCH
@@ -819,11 +822,11 @@ flowchart TB
 | `redamon-supply-chain-PID` (L1) | CLEAN | spawned per scan, auto-removed | Yes | ro | host (reach Neo4j at `localhost:7687`) |
 | `redamon-recon-PID` (L2) | CLEAN | spawned per recon scan | Yes | ro (mounted at spawn) | host |
 | `redamon-supply-chain-analyzer` | DIRTY | `docker run` per GuardDog call (L2 deep analysis, and L3 `execute_guarddog`) | **No** | ro | registry egress required; `cap_drop=ALL`, read-only rootfs, non-root uid 1001, pid/mem caps |
-| `kali-sandbox` (L3) | tool | long-lived | no (uses scoped tokens) | ro | internal |
+| `redamon-kali-<key>-<instance>` (L3, one per person) | tool | started on first need, stopped when idle | no (its own random tokens) | ro (`/osv-db`) | the person's own sandbox network |
 
 Build-time: the two supply-chain images build under `--profile tools`
 (`redamon-supply-chain`, `redamon-supply-chain-analyzer`); `osv-scanner` is baked
-into `recon` and `kali-sandbox`; `supply_chain_common` is **mounted** (hot-reload,
+into the `recon` and Kali sandbox images; `supply_chain_common` is **mounted** (hot-reload,
 no rebuild) into recon / scan / analyzer at spawn.
 
 ---
@@ -878,13 +881,13 @@ budgeted: GuardDog runs the packages sequentially, so that knob bounds wall-cloc
 |---|---|
 | **recon-orchestrator** | Owns the L1 + L2 + analyzer lifecycle via the Docker SDK; `_active_scan_keys` + `_admit_scan` account for the 1.75 GB envelope (and for in-flight L3 GuardDog jobs); `cleanup()` and `refresh_all_scan_states()` sweep supply-chain so containers and reservations never leak. |
 | **Memory governor** | Fully accounted, see [Memory accounting](#memory-accounting): per-scan envelopes for L1 and the supply-chain partial, a `supply_chain_analyzer` **tool** envelope shared by all three analyzer spawn paths, ledger admission for L3 GuardDog, and byte-budgeted import-mining caps. Details in [README.MEMORY_GOVERNOR.md](README.MEMORY_GOVERNOR.md). |
-| **docker-broker** | The two images + the `redamon-osv-db` volume are allowlisted; a look-alike image is denied. |
+| **docker-broker** | The analyzer image is allowlisted (L1 is started on the real socket) and the `redamon-osv-db` volume mounts read-only; a look-alike image or a read-write OSV mount is denied. |
 | **Neo4j / graph_db** | `SupplyChainMixin` is added to `Neo4jClient`; two `CREATE CONSTRAINT`s in `graph_db/schema.py`. The agent's `query_graph` sees `Package` / `MalPackageFinding` like any other node. |
 | **Webapp** | Prisma fields (`supplyChain*`, `supplyChainRecon*`); `/api/supply-chain/[projectId]/*` proxy routes + SBOM upload; `useSupplyChainStatus` / `useSupplyChainSSE` hooks; a Supply Chain card in the Other Scans modal (run controls + logs drawer) and the Supply Chain Scanner settings section that owns its input. |
 | **Graph tables** | The **Supply-Chain SCA** table (`/api/analytics/redzone/supplyChainSca`) reads this model directly: three sheets (Verdicts / Packages / Advisories) over `Package`, `MalPackageFinding` and `Vulnerability {source:'osv'}`. Not to be confused with **JS Dep Signals** (formerly labelled "Supply-Chain"), which reads `JsReconFinding` nodes. See [the table section](#the-supply-chain-sca-table). |
 | **Settings (5 layers)** | Prisma default -> `recon/project_settings.py` (L2) / `scanners/supply_chain_scan/project_settings.py` (L1) -> `/defaults` -> webapp section, using the `x_enabled` / `xEnabled` / `X_ENABLED` naming. |
 | **redamon.sh** | `supply-chain-sync` populates the DB; `TOOL_IMAGES` + `cmd_update` build/rebuild the two images; `cmd_install`/`up` build them via `--profile tools`. |
-| **SCANNER_API_KEY (S3/E6)** | The L1 scan container fetches settings with the scoped `SCANNER_API_KEY` (falling back to `INTERNAL_API_KEY` on pre-secret installs); the analyzer holds no key at all. |
+| **SCANNER_API_KEY (S3/E6)** | The L1 scan container fetches settings with the scoped `SCANNER_API_KEY` and its scan's job credential (`X-Redamon-Job`, RBAC step 1.16), which limits the read to this project and its owner; the orchestrator never hands it the master key. The analyzer holds no key at all. |
 
 ---
 
@@ -941,7 +944,7 @@ only an OSV `MAL-` id is.
 - **GuardDog in L1** (`scanners/supply_chain_scan/deep_analysis.py`): the scan container now does
   get the **broker** socket and `DOCKER_HOST`, the same narrow privilege recon already
   had, so it can dispatch to the dirty analyzer without a raw Docker socket.
-- **GuardDog from L3 in practice**: it no longer runs from `kali-sandbox` at all. The
+- **GuardDog from L3 in practice**: it never runs in a Kali sandbox. The
   agent calls the orchestrator (`POST /supply-chain/guarddog`), which holds the Docker
   socket, so the least-trusted target-facing worker never touches Docker. See the
   trust-boundary section of [README.TM.SYSTEM_OVERVIEW.md](README.TM.SYSTEM_OVERVIEW.md).
@@ -969,7 +972,8 @@ mcp/servers/network_recon_server.py              # L3 execute_osv_scanner (passi
 agentic/supply_chain_tools.py                    # L3 execute_guarddog (dispatched to orchestrator)
 recon_orchestrator/{container_manager,api,models}.py  # L1 lifecycle + REST + L3 guarddog admission
 webapp/src/app/api/supply-chain/                 # proxy routes + SBOM upload
-webapp/src/components/projects/ProjectForm/sections/SupplyChainSection.tsx
+webapp/src/components/projects/ProjectForm/sections/SupplyChainReconSection.tsx  # L2 recon settings
+webapp/src/components/projects/ProjectForm/sections/SupplyChainScanSection.tsx   # L1 scan settings
 webapp/src/app/api/analytics/redzone/supplyChainSca/route.ts    # SCA table API (3 sheets)
 webapp/src/app/graph/components/RedZoneTables/SupplyChainScaTable.tsx  # the table
 graph_db/schema_sections.md                            # node documentation (THE declaration)

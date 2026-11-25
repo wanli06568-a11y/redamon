@@ -167,6 +167,10 @@ const EXAMPLE_EXTRA_ARGS: Record<string, Record<string, unknown>> = {
   update_recon_preset: { settings: { katanaDepth: 3 } },
   // `changes` is required but an empty object changes nothing.
   update_project_scope: { changes: { gvmScanTargets: 'ips_only' } },
+  // A step id is 32 hex, which a YOUR_* placeholder is not; submit needs exactly
+  // one of answer or declined, neither of which the schema can require.
+  loop_get_step: { stepId: 'f'.repeat(32) },
+  loop_submit_step: { stepId: 'f'.repeat(32), answer: '{"thought": "...", "action": "complete"}' },
 }
 
 /** The example `arguments` for a tool. apiReference.test.ts calls every one of these. */
@@ -268,9 +272,9 @@ function renderAuthentication(): string {
   return [
     '## Authentication',
     '',
-    `Every request carries a personal access token in the \`Authorization\` header. That is the only way in: this endpoint ignores the browser session cookie and RedAmon's internal service keys, and it never reads a token from the URL. A token acts as the user who created it, inside that user's own projects, limited to the permissions ticked on it.`,
+    `Every request carries a personal access token in the \`Authorization\` header. That is the only way in: this endpoint ignores the browser session cookie and RedAmon's internal service keys, and it never reads a token from the URL. A token acts as the user who created it, inside that user's own projects (and, if it opts in, the projects shared with that user), limited to the permissions ticked on it.`,
     '',
-    'The server is off by default. Until `MCP_SERVER_ENABLED=true` is set in `.env` and the webapp container is recreated with `docker compose up -d webapp`, every request answers `404`, whatever the token, with an error message that says the server is disabled and names that variable. A plain `docker compose restart` keeps the old environment, so the server stays off.',
+    'A local install has the server on: `./redamon.sh` writes `MCP_SERVER_ENABLED=true` into `.env` (a single-host server deploy keeps it off until you enable it). While the switch is off, every request answers `404`, whatever the token, with an error message that says the server is disabled and names that variable. After changing it, recreate the webapp container with `docker compose up -d webapp`: a plain `docker compose restart` keeps the old environment.',
     '',
     '### 1. Create a token',
     '',
@@ -324,6 +328,10 @@ function renderAuthentication(): string {
     'The token is checked again on every call, so revoking it or letting it expire takes effect on the very next request, not at the next reconnect. The token list in the tab shows which tokens are revoked or expired: an expired one can be extended with **Edit**, a revoked one has to be replaced.',
     '',
     `Being authenticated is not the same as being allowed. A valid token that lacks a permission gets a normal response whose tool result is an error, \`${new McpScopeError('<permission>' as McpScope).message}\`, and a project that does not exist or belongs to someone else is always \`Project not found\`.`,
+    '',
+    'A token never does more than the person who owns it. With per-person permissions switched on (`RBAC_PERMISSIONS_ENABLED`), each permission ticked on a token works only while its owner holds the RedAmon permissions it maps to: one the owner loses (a permission set changed, a permission denied, the account disabled) fails with that same error from the next call, and works again when the permission comes back. The token itself is not changed; the token screen marks such a permission as limited by your permissions.',
+    '',
+    'With project sharing on (`RBAC_SHARING_ENABLED` and the instance sharing policy), a token reaches the projects other people shared with its owner only when it was created or edited with **Include projects shared with me** (asking for your password, like any change that widens a token), optionally limited to the shared projects it names. A token without that option keeps reaching only its owner\'s own projects. On a shared project `list_projects` shows `myAccess`. On a Read share only the read tools answer: a tool that changes the project, starts work on it or asks a natural-language question (which spends the owner\'s model key) returns an error that says so, and raw Cypher and saved views need a share that includes raw data. On a Read + Write share the tools that change settings, findings and mutes answer too, each at the level the app asks: a scan start or queue needs Run scans, a triage run Use AI agent (the run names you as its person), the Kali sandbox Exploitation & shells, a scope change or the engagement authorizations Manage, and attaching an engagement authorization stays the owner\'s, with an error naming what is missing. Agent in the Loop serves the steps of the runs you start on a shared project where you have Use AI agent, never another person\'s. A revoked or expired share answers `Project not found` from the next call. An administrator\'s oversight never opens a project to a token.',
   ].join('\n')
 }
 
@@ -360,7 +368,7 @@ export function renderApiReference(tools: Tool[]): string {
     '',
     `> **Generated, not written.** This page is produced from the tool list the server itself returns, so it cannot describe a tool differently from how the server serves it. Do not edit it by hand: the next run overwrites it, and a unit test fails while it is out of date. See [Regenerating the API reference](MCP-Server#regenerating-the-api-reference).`,
     '',
-    `> **It describes a build, not a deployment.** It is rendered with no tool withdrawn, so a deployment using \`MCP_DISABLED_TOOLS\`, or with \`MCP_KALI_EXEC_ENABLED=false\` (which withdraws \`kali_toolbox\`, \`kali_exec\`, \`kali_output\` and \`kali_cancel\`), serves FEWER tools than are listed here. Ask the server itself with \`tools/list\` for the authoritative set on one host.`,
+    `> **It describes a build, not a deployment.** It is rendered with no tool withdrawn, so a deployment using \`MCP_DISABLED_TOOLS\`, or with \`MCP_KALI_EXEC_ENABLED=false\` (which withdraws \`kali_toolbox\`, \`kali_exec\`, \`kali_output\` and \`kali_cancel\`), serves FEWER tools than are listed here. So does a deployment with \`AGENT_IN_THE_LOOP_ENABLED\` off, the default, which withdraws \`loop_wait_step\`, \`loop_get_step\` and \`loop_submit_step\`. Ask the server itself with \`tools/list\` for the authoritative set on one host.`,
     '',
     '---',
     '',
@@ -370,7 +378,7 @@ export function renderApiReference(tools: Tool[]): string {
     '',
     `The server speaks JSON-RPC 2.0 over Streamable HTTP in stateless mode, at \`POST /api/mcp-server\`. Besides the \`Authorization\` header, every request needs \`Content-Type: application/json\` and \`Accept: application/json, text/event-stream\`. An MCP client handles all of this for you; the example calls below show the raw \`tools/call\` body for anyone calling it by hand, and each one is exercised against the server by the test that guards this page.`,
     '',
-    `Every tool below is listed by \`tools/list\` whatever permissions the token holds, unless the deployment has withdrawn it with \`MCP_DISABLED_TOOLS\` or switched the sandbox off with \`MCP_KALI_EXEC_ENABLED=false\` - a withdrawn tool is absent from the list rather than present and refusing. A call without the needed permission fails with \`${deniedExample}\`. Each tool also advertises its permissions in \`tools/list\` under \`_meta["${SCOPES_META_KEY}"]\`, and its behaviour in the standard MCP \`annotations\` (\`readOnlyHint\`, \`destructiveHint\`, \`idempotentHint\`, \`openWorldHint\`), which clients use to decide when to ask you before running it.`,
+    `Every tool below is listed by \`tools/list\` whatever permissions the token holds, unless the deployment has withdrawn it with \`MCP_DISABLED_TOOLS\`, switched the sandbox off with \`MCP_KALI_EXEC_ENABLED=false\` or left Agent in the Loop off - a withdrawn tool is absent from the list rather than present and refusing. A call without the needed permission fails with \`${deniedExample}\`. Each tool also advertises its permissions in \`tools/list\` under \`_meta["${SCOPES_META_KEY}"]\`, and its behaviour in the standard MCP \`annotations\` (\`readOnlyHint\`, \`destructiveHint\`, \`idempotentHint\`, \`openWorldHint\`), which clients use to decide when to ask you before running it.`,
     '',
     '## Tools at a glance',
     '',

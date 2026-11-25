@@ -4,7 +4,6 @@ import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { Plus, Pencil, Trash2, Loader2, Eye, EyeOff, Upload, Download, Swords, RotateCw, Copy, Check, ExternalLink, ChevronDown, ChevronRight, Info, BookOpen, Server, KeyRound } from 'lucide-react'
 import { useProject } from '@/providers/ProjectProvider'
-import { useAuth } from '@/providers/AuthProvider'
 import { useVersionCheck } from '@/hooks/useVersionCheck'
 // Shared with the inline shortcuts the scan sections render, so a key cannot be
 // described one way here and another way on the card that asks for it.
@@ -15,9 +14,8 @@ import { LlmProviderForm } from '@/components/settings/LlmProviderForm'
 import McpServersTab from '@/components/settings/mcp/McpServersTab'
 import McpTokensTab from '@/components/settings/mcp-tokens/McpTokensTab'
 import type { ProviderData } from '@/components/settings/LlmProviderForm'
-import { TradecraftResourceForm } from '@/components/settings/TradecraftResourceForm'
-import { TradecraftResourceList } from '@/components/settings/TradecraftResourceList'
-import { PROVIDER_TYPES, isChatProvider } from '@/lib/llmProviderPresets'
+import { TradecraftTab } from '@/components/settings/tradecraft/TradecraftTab'
+import { PROVIDER_TYPES, isChatProvider, isJevProvider } from '@/lib/llmProviderPresets'
 import { Modal } from '@/components/ui/Modal/Modal'
 import { useAlertModal, useToast, WikiInfoButton, Toggle } from '@/components/ui'
 import { TrafficMindProjectMatrix } from '@/components/traffic/TrafficMindProjectMatrix'
@@ -32,10 +30,17 @@ import { ApiUsageReportModal } from '@/components/settings/api-usage/ApiUsageRep
 import { ApiUsageLlmChip } from '@/components/settings/api-usage/ApiUsageLlmChip'
 import { llmInventoryHint } from '@/lib/apiUsage/inventory'
 import { FeatureModelsSection } from '@/components/settings/FeatureModelsSection'
+import { InstanceLlmProviders } from '@/components/settings/InstanceLlmProviders'
 import { AgentSkillsTab } from '@/components/settings/AgentSkillsTab'
+import { notifyJevProviderChanged } from '@/hooks/useHasJevProvider'
 import { JevProviderSection } from '@/components/settings/JevProviderSection'
 import { actionFailedText, failureText, saveWarningLines } from '@/components/settings/failureText'
 import { readApiError } from '@/lib/apiError'
+import { StepUpModal } from '@/components/auth/StepUpModal'
+import { TUNNEL_ACTING_AS_HINT, TunnelStatusReadOnly } from '@/components/settings/TunnelStatusReadOnly'
+import {
+  CHISEL_FORWARDS, NGROK_TOKEN_HINT, TUNNEL_ENABLE_HINT, TUNNEL_SECTION_HINT_MANAGE, TUNNEL_SECTION_HINT_READ,
+} from '@/components/settings/tunnelTexts'
 
 /** A Secret Multiscanner credential column (TRUFFLEHOG_KEY_FIELDS). */
 type TrufflehogField = `trufflehog${string}`
@@ -189,7 +194,7 @@ function getProviderLabel(providerType: string): string {
 const PROVIDERS_LOAD_FAILED = "Couldn't load your providers"
 const SETTINGS_LOAD_FAILED = "Couldn't load your saved keys"
 const CHAT_SKILLS_LOAD_FAILED = "Couldn't load your chat skills"
-const TRADECRAFT_LOAD_FAILED = "Couldn't load your tradecraft resources"
+const TUNNEL_OFF_FAILED = 'Your tunnel was not turned off'
 
 // MAX_SKILLS_PER_USER in the chat-skills routes; agent skills have their own, larger cap.
 const CHAT_SKILLS_PER_USER = 50
@@ -213,18 +218,20 @@ function chatImportSummary(data: { imported?: number; message?: string; skippedB
 
 export default function SettingsPage() {
   const { userId } = useProject()
-  const { isAdmin } = useAuth()
   const { alertError, alert: showAlert, confirm: showConfirm } = useAlertModal()
   const toast = useToast()
 
   // LLM Providers
   const [providers, setProviders] = useState<ProviderData[]>([])
   const [providersLoading, setProvidersLoading] = useState(true)
-  // A failed fetch must not read as "no providers" (or "no Jev token"); holds the cause to show.
+  // The instance LLM providers the account may use (step 6.11): they open "Models by feature" too.
+  const [instanceProviderCount, setInstanceProviderCount] = useState(0)
+  // A failed fetch must not read as "no providers" (or "no Jev providers"); holds the cause to show.
   const [providersError, setProvidersError] = useState<string | null>(null)
   const [showProviderForm, setShowProviderForm] = useState(false)
   const [editingProvider, setEditingProvider] = useState<ProviderData | null>(null)
   const [jevFormOpen, setJevFormOpen] = useState(false)
+  const [editingJevProvider, setEditingJevProvider] = useState<ProviderData | null>(null)
 
   // User Settings
   const [settings, setSettings] = useState<UserSettings>(EMPTY_SETTINGS)
@@ -236,7 +243,24 @@ export default function SettingsPage() {
   const [settingsLoadError, setSettingsLoadError] = useState<string | null>(null)
   const [settingsDirty, setSettingsDirty] = useState(false)
   const [settingsSaving, setSettingsSaving] = useState(false)
+  // A save that re-points a configured host or tunnel server waits on the password (ID-25).
+  const [settingsStepUp, setSettingsStepUp] = useState<{
+    retry: (password: string) => Promise<void>
+    cancel: () => void
+  } | null>(null)
   const [visibleFields, setVisibleFields] = useState<Record<string, boolean>>({})
+  // A tunnel is an internet-facing listener (HD-06): turning one on takes platform:tunnels. Only an
+  // explicit `false` from the settings GET hides its controls: the PUT is what refuses a change.
+  // The tunnel is this person's own, in their own Kali sandbox (group 1), whatever the identity switch.
+  const [canManageTunnels, setCanManageTunnels] = useState(true)
+  // Under act-as the row is the member's: its tunnel is theirs, never offered as the viewer's own.
+  const [tunnelActingAs, setTunnelActingAs] = useState(false)
+  const [tunnelTurningOff, setTunnelTurningOff] = useState(false)
+  // Remounts the tunnel status after a turn-off, so it reads the state again.
+  const [tunnelStatusKey, setTunnelStatusKey] = useState(0)
+  // A person's sandbox restarts often and its start turns their tunnel off (I19), so a page left
+  // open must not send the toggle it loaded: only a toggle the person moved since the last load.
+  const [tunnelToggled, setTunnelToggled] = useState(false)
 
   // Key Rotation
   const [rotationConfigs, setRotationConfigs] = useState<Record<string, RotationInfo>>({})
@@ -467,7 +491,7 @@ export default function SettingsPage() {
 
   // Jev is not a chat provider: it has its own section and never counts as an LLM.
   const chatProviders = useMemo(() => providers.filter(isChatProvider), [providers])
-  const jevProvider = useMemo(() => providers.find(p => p.providerType === 'jev') ?? null, [providers])
+  const jevProviders = useMemo(() => providers.filter(isJevProvider), [providers])
   const providerFormOpen = showProviderForm || !!editingProvider || jevFormOpen
 
   // Fetch user settings
@@ -540,6 +564,9 @@ export default function SettingsPage() {
         if (data.rotationConfigs) {
           setRotationConfigs(data.rotationConfigs)
         }
+        setCanManageTunnels(data.canManageTunnels !== false && data.tunnelActingAs !== true)
+        setTunnelActingAs(data.tunnelActingAs === true)
+        setTunnelToggled(false)
         setSettingsLoaded(true)
         setSettingsLoadError(null)
       } else {
@@ -577,7 +604,10 @@ export default function SettingsPage() {
         toast.error((await readApiError(resp, 'Failed to delete provider')).message)
         return
       }
+      const result = await resp.json() as { affectedProjects?: number; warning?: string | null }
+      notifyJevProviderChanged()
       toast.success('Provider deleted')
+      if (result.warning) await showAlert(result.warning)
     } catch (err) {
       console.error('Failed to delete provider:', err)
       toast.error(failureText('Failed to delete provider', err))
@@ -619,17 +649,20 @@ export default function SettingsPage() {
       // here - strip them so a stale save on this page can't clobber those edits.
       // featureModels likewise: the Models by feature tiles save their own keys,
       // and a stale copy riding this save would put back models changed since.
+      // The tunnel fields only from an account that may change the tunnel: anyone
+      // else's save of their own keys must not depend on a tunnel they cannot touch.
       const settingsPayload = Object.fromEntries(
         Object.entries(settings).filter(([k]) =>
-          !k.startsWith('captureProxy') && !k.startsWith('captureEgress') && k !== 'featureModels')
+          !k.startsWith('captureProxy') && !k.startsWith('captureEgress') && k !== 'featureModels'
+          && (canManageTunnels || !(TUNNEL_SETTING_KEYS as readonly string[]).includes(k))
+          && !(k === 'tunnelsEnabled' && !tunnelToggled))
       )
-      const resp = await fetch(`/api/users/${userId}/settings`, {
+      const send = (stepUpPassword?: string) => fetch(`/api/users/${userId}/settings`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...settingsPayload, rotationConfigs: rotPayload }),
+        body: JSON.stringify({ ...settingsPayload, rotationConfigs: rotPayload, ...(stepUpPassword ? { stepUpPassword } : {}) }),
       })
-      if (resp.ok) {
-        const data = await resp.json()
+      const applySaved = (data: Awaited<ReturnType<Response['json']>>) => {
         setSettings({
           ...trufflehogValues(data),
           githubAccessToken: data.githubAccessToken || '',
@@ -694,12 +727,36 @@ export default function SettingsPage() {
           setRotationConfigs(data.rotationConfigs)
         }
         setSettingsDirty(false)
+        setTunnelToggled(false)
         toast.success('Settings saved')
         const warnings = saveWarningLines(data)
         if (warnings.length) toast.warning(warnings.join('\n'), 'Saved, but not applied')
+      }
+      const resp = await send()
+      if (resp.ok) {
+        applySaved(await resp.json())
         return true
       }
-      toast.error((await readApiError(resp, 'Failed to save settings')).message)
+      const err = await readApiError(resp, 'Failed to save settings')
+      // The dialog sends the password with the same save; this save resolves with its outcome.
+      if (err.code === 'step_up_required') {
+        return await new Promise<boolean>(resolve => setSettingsStepUp({
+          retry: async (password) => {
+            const again = await send(password)
+            // Thrown, the dialog stays open and shows why (a wrong password, a lockout).
+            if (!again.ok) throw await readApiError(again, 'Failed to save settings')
+            applySaved(await again.json())
+            resolve(true)
+          },
+          cancel: () => resolve(false),
+        }))
+      }
+      toast.error(err.message)
+      // A new GitHub Enterprise host or chisel URL needs its secret typed again
+      // (HD-24): take the person to the field the answer names.
+      if (err.code === 'secret_reentry_required' && typeof err.body?.field === 'string') {
+        focusSecretField(err.body.field)
+      }
       return false
     } catch (err) {
       console.error('Failed to save settings:', err)
@@ -708,7 +765,48 @@ export default function SettingsPage() {
     } finally {
       setSettingsSaving(false)
     }
-  }, [userId, settings, rotationConfigs, settingsLoaded, settingsLoadError])
+  }, [userId, settings, rotationConfigs, settingsLoaded, settingsLoadError, canManageTunnels, tunnelToggled])
+
+  // Turning one's own tunnel off needs no permission (per-user sandboxes): a person who lost the
+  // Tunnels permission still stops the tunnel their sandbox runs.
+  const turnOwnTunnelOff = useCallback(async () => {
+    if (!userId) return
+    setTunnelTurningOff(true)
+    try {
+      const resp = await fetch(`/api/users/${userId}/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tunnelsEnabled: false }),
+      })
+      if (!resp.ok) {
+        toast.error((await readApiError(resp, TUNNEL_OFF_FAILED)).message)
+        return
+      }
+      const data = await resp.json()
+      setSettings(prev => ({ ...prev, tunnelsEnabled: data.tunnelsEnabled === true }))
+      setTunnelStatusKey(k => k + 1)
+      toast.success('Your tunnel is off')
+      const warnings = saveWarningLines(data)
+      if (warnings.length) toast.warning(warnings.join('\n'), 'Saved, but not applied')
+    } catch (err) {
+      toast.error(failureText(TUNNEL_OFF_FAILED, err))
+    } finally {
+      setTunnelTurningOff(false)
+    }
+  }, [userId, toast])
+
+  // The person's own tunnel state, with its off control.
+  const ownTunnelStatus = (
+    <TunnelStatusReadOnly
+      key={tunnelStatusKey}
+      perPerson
+      canManage={canManageTunnels}
+      flagOn={settings.tunnelsEnabled}
+      onTurnOff={turnOwnTunnelOff}
+      turningOff={tunnelTurningOff}
+      actingAs={tunnelActingAs}
+    />
+  )
 
   const updateSetting = useCallback(<K extends keyof UserSettings>(field: K, value: UserSettings[K]) => {
     setSettings(prev => ({ ...prev, [field]: value }))
@@ -827,7 +925,7 @@ export default function SettingsPage() {
 
   const confirmImport = useCallback(() => {
     if (!pendingImport) return
-    setSettings(prev => ({ ...prev, ...pendingImport.keys, ...pendingImport.tunneling }))
+    setSettings(prev => ({ ...prev, ...pendingImport.keys, ...(canManageTunnels ? pendingImport.tunneling : {}) }))
     for (const [tool, cfg] of Object.entries(pendingImport.rotation)) {
       setRotationConfigs(prev => ({
         ...prev,
@@ -841,7 +939,7 @@ export default function SettingsPage() {
     setSettingsDirty(true)
     setPendingImport(null)
     toast.success('Keys imported - click "Save Settings" to persist.')
-  }, [pendingImport])
+  }, [pendingImport, canManageTunnels])
 
   const searchParams = useSearchParams()
   const validTabs = ['providers', 'skills', 'chat-skills', 'tradecraft', 'keys', 'mcp', 'mcp-tokens', 'system']
@@ -892,116 +990,6 @@ export default function SettingsPage() {
     llmRows: llmUsageRows,
     llmLabel: getProviderLabel,
   })
-
-  // Tradecraft Resources state
-  type TcResource = import('@/components/settings/TradecraftResourceForm').TradecraftResource & {
-    crawlStoppedBecause?: string
-    crawlStats?: { pages_fetched?: number; llm_calls?: number; elapsed_sec?: number }
-    sitemap?: { nav?: unknown[]; tree?: unknown[]; pages?: unknown[]; links?: unknown[] }
-  }
-  const [tcResources, setTcResources] = useState<TcResource[]>([])
-  const [tcLoading, setTcLoading] = useState(false)
-  const [tcShowForm, setTcShowForm] = useState(false)
-  const [tcEditing, setTcEditing] = useState<TcResource | null>(null)
-  const [tcRefreshingId, setTcRefreshingId] = useState<string | null>(null)
-  const [tcError, setTcError] = useState<string | null>(null)
-  const tcPollingRef = useRef<ReturnType<typeof setInterval> | null>(null)
-
-  const fetchTcResources = useCallback(async () => {
-    if (!userId) return
-    setTcLoading(true)
-    try {
-      const r = await fetch(`/api/users/${userId}/tradecraft-resources`)
-      if (r.ok) {
-        setTcResources(await r.json())
-        setTcError(null)
-      } else {
-        setTcError(failureText(TRADECRAFT_LOAD_FAILED, await readApiError(r, TRADECRAFT_LOAD_FAILED)))
-      }
-    } catch (e) {
-      console.error('fetchTcResources', e)
-      setTcError(failureText(TRADECRAFT_LOAD_FAILED, e))
-    }
-    finally { setTcLoading(false) }
-  }, [userId])
-
-  useEffect(() => {
-    if (activeTab === 'tradecraft' && userId) {
-      fetchTcResources()
-    }
-  }, [activeTab, userId, fetchTcResources])
-
-  // Light polling while a resource has not yet been verified (lastVerifiedAt null)
-  useEffect(() => {
-    if (activeTab !== 'tradecraft' || !userId) {
-      if (tcPollingRef.current) { clearInterval(tcPollingRef.current); tcPollingRef.current = null }
-      return
-    }
-    const anyPending = tcResources.some(r => !r.lastVerifiedAt)
-    if (anyPending && !tcPollingRef.current) {
-      tcPollingRef.current = setInterval(fetchTcResources, 5000)
-    } else if (!anyPending && tcPollingRef.current) {
-      clearInterval(tcPollingRef.current); tcPollingRef.current = null
-    }
-    return () => {
-      if (tcPollingRef.current) { clearInterval(tcPollingRef.current); tcPollingRef.current = null }
-    }
-  }, [activeTab, userId, tcResources, fetchTcResources])
-
-  const tcHandleSave = useCallback(() => {
-    setTcShowForm(false); setTcEditing(null); fetchTcResources(); toast.success('Saved')
-  }, [fetchTcResources, toast])
-
-  const tcHandleCancel = useCallback(() => { setTcShowForm(false); setTcEditing(null) }, [])
-
-  const tcHandleDelete = useCallback(async (r: TcResource) => {
-    if (!userId || !r.id) return
-    const ok = await showConfirm(
-      `Delete "${r.name}"? This removes the catalog entry and disk cache.`,
-      'Delete tradecraft resource',
-    )
-    if (!ok) return
-    try {
-      const resp = await fetch(`/api/users/${userId}/tradecraft-resources/${r.id}`, { method: 'DELETE' })
-      if (!resp.ok) throw await readApiError(resp, 'the server gave no reason')
-      toast.success('Deleted')
-      fetchTcResources()
-    } catch (e) { toast.error(actionFailedText('Delete', e)) }
-  }, [userId, showConfirm, toast, fetchTcResources])
-
-  const tcHandleRefresh = useCallback(async (r: TcResource) => {
-    if (!userId || !r.id) return
-    setTcRefreshingId(r.id)
-    try {
-      const resp = await fetch(`/api/users/${userId}/tradecraft-resources/${r.id}/refresh`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
-      })
-      if (!resp.ok) throw await readApiError(resp, 'the server gave no reason')
-      toast.success('Refreshed')
-      fetchTcResources()
-    } catch (e) {
-      toast.error(actionFailedText('Refresh', e))
-      // A failed refresh records its cause on the row (lastError).
-      fetchTcResources()
-    }
-    finally { setTcRefreshingId(null) }
-  }, [userId, toast, fetchTcResources])
-
-  const tcHandleToggleEnabled = useCallback(async (r: TcResource, next: boolean) => {
-    if (!userId || !r.id) return
-    // Optimistic update
-    setTcResources(prev => prev.map(x => x.id === r.id ? { ...x, enabled: next } : x))
-    try {
-      const resp = await fetch(`/api/users/${userId}/tradecraft-resources/${r.id}`, {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: next }),
-      })
-      if (!resp.ok) throw await readApiError(resp, 'the server gave no reason')
-    } catch (e) {
-      toast.error(actionFailedText('Toggle', e))
-      fetchTcResources()
-    }
-  }, [userId, toast, fetchTcResources])
 
   if (!userId) {
     return (
@@ -1134,30 +1122,34 @@ export default function SettingsPage() {
         {!showProviderForm && !editingProvider && (
           <JevProviderSection
             userId={userId}
-            provider={jevProvider}
+            providers={jevProviders}
+            editingProvider={editingJevProvider}
             loading={providersLoading}
             error={!!providersError}
             errorText={providersError ?? undefined}
             onRetry={retryProviders}
             formOpen={jevFormOpen}
-            onOpenForm={() => setJevFormOpen(true)}
+            onOpenForm={provider => { setEditingJevProvider(provider); setJevFormOpen(true) }}
             onFormDone={saved => {
               setJevFormOpen(false)
-              if (saved) fetchProviders()
+              setEditingJevProvider(null)
+              if (saved) { fetchProviders(); notifyJevProviderChanged() }
             }}
             onDelete={id => deleteProvider(
-              id, 'Delete your Jev token? Recon hooks set to the Jev engine will use their static fallback.')}
+              id, 'Delete this Jev provider? All projects selecting it will be cleared and their Jev hooks will use deterministic fallbacks.')}
             onDirtyChange={setChildDirty}
-            usageChip={jevProvider?.id
-              ? <ApiUsageLlmChip report={apiUsage.meta?.report} providerId={jevProvider.id} hint={llmUsageHints[jevProvider.id]} />
+            usageChip={provider => provider.id
+              ? <ApiUsageLlmChip report={apiUsage.meta?.report} providerId={provider.id} hint={llmUsageHints[provider.id]} />
               : null}
           />
         )}
 
+        {!providerFormOpen && <InstanceLlmProviders onCount={setInstanceProviderCount} />}
+
         {!providerFormOpen && (
           <FeatureModelsSection
             userId={userId}
-            providersCount={chatProviders.length}
+            providersCount={chatProviders.length + instanceProviderCount}
             providersLoading={providersLoading}
           />
         )}
@@ -1255,54 +1247,13 @@ export default function SettingsPage() {
       </div>}
 
       {/* Tab: Tradecraft Resources */}
-      {activeTab === 'tradecraft' && <div className={styles.section}>
-        <div className={styles.sectionHeader}>
-          <h2 className={styles.sectionTitle}>
-            Tradecraft Resources
-            <WikiInfoButton target="https://github.com/samugit83/redamon/wiki/Tradecraft-Lookup" title="Open Tradecraft Lookup wiki page" />
-          </h2>
-          {!tcShowForm && !tcEditing && (
-            <button className="primaryButton" onClick={() => setTcShowForm(true)}>
-              <Plus size={14} /> Add Resource
-            </button>
-          )}
-        </div>
-        <p className={styles.sectionHint}>
-          Curated knowledge sites the agent consults during exploitation
-          (HackTricks, PayloadsAllTheThings, CVE PoC repos, ...). On add, the
-          agent fetches the homepage, builds a sitemap, and writes a short
-          summary that becomes the tool&apos;s catalog entry. The agent only sees
-          enabled resources.
-        </p>
-        {(tcShowForm || tcEditing) && (
-          <TradecraftResourceForm
-            userId={userId!}
-            resource={tcEditing}
-            onDirtyChange={setChildDirty}
-            onSave={tcHandleSave}
-            onCancel={tcHandleCancel}
-          />
-        )}
-        {tcError && (
-          <div className={styles.emptyState} role="alert">
-            {tcError}.{' '}
-            <button type="button" className="textButton" onClick={fetchTcResources}>Retry</button>
-          </div>
-        )}
-        <TradecraftResourceList
-          resources={tcResources}
-          loading={tcLoading}
-          refreshingId={tcRefreshingId}
-          onEdit={(r) => setTcEditing(r)}
-          onDelete={tcHandleDelete}
-          onRefresh={tcHandleRefresh}
-          onToggleEnabled={tcHandleToggleEnabled}
-        />
-      </div>}
+      {activeTab === 'tradecraft' && <TradecraftTab userId={userId!} onDirtyChange={setChildDirty} />}
 
       {/* Tab: API Keys & Tunneling */}
-      {activeTab === 'keys' && <><div className={styles.section}>
-        <div className={styles.sectionHeader}>
+      {activeTab === 'keys' && <>
+        {/* Outside the card: a sticky element only sticks inside its parent,
+            and this Save also covers the Reverse Shells section below. */}
+        <div className={`${styles.sectionHeader} ${styles.stickyHeader} ${styles.cardHeader}`}>
           <h2 className={styles.sectionTitle} style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
             <span>API Keys</span>
             <WikiInfoButton target="settings" title="Open Global Settings wiki page" />
@@ -1322,8 +1273,18 @@ export default function SettingsPage() {
               style={{ display: 'none' }}
               onChange={handleKeysFileSelect}
             />
+            {settingsLoaded && (
+              <>
+                {settingsDirty && <span className={styles.unsavedHint} role="status">Unsaved changes</span>}
+                <button className="primaryButton" onClick={saveSettings} disabled={!settingsDirty || settingsSaving}>
+                  {settingsSaving && <Loader2 size={14} className={styles.spin} />}
+                  Save Settings
+                </button>
+              </>
+            )}
           </div>
         </div>
+        <div className={`${styles.section} ${styles.cardBody}`}>
         {settingsLoading ? (
           <div className={styles.emptyState}><Loader2 size={16} className={styles.spin} /> Loading...</div>
         ) : settingsLoadError ? (
@@ -1445,9 +1406,9 @@ export default function SettingsPage() {
             />
             <SecretField
               label="URLScan API Key"
-              hint="Optional - used by URLScan.io OSINT enrichment for higher rate limits. Works without key (public results only)"
+              hint="Optional - used by the recon pipeline's URLScan.io enrichment for higher rate limits, and passed to the agent's execute_gau for its URLScan source. Works without a key (public results only)"
               signupUrl="https://urlscan.io/user/signup"
-              badges={['Recon Pipeline']}
+              badges={['AI Agent', 'Recon Pipeline']}
               value={settings.urlscanApiKey}
               visible={!!visibleFields.urlscanApiKey}
               onToggle={() => toggleFieldVisibility('urlscanApiKey')}
@@ -1684,7 +1645,7 @@ export default function SettingsPage() {
           </h2>
         </div>
         <p className={styles.sectionHint}>
-          Configure reverse shell tunneling. Choose ngrok (free, single port) or chisel (requires VPS). Tunnels must be explicitly enabled below and are turned OFF automatically on restart - re-enable them each session (they expose an internet-reachable listener, breaking the LAN-only posture).
+          {tunnelActingAs ? TUNNEL_ACTING_AS_HINT : canManageTunnels ? TUNNEL_SECTION_HINT_MANAGE : TUNNEL_SECTION_HINT_READ}
         </p>
         {settingsLoading ? (
           <div className={styles.emptyState}><Loader2 size={16} className={styles.spin} /> Loading...</div>
@@ -1693,24 +1654,26 @@ export default function SettingsPage() {
             {settingsLoadError}. Saving is off until they load, so nothing stored is overwritten.{' '}
             <button type="button" className="textButton" onClick={retrySettings}>Retry</button>
           </div>
+        ) : !canManageTunnels ? (
+          ownTunnelStatus
         ) : (
+          <>
+          {ownTunnelStatus}
           <div className={styles.settingsGrid}>
             <div className="formGroup">
               <label className="formLabel" style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
                 <input
                   type="checkbox"
                   checked={settings.tunnelsEnabled}
-                  onChange={e => updateSetting('tunnelsEnabled', e.target.checked)}
+                  onChange={e => { setTunnelToggled(true); updateSetting('tunnelsEnabled', e.target.checked) }}
                 />
                 <span>Enable tunnels</span>
               </label>
-              <span className="formHint">
-                When off, saved credentials are stored but no tunnel is started. Enabling exposes port 4444 to the internet via ngrok/chisel.
-              </span>
+              <span className="formHint">{TUNNEL_ENABLE_HINT}</span>
             </div>
             <SecretField
               label="ngrok Auth Token"
-              hint="Enables ngrok TCP tunnel for reverse shells on port 4444. Stageless payloads only."
+              hint={NGROK_TOKEN_HINT}
               signupUrl="https://dashboard.ngrok.com/get-started/your-authtoken"
               value={settings.ngrokAuthtoken}
               visible={!!visibleFields.ngrokAuthtoken}
@@ -1727,11 +1690,12 @@ export default function SettingsPage() {
                 placeholder="e.g. http://your-vps.com:9090"
               />
               <span className="formHint">
-                Your VPS chisel server URL. Run on VPS: <code>chisel server -p 9090 --reverse</code>. Tunnels port 4444 (reverse-shell handler).
+                Your VPS chisel server URL. Run on VPS: <code>chisel server -p 9090 --reverse</code>. {CHISEL_FORWARDS}
               </span>
             </div>
             <SecretField
               label="Chisel Auth"
+              inputId={secretFieldId('chiselAuth')}
               hint="user:pass for chisel server authentication (optional - only if your chisel server requires auth)"
               value={settings.chiselAuth}
               visible={!!visibleFields.chiselAuth}
@@ -1739,13 +1703,7 @@ export default function SettingsPage() {
               onChange={v => updateSetting('chiselAuth', v)}
             />
           </div>
-        )}
-        {settingsDirty && !settingsSaving && settingsLoaded && (
-          <div className={styles.formActions} style={{ justifyContent: 'flex-end', marginTop: '12px' }}>
-            <button className="primaryButton" onClick={saveSettings} disabled={settingsSaving}>
-              Save Settings
-            </button>
-          </div>
+          </>
         )}
       </div></>}
 
@@ -1883,6 +1841,17 @@ export default function SettingsPage() {
 
       <ApiUsageReportModal controller={apiUsage} />
 
+      {settingsStepUp && (
+        <StepUpModal
+          isOpen
+          title="Confirm the new endpoint"
+          message="The GitHub Enterprise token, or the tunnel, will go to a new address. Enter your password to save the change."
+          confirmLabel="Save"
+          onConfirm={settingsStepUp.retry}
+          onClose={() => { settingsStepUp.cancel(); setSettingsStepUp(null) }}
+        />
+      )}
+
       {/* Key Rotation Modal */}
       <Modal
         isOpen={!!rotationModal}
@@ -1988,7 +1957,7 @@ export default function SettingsPage() {
             <ul style={{ margin: 0, paddingLeft: '18px' }}>
               {pendingImport.keyCount > 0 && <li><strong>{pendingImport.keyCount}</strong> API key{pendingImport.keyCount > 1 ? 's' : ''}</li>}
               {pendingImport.rotationCount > 0 && <li><strong>{pendingImport.rotationCount}</strong> rotation config{pendingImport.rotationCount > 1 ? 's' : ''}</li>}
-              {pendingImport.tunnelingCount > 0 && <li><strong>{pendingImport.tunnelingCount}</strong> tunneling field{pendingImport.tunnelingCount > 1 ? 's' : ''}</li>}
+              {pendingImport.tunnelingCount > 0 && <li><strong>{pendingImport.tunnelingCount}</strong> tunneling field{pendingImport.tunnelingCount > 1 ? 's' : ''}{!canManageTunnels && ' (not imported: turning on or changing a tunnel takes the Tunnels permission)'}</li>}
             </ul>
             <p style={{ marginTop: '12px', fontSize: '12px', color: 'var(--text-tertiary)' }}>
               Empty values and masked values are skipped. You must click <strong>Save Settings</strong> after import to persist.
@@ -2192,9 +2161,24 @@ const BADGE_STYLES: Record<string, React.CSSProperties> = {
   // every badge you add.
   }
 
+/** The settings that change the instance tunnel, which the PUT refuses without the right. */
+const TUNNEL_SETTING_KEYS = ['tunnelsEnabled', 'ngrokAuthtoken', 'chiselServerUrl', 'chiselAuth'] as const
+
+/** The id of a SecretField input; CredentialDrawer rows use `credential-key-<name>`. */
+const secretFieldId = (name: string) => `settings-secret-${name}`
+
+/** Scroll to the input of a stored secret and focus it, wherever the page renders it. */
+function focusSecretField(name: string) {
+  const input = document.getElementById(`credential-key-${name}`) ?? document.getElementById(secretFieldId(name))
+  if (!(input instanceof HTMLInputElement)) return
+  input.scrollIntoView?.({ block: 'center' })
+  input.focus()
+}
+
 // Reusable secret field component
 function SecretField({
   label,
+  inputId,
   hint,
   signupUrl,
   badges,
@@ -2206,6 +2190,7 @@ function SecretField({
   rotationInfo,
 }: {
   label: string
+  inputId?: string
   hint: string
   signupUrl?: string
   badges?: string[]
@@ -2232,6 +2217,7 @@ function SecretField({
       <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
         <div className={styles.secretInputWrapper} style={{ flex: 1 }}>
           <input
+            id={inputId}
             className="textInput"
             type={visible ? 'text' : 'password'}
             value={value ?? ''}

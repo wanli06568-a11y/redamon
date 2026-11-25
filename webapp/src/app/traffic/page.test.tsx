@@ -17,15 +17,37 @@ const h = vi.hoisted(() => ({
   detail: {} as Record<string, unknown>,
   mutateAsync: vi.fn(),
   toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() },
+  // What the signed-in person holds (hooks/useCan.ts); empty = a member.
+  granted: new Set<string>(),
+  // The project id each mounted TrafficCaptureStatus was given, in mount order.
+  statusMounts: [] as string[],
 }))
 
 vi.mock('next/navigation', () => ({ useRouter: () => ({ push: vi.fn() }) }))
+vi.mock('next/link', () => ({
+  __esModule: true,
+  default: ({ href, children, ...rest }: { href: string; children: ReactNode }) => <a href={href} {...rest}>{children}</a>,
+}))
 vi.mock('@/providers/ProjectProvider', () => ({
   useProject: () => ({ projectId: 'p1', userId: 'u1', currentProject: { name: 'P' }, isLoading: false }),
 }))
-vi.mock('@/providers/AuthProvider', () => ({ useAuth: () => ({ isAdmin: false }) }))
-vi.mock('@/components/traffic/TrafficCaptureStatus', () => ({ TrafficCaptureStatus: () => null }))
-vi.mock('@/components/traffic/TrafficMindSettingsModal', () => ({ TrafficMindSettingsModal: () => null }))
+vi.mock('@/components/traffic/TrafficCaptureStatus', async () => {
+  const { useEffect } = await import('react')
+  return {
+    TrafficCaptureStatus: ({ projectId }: { projectId: string }) => {
+      useEffect(() => { h.statusMounts.push(projectId) }, [projectId])
+      return null
+    },
+  }
+})
+vi.mock('@/components/traffic/TrafficMindSettingsModal', () => ({
+  TrafficMindSettingsModal: ({ isOpen, onClose }: { isOpen: boolean; onClose: () => void }) => (
+    <div data-testid="capture-settings" data-open={String(isOpen)}>
+      {isOpen && <button type="button" onClick={onClose}>Close settings</button>}
+    </div>
+  ),
+}))
+vi.mock('@/hooks/useCan', () => ({ useCan: (p: string) => h.granted.has(p) }))
 vi.mock('@/components/ui', () => ({
   Drawer: ({ isOpen, children }: { isOpen: boolean; children: ReactNode }) => (isOpen ? <div>{children}</div> : null),
   useToast: () => h.toast,
@@ -58,6 +80,8 @@ beforeEach(() => {
   h.list = { data: { rows: [], total: 0, page: 0, pageSize: 50 }, isLoading: false, isError: false, error: null }
   h.facets = { data: { tools: [], hosts: [], runs: [], sessions: [] }, isError: false, error: null }
   h.detail = { data: undefined, isLoading: false, isError: false, error: null }
+  h.granted = new Set()
+  h.statusMounts = []
 })
 afterEach(cleanup)
 
@@ -95,5 +119,45 @@ describe('TrafficPage failures', () => {
     render(<TrafficPage />)
     fireEvent.click(screen.getByLabelText('Open request/response detail'))
     expect(screen.getByText('Could not load this transaction: Failed to load transaction (ENOENT · HTTP 500)')).toBeTruthy()
+  })
+})
+
+/** The TrafficMind settings are platform:traffic_capture's (step 3.12, UI-03). */
+describe('TrafficPage settings', () => {
+  test('traffic modal not mounted without the permission, and no Settings button', () => {
+    render(<TrafficPage />)
+    expect(screen.queryByRole('button', { name: /Settings/ })).toBeNull()
+    expect(screen.queryByTestId('capture-settings')).toBeNull()
+  })
+
+  test('with platform:traffic_capture: the button opens the mounted modal', () => {
+    h.granted = new Set(['platform:traffic_capture'])
+    render(<TrafficPage />)
+    expect(screen.getByTestId('capture-settings').getAttribute('data-open')).toBe('false')
+    fireEvent.click(screen.getByRole('button', { name: /Settings/ }))
+    expect(screen.getByTestId('capture-settings').getAttribute('data-open')).toBe('true')
+  })
+})
+
+/**
+ * The TrafficMind settings are edited here, whatever the switches: the IAM console's Instance page
+ * has no TrafficMind panel, so Settings never links away; it opens the dialog in place.
+ */
+describe('TrafficPage settings open in place', () => {
+  test('never a link to the Instance page', () => {
+    h.granted = new Set(['platform:traffic_capture'])
+    render(<TrafficPage />)
+    expect(screen.queryByRole('link', { name: /Settings/ })).toBeNull()
+    expect(document.querySelector('a[href*="/admin/instance"]')).toBeNull()
+  })
+
+  test('closing the dialog reads the capture status again (its matrix may have switched this project)', () => {
+    h.granted = new Set(['platform:traffic_capture'])
+    render(<TrafficPage />)
+    expect(h.statusMounts).toEqual(['p1'])
+    fireEvent.click(screen.getByRole('button', { name: /Settings/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Close settings' }))
+    expect(screen.getByTestId('capture-settings').getAttribute('data-open')).toBe('false')
+    expect(h.statusMounts).toEqual(['p1', 'p1'])
   })
 })

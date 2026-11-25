@@ -11,6 +11,7 @@
 import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, fireEvent, cleanup, within, waitFor } from '@testing-library/react'
 import { TargetSection } from './TargetSection'
+import { JevSelectionProvider } from '@/hooks/useHasJevProvider'
 import { groupHostsByScanRoot } from '@/lib/domainBatch'
 
 vi.mock('@/components/shared/ModelPicker', () => ({ ModelPicker: () => null }))
@@ -29,12 +30,13 @@ const BASE: Data = {
 
 /** Renders with live state so a change event feeds the next render, as in the form. */
 function renderSection(initial: Partial<Data> = {}) {
-  let data: Data = { ...BASE, ...initial }
+  const data: Data = { ...BASE, ...initial }
   const updateField = vi.fn((k: string, v: unknown) => { data[k] = v; rerender() })
-  const view = render(<TargetSection data={data as never} updateField={updateField as never} mode="create" />)
-  function rerender() {
-    view.rerender(<TargetSection data={{ ...data } as never} updateField={updateField as never} mode="create" />)
-  }
+  const draw = () => <JevSelectionProvider ownerUserId="u1" selectedProviderId={typeof data.jevProviderId === 'string' ? data.jevProviderId : null}>
+    <TargetSection data={{ ...data } as never} updateField={updateField as never} mode="create" />
+  </JevSelectionProvider>
+  const view = render(draw())
+  function rerender() { view.rerender(draw()) }
   return { get data() { return data }, updateField, textarea: () => screen.getByPlaceholderText(/sub1\.domain1\.com/) }
 }
 
@@ -228,7 +230,7 @@ describe('mode switching', () => {
 describe('the wildcard Root control', () => {
   /** Renders in edit mode, where the batch list is now unlocked. */
   function renderEdit(initial: Partial<Data> = {}) {
-    let data: Data = { ...BASE, ...initial }
+    const data: Data = { ...BASE, ...initial }
     const updateField = vi.fn((k: string, v: unknown) => { data[k] = v; rerender() })
     const view = render(<TargetSection data={data as never} updateField={updateField as never} mode="edit" />)
     function rerender() {
@@ -304,7 +306,7 @@ describe('the AI in Pipeline panel', () => {
   const JEV_ONLY = ['httpxJevPageType', 'ffufJevBasePaths', 'hakrawlerJevSeedOrder', 'resourceEnumJevToolHealth',
     'serializedScanJevRank', 'routeExposureJevRank', 'routeExposureJevWallCheck', 'routeExposureJevAssess']
   const AI_ON: Data = {
-    domainBatchMode: false, aiInPipeline: true,
+    domainBatchMode: false, aiInPipeline: true, jevProviderId: 'j',
     ffufAiExtensions: true, nucleiAiTags: false, wafAiClassifier: true, nucleiAiResponseFilter: true,
     takeoverAiClassifier: true,
     ffufAiUseJev: false, nucleiTagsAiUseJev: false, wafAiUseJev: true, takeoverAiUseJev: false,
@@ -316,7 +318,7 @@ describe('the AI in Pipeline panel', () => {
   beforeEach(() => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => ({
       ok: true, status: 200,
-      json: async () => url.includes('llm-providers') ? [{ id: 'j', providerType: 'jev', apiKey: '••••c0de', modelIdentifier: 'jev-1.13.0' }] : {},
+      json: async () => url.includes('llm-providers') ? [{ id: 'j', name: 'Synthetic Jev', providerType: 'jev', apiKey: '••••c0de', modelIdentifier: 'jev-1.13.0' }] : {},
     })))
   })
   afterEach(() => vi.unstubAllGlobals())
@@ -326,6 +328,25 @@ describe('the AI in Pipeline panel', () => {
     const panel = await screen.findByTestId('jev-token-panel')
     const row = screen.getByText('AI Model').closest('div')!.parentElement!
     expect(row).toContainElement(panel)
+  })
+
+  test('selecting and clearing a provider writes the project field and changes all hook gates immediately', async () => {
+    const s = renderSection({ ...AI_ON, jevProviderId: null })
+    const picker = await screen.findByRole('combobox', { name: 'Jev provider' })
+    const ffuf = within(screen.getByTestId('ai-hook-ffufAiExtensions')).getByRole('button', { name: 'Jev' })
+    const hakrawler = within(screen.getByTestId('ai-hook-hakrawlerJevSeedOrder')).getByRole('button', { name: 'Jev' })
+    expect(ffuf).toBeDisabled()
+    expect(hakrawler).toBeDisabled()
+    fireEvent.change(picker, { target: { value: 'j' } })
+    expect(s.updateField).toHaveBeenLastCalledWith('jevProviderId', 'j')
+    expect(ffuf).toBeEnabled()
+    expect(hakrawler).toBeEnabled()
+    fireEvent.change(picker, { target: { value: '' } })
+    expect(s.updateField).toHaveBeenLastCalledWith('jevProviderId', null)
+    expect(ffuf).toBeDisabled()
+    expect(hakrawler).toBeDisabled()
+    expect(s.data.wafAiUseJev).toBe(true)
+    expect(s.data.httpxJevPageType).toBe(true)
   })
 
   test('each hook is ONE card holding its label, summary, toggle and engine', () => {
@@ -421,7 +442,7 @@ describe('target modes: AI in Pipeline everywhere, Domain Verification never on 
   beforeEach(() => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => ({
       ok: true, status: 200,
-      json: async () => url.includes('llm-providers') ? [{ id: 'j', providerType: 'jev', apiKey: '••••c0de', modelIdentifier: 'jev-1.13.0' }] : {},
+      json: async () => url.includes('llm-providers') ? [{ id: 'j', name: 'Synthetic Jev', providerType: 'jev', apiKey: '••••c0de', modelIdentifier: 'jev-1.13.0' }] : {},
     })))
   })
   afterEach(() => vi.unstubAllGlobals())
@@ -452,7 +473,7 @@ describe('target modes: AI in Pipeline everywhere, Domain Verification never on 
   test('ip: a hook\'s Jev engine can be picked once the hook is on', async () => {
     const s = renderSection({
       ipMode: true, domainBatchMode: false, targetIps: ['172.25.0.92'],
-      aiInPipeline: true, ffufAiExtensions: true, ffufAiUseJev: false,
+      aiInPipeline: true, ffufAiExtensions: true, ffufAiUseJev: false, jevProviderId: 'j',
     })
     const jev = within(screen.getByTestId('ai-hook-ffufAiExtensions')).getByRole('button', { name: 'Jev' })
     await waitFor(() => expect(jev).toBeEnabled())
@@ -480,6 +501,45 @@ describe('ownership: the record names recon accepts (§4.8)', () => {
     renderSection({ domainBatchMode: false, targetDomain: 'api.example.com', verifyDomainOwnership: true })
     expect(screen.getByText('_redamon-verify.api.example.com')).toBeInTheDocument()
     expect(screen.getByText('_redamon-verify.example.com')).toBeInTheDocument()
+  })
+})
+
+describe('ownership: the token (L-16)', () => {
+  const renderEdit = (ownershipToken: unknown) => render(
+    <TargetSection data={{ ...BASE, domainBatchMode: false, targetDomain: 'example.com',
+      verifyDomainOwnership: true, ownershipToken } as never} updateField={vi.fn() as never} mode="edit" />)
+
+  test('a new project shows no token and says one is generated on save', () => {
+    // /defaults no longer serves one, so the form starts without the column.
+    renderSection({ domainBatchMode: false, targetDomain: 'example.com',
+      verifyDomainOwnership: true, ownershipToken: undefined })
+    const input = screen.getByLabelText('Ownership Token') as HTMLInputElement
+    expect(input.value).toBe('')
+    expect(input.placeholder).toBe('Generated when the project is created')
+    expect(screen.getByText(/gets its own random token on save/)).toBeInTheDocument()
+  })
+
+  test('a token typed at creation is what the form saves', () => {
+    const s = renderSection({ domainBatchMode: false, targetDomain: 'example.com', verifyDomainOwnership: true })
+    fireEvent.change(screen.getByLabelText('Ownership Token'), { target: { value: 'k7-mine' } })
+    expect(s.data.ownershipToken).toBe('k7-mine')
+  })
+
+  test('a saved project still on the shipped placeholder is warned about', () => {
+    renderEdit('your-secret-token-here')
+    expect(screen.getByRole('status')).toHaveTextContent(/placeholder every RedAmon install shipped/)
+  })
+
+  test('a saved project with no token is warned about', () => {
+    renderEdit('')
+    expect(screen.getByRole('status')).toHaveTextContent(/has no token/)
+  })
+
+  test('a project with its own token shows it and no warning', () => {
+    renderEdit('0b8f6c1e-3d2a-4c55-9a77-1f0e2d3c4b5a')
+    expect((screen.getByLabelText('Ownership Token') as HTMLInputElement).value)
+      .toBe('0b8f6c1e-3d2a-4c55-9a77-1f0e2d3c4b5a')
+    expect(screen.queryByText(/placeholder every RedAmon install shipped|has no token/)).not.toBeInTheDocument()
   })
 })
 

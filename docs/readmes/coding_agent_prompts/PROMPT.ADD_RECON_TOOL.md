@@ -34,6 +34,8 @@ Integrate **[TOOL_NAME]** into the RedAmon recon pipeline.
 
    If the tool has an official Docker image, prefer Docker-in-Docker. If it's a simple API, use HTTP calls. Only use direct subprocess if the tool is a pip package already in the container.
 
+   **A tool that returns URLs someone else recorded** (an archive, a search index, a scan history like URLScan, GAU, ParamSpider) must treat every URL as untrusted and possibly secret: run them through the quarantine (`recon/helpers/url_leaks.py`, `inspect_url` / `split_quarantined`) before anything requests or stores them, store them masked, keep a third party's URLs as their origin only, and write a recorded address as history (`HISTORICALLY_RESOLVED_TO` with a `source`), never as current DNS. A name it finds joins the scan only through `merge_group_hosts`' or `merge_discovered_hostnames`' gates. Its findings are "seen", never confirmed, and go through one writer with tenant-scoped ids (see `update_graph_from_urlscan_findings`).
+
 3. **Identify the pipeline phase** — Read `recon/main.py` to understand the phase structure. Determine which phase the tool belongs to and where its results feed into.
 
 4. **Settings multi-layer flow** — a new setting is described ONCE and joined everywhere else. Three of the layers this list used to name are GENERATED now; hand-editing one is undone by the next build.
@@ -110,7 +112,7 @@ Integrate **[TOOL_NAME]** into the RedAmon recon pipeline.
    | **GROUP 2b** | Sequential, conditional | Uncover Target Expansion | DNS results; requires `OSINT_ENRICHMENT_ENABLED` + `UNCOVER_ENABLED` |
    | **GROUP 3** | Parallel (`max_workers=3`) | Shodan, Naabu, Masscan | DNS-resolved IPs/hostnames |
    | **GROUP 3.5** | Sequential | Nmap (-sV, --script vuln) | GROUP 3 merged port_scan data |
-   | **GROUP 3b** | Parallel (`max_workers=5`), independent of GROUP 3/3.5 | Censys, FOFA, OTX, Netlas, VirusTotal, ZoomEye, CriminalIP | DNS results only (passive OSINT, no port data needed) |
+   | **GROUP 3b** | Parallel (`max_workers=5`), after GROUP 3/3.5/3.6 | Censys, FOFA, OTX, Netlas, VirusTotal, ZoomEye, CriminalIP | DNS results only (passive OSINT, no port data needed) |
    | **GROUP 4** | Sequential (httpx internally parallel) | httpx HTTP probe + Wappalyzer | GROUP 3 open ports + hostnames |
    | **GROUP 5** | Mixed -- 4 parallel then 4 sequential | **Parallel**: Katana, Hakrawler, GAU, ParamSpider (`max_workers=4`). **Then sequential**: Kiterunner, jsluice (post-crawl), FFuf (post-jsluice), Arjun (post-FFuf). Then GAU results merged last. | GROUP 4 live URLs |
    | **GROUP 5b** | Sequential (runs even if active scans skipped) | JS Recon | Resource enum output + uploaded JS files |
@@ -122,7 +124,8 @@ Integrate **[TOOL_NAME]** into the RedAmon recon pipeline.
    - If it's a new port scanner or active host enrichment: add to **GROUP 3**.
    - If it's a new URL discovery / crawling tool: add to the parallel phase of **GROUP 5** (the `ThreadPoolExecutor(max_workers=4)` block).
    - If it's a new post-crawl analysis tool (needs crawled URLs): add to the sequential phase of **GROUP 5** after the parallel block.
-   - Any tool added to a parallel fan-out group **must** use the `_isolated` wrapper pattern: `run_X_isolated(combined_result, settings)` that deep-copies the input, runs the tool on the copy, and returns only the tool's result dict. See `recon/main_recon_modules/censys_enrich.py` or `recon/main_recon_modules/shodan_enrich.py` for the pattern.
+   - Any tool added to a parallel fan-out group **must** use the `_isolated` wrapper pattern: `run_X_isolated(combined_result, settings)` that deep-copies the input (`copy.deepcopy`, never a shallow copy: every worker shares the input), runs the tool on the copy, and returns only the tool's result dict. See `recon/main_recon_modules/censys_enrich.py` or `recon/main_recon_modules/shodan_enrich.py` for the pattern.
+   - **Never hand a pool worker the live `combined_result`.** A fan-out takes one `_fan_out_snapshot(combined_result)` (`recon/main.py`) before its first `submit` and hands every worker that copy: the main thread merges finished answers into `combined_result` while other workers are still copying their input, and a copy of the live dict raises "dictionary changed size during iteration" and loses that tool. Record a failed worker in `metadata.phase_errors` and with `_note_phase_error`. A test fails any `submit(...)` in `main.py` handed `combined_result` itself.
    - **Never parallelize across dependency boundaries** -- if the tool needs port scan results, it cannot run in GROUP 3; if it needs live URLs, it cannot run before GROUP 4.
 
 ### Phase 2: Implementation checklist
@@ -130,7 +133,7 @@ Integrate **[TOOL_NAME]** into the RedAmon recon pipeline.
 - [ ] Tool runner function in the appropriate `recon/main_recon_modules/*.py` file following the **enrichment module contract**:
   - Main function `run_X_enrichment(combined_result: dict, settings: dict) -> dict` — mutates `combined_result` in place by writing to `combined_result["toolname"]` and returns it
   - The top-level key **must match** the tool identifier used everywhere else in the pipeline (e.g. `combined_result["virustotal"]`, `combined_result["censys"]`) — never abbreviate or vary the name
-  - Isolated wrapper `run_X_enrichment_isolated(combined_result: dict, settings: dict) -> dict` — shallow-copies `combined_result`, calls the main runner on the copy, returns only the tool's payload dict (e.g. `snapshot.get("toolname", {})`). This is the **actual call path** used by GROUP 3b fan-out in `recon/main.py` and by all unit tests — it must be present
+  - Isolated wrapper `run_X_enrichment_isolated(combined_result: dict, settings: dict) -> dict` — deep-copies the snapshot it is handed, calls the main runner on the copy, returns only the tool's payload dict (e.g. `snapshot.get("toolname", {})`). This is the **actual call path** used by GROUP 3b fan-out in `recon/main.py` and by all unit tests — it must be present
   - If the tool uses API keys: follow the `_effective_key(api_key, key_rotator)` pattern. Copy this helper verbatim from an existing module (e.g. `virustotal_enrich.py`). Add a `TOOL_KEY_ROTATOR` settings key alongside `TOOL_API_KEY` so key rotation is supported from day one
 - [ ] Settings keys in `recon/project_settings.py` (`DEFAULT_SETTINGS` + `fetch_project_settings()` mapping)
 - [ ] Prisma schema fields in `webapp/prisma/schema.prisma`
@@ -147,7 +150,9 @@ Integrate **[TOOL_NAME]** into the RedAmon recon pipeline.
   1. Add it to `RECON_FINDING_SOURCES` in `recon/helpers/finding_sources.py`. **Nothing fails if you skip this**: the end-of-run prune never removes the tool's stale findings, and the Mute Rules sweep never mutes them, because both are scoped to that tuple (see "How a Run Ends" in `README.RECON.md`). A source stamped only on asset nodes (BaseURL, Endpoint) goes in too.
   2. Claim it in `graph_db/node_filters/catalog.yaml`: in the `sources` and `select` of the kind its findings belong to (a new kind needs `fields` for what an operator would filter on), or under `asset_sources` or `unfiltered_sources` with the reason. Then run `python3 graph_db/node_filters/build.py`, which rewrites `graph_db/node_filters/catalog.json` and `webapp/src/lib/nodeFilters/catalog.json`. The unit gate runs `build.py --check` and fails on a source no kind claims, on a field naming a property the schema does not declare, and on a stale copy. Rebuild the agent afterwards: it runs the Mute Rules preview and apply from its baked copy of `graph_db`.
 - [ ] Docker image added to `recon/entrypoint.sh` IMAGES array (if Docker-based)
-- [ ] Docker image setting (e.g. `TOOL_DOCKER_IMAGE`) in `DEFAULT_SETTINGS` (if Docker-based)
+- [ ] Docker image key (e.g. `TOOL_DOCKER_IMAGE`) in `DEFAULT_SETTINGS` (if Docker-based). It is fixed, never a
+      setting: no Prisma column, form control or preset key. Declare it under `runtime_only` in
+      `recon_settings/registry.yaml` (`source: internal`) and give the tool an `image:` in the registry's `tools:` block
 - [ ] Temp files in `/tmp/redamon/`, cleaned up in `finally` block
 - [ ] Frontend section component in `webapp/src/components/projects/ProjectForm/sections/`
 - [ ] Section imported and rendered in `ProjectForm.tsx` under the correct tab
@@ -206,7 +211,7 @@ Integrate **[TOOL_NAME]** into the RedAmon recon pipeline.
   6. The preset registry is at `webapp/src/lib/recon-presets/index.ts` -- no changes needed there unless adding a new preset
   7. Add all new tool parameters to `reconPresetSchema` in `webapp/src/lib/recon-preset-schema.ts` (Zod validation). Without this, AI-generated presets will silently strip the new tool's settings during validation. A test asserts every key the schema accepts is one the MCP surface may write, so a column classified `never` must NOT appear there.
   8. Add the new tool's parameters (name, type, default, description) to the `RECON_PARAMETER_CATALOG` in `webapp/src/lib/recon-preset-schema.ts` (same file as the Zod schema above, further down). Without this, the LLM that generates AI presets won't know the tool exists and will never include its settings. A parity test asserts every Zod key appears in the catalogue, so missing one fails the suite.
-  9. If the new tool introduces a file-upload or target-identity setting, add it to `TARGET_IDENTITY_FIELDS` in `webapp/src/lib/project-preset-utils.ts` so it is stripped when users save reusable presets. Standard toggle/number/string settings do NOT need it. **Do not add an engagement field there by hand** — the engagement limits and the engagement record are excluded by a registry QUERY, so classifying the field is what excludes it, and a hand-added name would drift from the classification.
+  9. A user preset captures every registry column except `PRESET_EXCLUDED_FIELDS` in `webapp/src/lib/project-preset-utils.ts`, and that set is built from registry QUERIES. So a setting that must not ride along in a reusable preset (a file-upload reference, a credential, a scope or target-identity field, an engagement field) is excluded by classifying it in `recon_settings/registry.yaml` and running `python3 recon_settings/build.py`: `deny_reason: upload-managed` for an upload reference, `read_deny_reason: credential` / `deny_reason: secret` for a token, `mcp: create_only` for scope, `group: engagement_limits` or `deny_reason: engagement-record` for an engagement field. Standard toggle/number/string settings need nothing. Only a column that no classification describes as "not configuration" goes in the hand list `UNCLASSIFIED_EXCLUDED_FIELDS` in the same file (for example text tied to one project, like `vhostSniCustomWordlist`); `project-preset-utils.test.ts` asserts the composition. **Never add a classified field to that hand list** — it would drift from the classification the query already reads.
 - [ ] **Input/Output logic tooltip** (`webapp/src/components/projects/ProjectForm/WorkflowView/inputLogicTooltips.tsx`):
   Every tool that consumes graph data or writes nodes/relationships must have an entry in the `INPUT_LOGIC_TOOLTIPS` map. The tooltip is rendered both in the project-form section header (next to the existing graph-info icon) and in the partial recon modal next to the "Input" label.
 

@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { guardProject } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
 import { withRouteErrors } from '@/lib/routeErrors'
 import { agentErrorResponse, callAgent } from '../../agentProxy'
+import { codedAgentError } from '../codedAgentError'
 
 const FAILED = 'Failed to mkdir'
 
@@ -15,8 +16,8 @@ export const POST = withRouteErrors(FAILED, async (request: NextRequest) => {
   if (!body.projectId || !body.path) {
     return NextResponse.json({ error: 'projectId, path required' }, { status: 400 })
   }
-  const __denied = await guardProject(body.projectId || '')
-  if (__denied) return __denied
+  const auth = await requirePermission(request, 'workspace:write', { projectId: body.projectId || '' })
+  if (auth instanceof NextResponse) return auth
 
   const call = await callAgent('/workspace/mkdir', {
     method: 'POST',
@@ -24,6 +25,8 @@ export const POST = withRouteErrors(FAILED, async (request: NextRequest) => {
     body: JSON.stringify(body),
   }, FAILED)
   if (!call.ok) return call.response
+  // A 409 is the agent's coded busy answer: keep the id of the import that holds the folder.
+  if (call.res.status === 409) return codedAgentError(call.res, FAILED)
   if (!call.res.ok) return agentErrorResponse(call.res, FAILED)
   return NextResponse.json(await call.res.json())
 })

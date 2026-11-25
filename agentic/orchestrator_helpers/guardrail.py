@@ -4,6 +4,8 @@ Target Guardrail — LLM-based check to prevent targeting unauthorized domains/I
 Blocks well-known public websites, government domains, major tech companies, etc.
 For IP mode: resolves public IPs via reverse DNS, then checks resolved hostnames.
 Private/RFC1918 IPs are auto-allowed. Unresolvable public IPs are auto-allowed.
+An IP-mode project that scans hostnames under include entries has those names
+judged in a second call (check_target_allowed).
 """
 
 import asyncio
@@ -17,9 +19,12 @@ from langchain_core.messages import SystemMessage, HumanMessage
 
 from orchestrator_helpers.json_utils import normalize_content, extract_json
 from orchestrator_helpers.llm_retry import (
+    RateLimitWaiter,
+    ainvoke_through_rate_limits,
     heal_llm_param_error,
     is_transient_llm_error,
 )
+from agent_in_the_loop.purpose import llm_purpose
 
 logger = logging.getLogger(__name__)
 
@@ -140,14 +145,26 @@ async def check_target_allowed(
             allowed") and invite one aggregate verdict, so one blocked domain
             among twenty could be waved through.
 
+    IPs AND domains (an IP-mode project that scans hostnames under its include
+    entries) are judged by two calls, the IPs first, then the domains when the
+    IPs pass: each prompt judges one kind of target, and neither stands in for
+    the other. Each call goes through _invoke_guardrail, so a loop model's
+    failure in either is raised at once, never retried.
+
     Returns:
         {"allowed": bool, "reason": str}
     """
     if target_ips is None:
         target_ips = []
+    domains = [d.strip() for d in (target_domains or []) if isinstance(d, str) and d.strip()]
+    if target_ips and (domains or target_domain):
+        verdict = await _check_ips(llm, target_ips)
+        if verdict.get("allowed") is not True:
+            return verdict
+    elif target_ips:
+        return await _check_ips(llm, target_ips)
 
     # --- Multi-domain mode (Domain batch) ---
-    domains = [d.strip() for d in (target_domains or []) if isinstance(d, str) and d.strip()]
     if domains:
         if len(domains) == 1:
             return await _check_domain(llm, domains[0])
@@ -156,8 +173,11 @@ async def check_target_allowed(
     # --- Domain mode ---
     if target_domain:
         return await _check_domain(llm, target_domain)
+    return await _check_ips(llm, target_ips)
 
-    # --- IP mode ---
+
+async def _check_ips(llm: Any, target_ips: list[str]) -> dict[str, Any]:
+    """IP mode: private targets pass, public ones are judged by their PTR names."""
     if not target_ips:
         return {"allowed": True, "reason": "No targets specified"}
 
@@ -217,9 +237,14 @@ async def _invoke_guardrail(llm: Any, user_prompt: str) -> dict[str, Any]:
     # failed after 3 attempts" error message in place of the real cause.
     last_transient: BaseException | None = None
     healed: set[str] = set()
+    # The guardrail is the first call of a run and fails closed: a rate limit
+    # it gave up on in seconds would block the whole chat. Shared by all three
+    # attempts, so the wait stays bounded.
+    rate_limits = RateLimitWaiter("scope guardrail")
     for attempt in range(3):
         try:
-            response = await llm.ainvoke(messages)
+            with llm_purpose("scope_guardrail", attempt=attempt):
+                response = await ainvoke_through_rate_limits(llm, messages, waiter=rate_limits)
         except Exception as e:
             # Self-heal (once per param): the model may reject our default
             # `temperature`/`reasoning_effort` with a permanent 400 (OpenAI

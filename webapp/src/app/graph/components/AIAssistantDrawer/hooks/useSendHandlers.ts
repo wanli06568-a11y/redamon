@@ -1,10 +1,12 @@
 import { useCallback, useRef, KeyboardEvent } from 'react'
 import type { ApprovalRequestPayload, QuestionRequestPayload, ToolConfirmationRequestPayload } from '@/lib/websocket-types'
+import type { Conversation } from '@/hooks/useConversations'
 import type { ChatItem, Message, FireteamItem, FireteamMemberPanel } from '../types'
 import type { PlanWaveItem } from '../AgentTimeline'
 import { saveProjectSession } from '../sessionMemory'
 import { wrapNodeContextQuery } from '@/lib/agentQueryEnvelope'
 import { fetchJson, formatApiError, toApiError } from '@/lib/apiError'
+import { fireteamUndoKey, type AnswerUndo } from './answerUndo'
 
 interface ChatSkillSummary {
   id: string
@@ -41,6 +43,7 @@ interface SendHandlersDeps {
   // Interaction state
   awaitingApproval: boolean
   setAwaitingApproval: (v: boolean) => void
+  approvalRequest: ApprovalRequestPayload | null
   setApprovalRequest: (v: ApprovalRequestPayload | null) => void
   modificationText: string
   setModificationText: (v: string) => void
@@ -54,6 +57,7 @@ interface SendHandlersDeps {
   setSelectedOptions: (v: string[]) => void
   awaitingToolConfirmation: boolean
   setAwaitingToolConfirmation: (v: boolean) => void
+  toolConfirmationRequest: ToolConfirmationRequestPayload | null
   setToolConfirmationRequest: (v: ToolConfirmationRequestPayload | null) => void
   // Refs
   isProcessingApproval: React.MutableRefObject<boolean>
@@ -64,13 +68,15 @@ interface SendHandlersDeps {
   awaitingToolConfirmationRef: React.MutableRefObject<boolean>
   pendingApprovalToolId: React.MutableRefObject<string | null>
   pendingApprovalWaveId: React.MutableRefObject<string | null>
+  answerUndo: React.MutableRefObject<AnswerUndo>
   // WebSocket senders
-  sendQuery: (q: string) => void
+  /** `shown`: the text the chat shows for `q` when it differs (a chat skill's context is sent, not shown). */
+  sendQuery: (q: string, shown?: string) => void
   sendGuidance: (m: string) => void
   sendSkillInject: (payload: { skill_id: string; skill_name: string; content: string }) => void
   sendApproval: (decision: 'approve' | 'modify' | 'abort', modification?: string) => void
-  sendToolConfirmation: (decision: 'approve' | 'modify' | 'reject', modifications?: Record<string, any>) => void
-  sendFireteamMemberConfirmation: (wave_id: string, member_id: string, decision: 'approve' | 'reject', modifications?: Record<string, any>) => void
+  sendToolConfirmation: (decision: 'approve' | 'modify' | 'reject', modifications?: Record<string, unknown>) => void
+  sendFireteamMemberConfirmation: (wave_id: string, member_id: string, decision: 'approve' | 'reject', modifications?: Record<string, unknown>) => void
   sendAnswer: (answer: string) => void
   sendStop: () => void
   sendResume: () => void
@@ -81,9 +87,9 @@ interface SendHandlersDeps {
   projectId: string
   userId: string
   sessionId: string
-  createConversation: (sessionId: string) => Promise<any>
-  saveMessage: (type: string, data: any) => void
-  updateConvMeta: (updates: Record<string, any>) => Promise<void>
+  createConversation: (sessionId: string) => Promise<Conversation | null>
+  saveMessage: (type: string, data: unknown) => void
+  updateConvMeta: (updates: Record<string, unknown>) => Promise<void>
 }
 
 export function useSendHandlers(deps: SendHandlersDeps) {
@@ -92,14 +98,14 @@ export function useSendHandlers(deps: SendHandlersDeps) {
     isLoading, setIsLoading, setIsStopped, setIsStopping,
     setChatItems, chatItems,
     activeSkill, setActiveSkill,
-    awaitingApproval, setAwaitingApproval, setApprovalRequest, modificationText, setModificationText,
+    awaitingApproval, setAwaitingApproval, approvalRequest, setApprovalRequest, modificationText, setModificationText,
     awaitingQuestion, setAwaitingQuestion, questionRequest, setQuestionRequest,
     answerText, setAnswerText, selectedOptions, setSelectedOptions,
-    awaitingToolConfirmation, setAwaitingToolConfirmation, setToolConfirmationRequest,
+    awaitingToolConfirmation, setAwaitingToolConfirmation, toolConfirmationRequest, setToolConfirmationRequest,
     isProcessingApproval, awaitingApprovalRef,
     isProcessingQuestion, awaitingQuestionRef,
     isProcessingToolConfirmation, awaitingToolConfirmationRef,
-    pendingApprovalToolId, pendingApprovalWaveId,
+    pendingApprovalToolId, pendingApprovalWaveId, answerUndo,
     sendQuery, sendGuidance, sendSkillInject, sendApproval, sendToolConfirmation, sendFireteamMemberConfirmation, sendAnswer, sendStop, sendResume, sendToolStop,
     conversationId, setConversationId, projectId, userId, sessionId,
     createConversation, saveMessage, updateConvMeta,
@@ -297,7 +303,7 @@ export function useSendHandlers(deps: SendHandlersDeps) {
         }
 
         try {
-          sendQuery(finalQuestion)
+          sendQuery(finalQuestion, remainingMessage)
         } catch {
           setIsLoading(false)
         }
@@ -413,7 +419,7 @@ export function useSendHandlers(deps: SendHandlersDeps) {
       }
 
       try {
-        sendQuery(finalQuestion)
+        sendQuery(finalQuestion, question)
       } catch {
         setIsLoading(false)
       }
@@ -444,6 +450,7 @@ export function useSendHandlers(deps: SendHandlersDeps) {
         : 'Aborted phase transition',
       timestamp: new Date(),
     }
+    answerUndo.current.approval = approvalRequest ? { request: approvalRequest, messageId: decisionMessage.id } : null
     setChatItems(prev => [...prev, decisionMessage])
 
     try {
@@ -456,7 +463,7 @@ export function useSendHandlers(deps: SendHandlersDeps) {
     } finally {
       setTimeout(() => { isProcessingApproval.current = false }, 1000)
     }
-  }, [modificationText, sendApproval, awaitingApproval,
+  }, [modificationText, sendApproval, awaitingApproval, approvalRequest, answerUndo,
       setAwaitingApproval, setApprovalRequest, setIsLoading, setChatItems, setModificationText])
 
   const handleTimelineToolConfirmation = useCallback((itemId: string, decision: 'approve' | 'reject') => {
@@ -492,6 +499,21 @@ export function useSendHandlers(deps: SendHandlersDeps) {
           }
           break
         }
+      }
+    }
+
+    if (fireteamHit) {
+      const ft = chatItems[fireteamHit.fireteamIdx] as FireteamItem
+      answerUndo.current.fireteam[fireteamUndoKey(fireteamHit.fireteamId, fireteamHit.memberId)] = {
+        wave: ft.members[fireteamHit.memberIdx].planWaves[fireteamHit.waveIdx],
+        waveIdx: fireteamHit.waveIdx,
+      }
+    } else {
+      answerUndo.current.toolConfirmation = {
+        request: toolConfirmationRequest,
+        item: chatItems.find((it: ChatItem) => it.id === itemId) ?? null,
+        toolId: pendingApprovalToolId.current,
+        waveId: pendingApprovalWaveId.current,
       }
     }
 
@@ -569,22 +591,20 @@ export function useSendHandlers(deps: SendHandlersDeps) {
       pendingApprovalToolId.current = null
       pendingApprovalWaveId.current = null
     } else {
-      setChatItems((prev: ChatItem[]) => {
-        const matchingItem = prev.find(
-          (item: ChatItem) => 'type' in item && item.id === itemId
-            && (item.type === 'plan_wave' || item.type === 'tool_execution'),
-        )
-        if (matchingItem && 'type' in matchingItem) {
-          if (matchingItem.type === 'plan_wave') {
-            pendingApprovalWaveId.current = itemId
-            pendingApprovalToolId.current = null
-          } else {
-            pendingApprovalToolId.current = itemId
-            pendingApprovalWaveId.current = null
-          }
+      setChatItems((prev: ChatItem[]) => prev.map((item: ChatItem) => {
+        if (!('type' in item) || item.id !== itemId) return item
+        if (item.type === 'plan_wave') {
+          pendingApprovalWaveId.current = itemId
+          pendingApprovalToolId.current = null
+          return { ...item, approving: true }
         }
-        return prev
-      })
+        if (item.type === 'tool_execution') {
+          pendingApprovalToolId.current = itemId
+          pendingApprovalWaveId.current = null
+          return { ...item, approving: true }
+        }
+        return item
+      }))
     }
 
     try {
@@ -594,7 +614,7 @@ export function useSendHandlers(deps: SendHandlersDeps) {
     } finally {
       setTimeout(() => { isProcessingToolConfirmation.current = false }, 1000)
     }
-  }, [chatItems, sendToolConfirmation, sendFireteamMemberConfirmation,
+  }, [chatItems, sendToolConfirmation, sendFireteamMemberConfirmation, toolConfirmationRequest, answerUndo,
       setAwaitingToolConfirmation, setToolConfirmationRequest, setIsLoading, setChatItems])
 
   const handleAnswer = useCallback(() => {
@@ -619,6 +639,7 @@ export function useSendHandlers(deps: SendHandlersDeps) {
       content: `Answer: ${answer}`,
       timestamp: new Date(),
     }
+    answerUndo.current.question = { request: questionRequest, messageId: answerMessage.id, answerText, selectedOptions }
     setChatItems(prev => [...prev, answerMessage])
 
     try {
@@ -632,7 +653,7 @@ export function useSendHandlers(deps: SendHandlersDeps) {
     } finally {
       setTimeout(() => { isProcessingQuestion.current = false }, 1000)
     }
-  }, [questionRequest, answerText, selectedOptions, sendAnswer, awaitingQuestion,
+  }, [questionRequest, answerText, selectedOptions, sendAnswer, awaitingQuestion, answerUndo,
       setAwaitingQuestion, setQuestionRequest, setIsLoading, setChatItems, setAnswerText, setSelectedOptions])
 
   const handleStop = useCallback(() => {

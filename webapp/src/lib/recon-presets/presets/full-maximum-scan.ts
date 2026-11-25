@@ -226,6 +226,8 @@ Pentesters running a final comprehensive sweep on a target they have full author
     jsReconConcurrency: 15,
     jsReconValidateKeys: true,
     jsReconValidationTimeout: 10,
+    jsReconTrufflehogEnabled: true,
+    jsReconTrufflehogResults: ['verified', 'unknown', 'unverified'],
     jsReconExtractEndpoints: true,
     jsReconRegexPatterns: true,
     jsReconSourceMaps: true,
@@ -237,7 +239,6 @@ Pentesters running a final comprehensive sweep on a target they have full author
     jsReconIncludeFrameworkJs: true,
     jsReconIncludeArchivedJs: true,
     jsReconMinConfidence: 'low',
-    jsReconStandaloneCrawlDepth: 5,
 
     // --- ffuf: recursion, high threads ---
     ffufEnabled: true,

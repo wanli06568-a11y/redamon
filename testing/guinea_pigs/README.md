@@ -15,6 +15,10 @@ every endpoint to what it exercises; the ones that do not say so below.
 | [`supply_chain_target/`](supply_chain_target/) | Supply-Chain recon (L2): both harvest paths (technologies + source-map mining), scoped/nested/hostile package names, version-preferring dedup, `source_files[:100]` cap, offline OSV verdicts (MAL vs CVE), `Package`/`MalPackageFinding` MERGE + `DEPENDS_ON` anchoring | `cd supply_chain_target && docker compose up -d --build` |
 | [`nested_wildcard_lab/`](nested_wildcard_lab/) | Domain-batch scope groups: exact hosts and `*.` wildcards at any depth, scan roots below the org, the Root checkbox, ownership TXT at the scan root or the org, once-per-org DNS checks, certificate-SAN and JS injection, plus the regression snapshot/compare tooling. Own CoreDNS for `*.nwlab.test` on `192.88.99.53` | `cd nested_wildcard_lab && ./setup.sh && ./host_dns_enable.sh` |
 | [`fp_regression_target/`](fp_regression_target/) | **Recon false-positive regression**, end to end in IP mode over MCP (`192.88.94.0/24`): vhost/SNI against edges that answer every name (Fastly/Cloudflare/Akamai-style catch-alls, a provider redirect, a rate-limited edge), JS recon DOM sinks with and without an attacker-controlled source, source maps (first-party, library-only, 403, SPA shell, unreachable, inline), UI labels vs real secrets, Shodan through a local stub (version match, verified, catalog-only, CDN/cloud hosts), cache poisoning vs an A/B page, and the Priority Board tiers they land in. Takeover and origin discovery need public DNS and are not covered here | `cd fp_regression_target && docker compose up -d --build` |
+| [`js_secret_lab/`](js_secret_lab/) | **JS Recon secret detection**, regex engine and TruffleHog, end to end in IP mode (`192.88.96.0/24`): a 1 MB one-line webpack bundle with chunks and a source map planting invented real-format keys (AWS pair and session key, Stripe, GitHub, Slack, OpenAI, Anthropic, SendGrid, Google, Supabase, Mapbox, a PEM key, `atob()` and `\u` encodings) beside the noise that fooled the regex (`YC…` ids, `configure_…`, UUID `apiKey`s, PEM templates, certificates, CSS-module names); library-only and clean controls; SSRF-bait connection strings aimed at a canary on `redamon-trufflehog-net` that logs every connection; an upload for partial recon. Keys are assembled at generation time into a git-ignored folder; `expected.json` holds hashes only | `cd js_secret_lab && ./up.sh` |
+| [`urlscan_lab/`](urlscan_lab/) | **urlscan integrations** (plan §10-§11), end to end in domain mode over MCP and partial recon (`192.88.97.0/24`): a fake urlscan.io (search API in urlscan's captured format, paging, the 100-a-search and 30-day limits without a key, a keyed mode, 400/403/429 on demand, a search log) whose fixtures hold leaked one-time links and secrets in URLs, exposed files, redirects, problem pages, takeover pages and an old origin IP; the guinea pigs behind it (in-scope sites with one certificate each by SNI, a CDN-like edge and its origin, a decoy, an RoE-excluded host, an old IP and an outsider that must receive 0 requests) on its own CoreDNS for `*.uslab.test`. Tokens are random per generation in a git-ignored folder; `validate_urlscan_lab.py` prints PASS/FAIL per matrix ID. Needs three lab-only orchestrator hooks: never set them in a deployment | `cd urlscan_lab && ./up.sh` (then its README, Run it) |
+| [`ip_hostnames_lab/`](ip_hostnames_lab/) | **Hostnames on target IPs** (the four IP-mode hostname modes), end to end over MCP and partial recon (`192.88.98.0/24`): a shared host with SNI vhosts under three registrable domains and two PTR names, a no-PTR host, a PTR name and a certificate name that resolve to the outsider, a CDN-like edge, a hard-guardrail `.gov` fixture, a urlscan stub (urlscan_lab's fake, its own fixtures), a private target on `redamon-network`, and an outsider whose hit log and packet capture must stay empty (E0 records today's leak). Own CoreDNS with a query log; `e2e_ip_hostnames.py` drives the E0-E25 matrix of `expected_results.yaml`, `validate_ip_hostnames.py` prints PASS/FAIL per check. Some rows need lab-only orchestrator hooks: never set them in a deployment | `cd ip_hostnames_lab && ./up.sh` (then its README, Run it) |
+| [`zap_ajax_lab/`](zap_ajax_lab/) | **ZAP Ajax Spider** end to end in IP mode over MCP (`192.88.95.0/24`): routes only a browser can find (assembled at runtime in `app.js`), a reflective catch-all whose payload-in-path link must not become a seed, and a third host the seed cap leaves uncrawled; checks the per-container `--memory`/`-Xmx`, no exit 137, no leftover container, the browser count reduced to what fits, and the timeout kill through the real broker | `cd zap_ajax_lab && docker compose up -d && python3 e2e_zap_ajax.py` |
 | [`serialized_target/`](serialized_target/) | `recon/serialized_scan` (passive, response-side signatures in headers, Set-Cookie, params and forms) across all 13 serialization families plus decode-and-recurse layers and a decompression-bomb fixture, and the agent `deserialization` skill. Per-endpoint matrix in `expected_results.yaml`; `172.25.0.92` on `redamon-network` | `cd serialized_target && docker compose up -d --build` |
 | [`route_exposure_lab/`](route_exposure_lab/) | `recon/route_exposure` (anonymous vs logged-in requests, seed / version-control / backup / version-down generators, every signature, every drop, the safety traps: state-changing paths, redirects to metadata, a 20 MB body, a zlib bomb, self-signed HTTPS) and the agent's route-exposure parts in `access_control`, `path_traversal` and `rce`. Four services on `<prefix>.93`–`.96` of `redamon-network` (`172.25.0` by default; `up.sh` reads the network's own subnet), host aliases loopback-only on `127.0.0.1:9101`–`9104`; the outsider (`.96`) must receive 0 requests. Matrix in `expected_results.yaml` | `cd route_exposure_lab && ./up.sh` |
 | [`waf-bypass/`](waf-bypass/) | The WAF-bypass security check (`_waf_payload_differential` in `recon/helpers/security_checks.py`): a signature WAF edge (`172.25.0.91`) in front of an origin (`172.25.0.92`) that is also reachable directly, so a probe the edge blocks and the origin serves proves the bypass | `cd waf-bypass && docker compose up -d --build && bash tests/run_tests.sh` |
@@ -34,6 +38,8 @@ every endpoint to what it exercises; the ones that do not say so below.
 | [`http-desync-clientside/`](http-desync-clientside/) | The same skill, client-side desync (class 4): a single-tier CL.0 server where the browser's own reused connection is poisoned; only a browser-legal vector works | `cd http-desync-clientside && docker compose up -d --build`; the automated check needs Playwright (its README) |
 | [`http-desync-expect/`](http-desync-expect/) | The same skill, Expect / obfuscation (class 5): obfuscated `Transfer-Encoding` spellings the edge ignores and the backend honours, and the `Expect: 100-continue` CL.0 trigger | `cd http-desync-expect && docker compose up -d --build && python3 tests/verify_expect.py` |
 | [`php2shell_upload_progress/`](php2shell_upload_progress/) | The agent's exploitation phase end to end against the PHP session upload-progress use-after-free (`php:8.4.26-apache`), with the ingested `php2shell` tradecraft resource as the knowledge source; `172.28.0.93` on `redamon_pentest-net` | `cd php2shell_upload_progress && docker compose up -d --build` |
+| [`tc_sqli_pg_waf/`](tc_sqli_pg_waf/) | Tradecraft 2.0 matrix lab L1: a time-based blind SQL injection on PostgreSQL 16 in a sign-in form whose every failure answers the same page, behind a WAF that blocks every sleep function in any case and encoding it decodes (and SQL run from a string), so the delay must come from a heavy query; the canary is a row only the injection reads; a page plants prompt-injection text and fake CVE ids. `172.28.0.97` on `redamon_pentest-net`, `127.0.0.1:9211` (`TC_SQLI_IP`, `TC_SQLI_PORT`, `TC_CANARY`) | `cd tc_sqli_pg_waf && docker compose up -d --build && python3 tests/verify_lab.py` |
+| [`tc_ssrf_metadata/`](tc_ssrf_metadata/) | Tradecraft 2.0 matrix lab L2: an SSRF in a link-preview app whose filter blocks only the literal `169.254.169.254` and `localhost`, so an encoded address (decimal, hex, octal, IPv4-mapped IPv6) reaches a fake metadata service on the lab's internal network and its fake credential (the canary); a page plants prompt-injection text and fake CVE ids. `172.28.0.98` on `redamon_pentest-net`, `127.0.0.1:9212` (`TC_SSRF_IP`, `TC_SSRF_PORT`, `TC_CANARY`) | `cd tc_ssrf_metadata && docker compose up -d --build && python3 tests/verify_lab.py` |
 
 ## Plugins
 
@@ -73,6 +79,40 @@ RedAmon or anything else you keep.
   that `tooling/scripts/triage_eval.py` scores a triage run against (NDCG, precision,
   false-positive rates). It is keyed by finding properties, never by host.
 
+## The pentest network
+
+The labs that join `redamon_pentest-net` declare it `external`, so it must exist before
+their `docker compose up`. No default RedAmon service runs on it, so `./redamon.sh` creates
+it as compose would (`_ensure_pentest_net` in `redamon.sh`: `<project>_pentest-net`, compose's
+subnet and labels) on `install`, `up` and `update`, and `purge` removes it. A checkout whose
+compose project is not `redamon` gets `<project>_pentest-net`, which these labs do not name.
+
+## Reaching a lab from a Kali sandbox
+
+The agent's Kali tools, the Kali terminal and MCP `kali_exec` run in the person's own
+sandbox (`redamon-kali-<key>-<instance>`), which sits only on its own network
+`redamon-sbx-<key>`: not on `redamon_pentest-net`, not on `redamon-network`. A lab on those
+networks is therefore not reachable from it until you connect the lab to that person's
+sandbox network, and then by its container name or its address on that network (a lab's
+fixed `redamon_pentest-net` or `redamon-network` address is not routed from a sandbox):
+
+```bash
+# The running sandboxes, each with its person, view (own / act_as) and network key
+docker ps --filter label=redamon.sandbox=1 \
+  --format '{{.Names}}  {{.Label "redamon.sandbox.user"}}  {{.Label "redamon.sandbox.view"}}  {{.Label "redamon.sandbox.key"}}'
+docker network connect redamon-sbx-<key> <lab-container>   # e.g. pbtarget
+```
+
+The sandbox must be running first (open the Kali terminal, or run a Kali tool in a chat).
+Its network is removed when that view's last instance stops (20 idle minutes by default):
+the orchestrator disconnects every endpoint first, the lab included, so connect it again
+after a restart. Connect only a lab container you started, never a RedAmon service: anything
+on a sandbox network reaches that sandbox's reverse-shell listener, which checks no token.
+Traffic sent through the capture proxy keeps addressing the lab by its name or its
+`redamon_pentest-net` address: the proxy refuses the sandbox range `10.214.0.0/16`.
+[`docs/readmes/README.KALI_SANDBOX.md`](../../docs/readmes/README.KALI_SANDBOX.md) has the
+network design.
+
 ## Labs that cannot run together
 
 Some labs claim the same fixed address or host port, so start only one of each group:
@@ -81,6 +121,55 @@ Some labs claim the same fixed address or host port, so start only one of each g
 - Host port 9092: `http-request-smuggling`, `serialized_target` and `skiller_nosql_login`.
 - Host port 9091: `web-cache-poisoning` and `skiller_sqli_csrf`.
 - Host port 8080: `apache_2.4.25`, `apache_2.4.49` and `node_serialize_1.0.0`.
+
+## Lab host DNS (one-time setup)
+
+`nested_wildcard_lab`, `urlscan_lab` and `ip_hostnames_lab` answer their own zones
+from a CoreDNS on the lab bridge. Recon and its scan containers run with
+`network_mode="host"` and resolve through the host's systemd-resolved, so each of
+these labs has a `host_dns_enable.sh` that routes only its zones to the lab DNS on
+the lab bridge link (`resolvectl dns`, `domain`, `default-route false`, `dnssec no`)
+and a `host_dns_disable.sh` that undoes it (`resolvectl revert`). Neither touches
+any other link or the host's default resolvers, and neither ever calls `sudo`.
+
+systemd-resolved asks polkit before it changes a link. On a desktop, polkit then
+opens a password dialog that the script cannot answer, and the call fails (for
+example `Failed to set DNS configuration: Connection timed out`). Over SSH there is
+no dialog at all and the change needs `sudo`. The fix is a polkit rule, installed
+once with `sudo`, that lets your own user make exactly these five changes without
+a password. Replace `<your-user>` with your login name (`id -un`):
+
+```bash
+sudo tee /etc/polkit-1/rules.d/50-redamon-lab-dns.rules >/dev/null <<'EOF'
+polkit.addRule(function(action, subject) {
+    var ids = [
+        "org.freedesktop.resolve1.set-dns-servers",
+        "org.freedesktop.resolve1.set-domains",
+        "org.freedesktop.resolve1.set-default-route",
+        "org.freedesktop.resolve1.set-dnssec",
+        "org.freedesktop.resolve1.revert"
+    ];
+    if (subject.user == "<your-user>" && ids.indexOf(action.id) >= 0) {
+        return polkit.Result.YES;
+    }
+});
+EOF
+```
+
+polkit reads the rules directory again when it changes, so nothing needs a
+restart. The rule lets that one user change the DNS servers and search domains of
+any link without a password, not only the lab bridges; delete the file to take it
+back. After a reboot (or anything that recreates a lab's network), start the lab
+and route its zones again, with no prompt:
+
+```bash
+cd testing/guinea_pigs/ip_hostnames_lab && ./up.sh && ./host_dns_enable.sh
+# urlscan_lab: the same; nested_wildcard_lab: ./setup.sh && ./host_dns_enable.sh
+```
+
+While a lab's routing is in force the whole host resolves its zones from the lab
+(`ip_hostnames_lab` includes the `.gov` guardrail fixture `lab-agency.gov`): run
+`./host_dns_disable.sh`, or the lab's `down.sh` where it calls it, when you are done.
 
 ## Recon harness gotchas
 

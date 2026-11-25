@@ -6,6 +6,7 @@
  * of server-only imports. The ids are the keys of `UserSettings.featureModels`:
  * renaming one orphans every model saved under the old key.
  */
+import { isLoopModel } from '@/lib/agentInTheLoop'
 
 export type FeatureId =
   | 'roe_parse'
@@ -13,10 +14,11 @@ export type FeatureId =
   | 'triage'
   | 'codefix'
   | 'command_whisperer'
-  | 'tradecraft_section_picker'
+  | 'tradecraft_librarian'
   | 'report_narratives'
   | 'multi_mute'
   | 'skill_metadata'
+  | 'navigator'
 
 /**
  * A plugin's own entry in Models by feature: `plugin:<pluginId>` (README.PLUGINS.md §7.3,
@@ -109,11 +111,20 @@ export const LLM_FEATURES: readonly LlmFeature[] = [
     excludeModelPrefixes: [],
   },
   {
-    id: 'tradecraft_section_picker',
-    label: 'Tradecraft section picker',
-    description: 'Picks which page of a Tradecraft resource the agent reads.',
-    hint: 'The smallest model is enough: it answers with one number. Not set: pages are picked by text match.',
-    alsoEditedIn: ['Tradecraft resource form'],
+    id: 'navigator',
+    label: 'AI Navigator',
+    description: 'Answers questions about RedAmon and your projects in the AI Navigator chat.',
+    hint: 'Needs a model that can call tools. A mid-size model is enough.',
+    alsoEditedIn: ['AI Navigator (asked on your first message)'],
+    excludeModelPrefixes: [],
+  },
+  {
+    // Q10: no fallback to the chat or an ingestion model; required while the librarian is in use.
+    id: 'tradecraft_librarian',
+    label: 'Tradecraft librarian',
+    description: 'Finds and checks library pages for vague needs while the agent works.',
+    hint: 'A small or mid-size fast model is enough, but it must follow instructions well: it judges which section answers the need and quotes it exactly. It runs while the agent waits, so speed matters more than size.',
+    alsoEditedIn: ['Settings → Tradecraft', 'Configure search'],
     excludeModelPrefixes: [],
   },
   {
@@ -141,6 +152,8 @@ export function getLlmFeature(id: FeatureId): LlmFeature {
 }
 
 export function modelAllowedForFeature(id: FeatureId, modelId: string): boolean {
+  // Agent in the Loop answers only inside a chat run: no feature can run on it.
+  if (isLoopModel(modelId)) return false
   return !getLlmFeature(id).excludeModelPrefixes.some(prefix => modelId.startsWith(prefix))
 }
 
@@ -212,6 +225,13 @@ export function readFeatureModelCode(body: unknown): FeatureModelCode | null {
 
 const PROVIDER_CLASS = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/
 
+/** The kinds of a provider 429 (agentic llm_builder.provider_error_kind): waiting fixes only the first. */
+const PROVIDER_ERROR_KIND_WORDS: Record<string, string> = {
+  rate_limited: 'rate limited, try again in a minute',
+  quota_exhausted: 'no credit or quota left on the provider account',
+  request_too_large: "request over the provider's per-minute limit",
+}
+
 /**
  * "RateLimitError · provider HTTP 429" from the safe provider facts an agent
  * answer carries (`error_class`, `provider_status`; camelCase once a route has
@@ -224,6 +244,12 @@ export function providerFailureDetail(body: unknown): string {
   const parts: string[] = []
   if (facts.errorClass) parts.push(facts.errorClass)
   if (facts.providerStatus) parts.push(`provider HTTP ${facts.providerStatus}`)
+  const kind = body && typeof body === 'object'
+    ? (body as Record<string, unknown>).provider_error_kind ?? (body as Record<string, unknown>).providerErrorKind
+    : undefined
+  if (typeof kind === 'string' && Object.hasOwn(PROVIDER_ERROR_KIND_WORDS, kind)) {
+    parts.push(PROVIDER_ERROR_KIND_WORDS[kind])
+  }
   return parts.join(' · ')
 }
 

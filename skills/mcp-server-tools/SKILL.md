@@ -11,7 +11,7 @@ description: >
 license: MIT
 metadata:
   author: redamon
-  version: "1.0.0"
+  version: "1.2.0"
   scope: [webapp]
   auto_invoke:
     - "Adding, removing or changing a tool on the inbound MCP server"
@@ -67,16 +67,33 @@ the generated reference page, never by this skill.
   lists, so a new tool's verb goes there; an op literal such as `list_muted` or `mute_many`
   in an agent-facing file then reads as an unknown tool. Wrap ops in
   [triageGraph.ts](../../webapp/src/lib/mcp/triageGraph.ts) helpers instead.
-- **Watch the `write` bucket headroom.** [apiReference.test.ts](../../webapp/src/lib/mcp/apiReference.test.ts)
-  calls every tool with ONE token inside one test, against the `write` limit (10/min by
-  default). A new write tool that overflows it must raise that test's limit, not drop a call.
+- **Watch the bucket headroom.** [apiReference.test.ts](../../webapp/src/lib/mcp/apiReference.test.ts)
+  calls every tool with ONE token inside one test. It raises the `write` and `loop` limits
+  (`MCP_RATE_WRITE_PER_MIN`, `MCP_RATE_LOOP_PER_MIN`); a new tool on a tighter bucket
+  (`exec`, `query`, `start`, `compare`) that overflows must raise that test's limit, not drop a call.
+- **A tool behind a deployment switch is withdrawn at registration, and every test that lists
+  tools stubs the switch on.** The files that stub `MCP_KALI_EXEC_ENABLED` also stub
+  `AGENT_IN_THE_LOOP_ENABLED`; a new switch joins both lists, or its tools vanish from
+  `tools/list`, the counts and the generated reference.
 - **A required ARRAY argument needs an `EXAMPLE_EXTRA_ARGS` entry.** `placeholderFor` has no
   array branch, so the generated example would name no item (`mute_findings`' `findingIds`).
 - **A new scope gates writes; reads go under an existing read scope.** Every `ScopeAccess` in
   [scopeCopy.ts](../../webapp/src/lib/mcp/scopeCopy.ts) is `read` or `write` except `kali:exec`,
   the one `read-write` scope. A tool that only reads what a write needs (`get_finding_evidence`
   for `submit_finding_review`) belongs under the read scope, so a read-only token can see
-  what an agent would act on.
+  what an agent would act on. A new scope also needs a registry permission whose `mcpScopes`
+  names it ([permissions.ts](../../webapp/src/lib/authz/permissions.ts)): every call keeps only
+  the scopes the token's owner may use now (`usableScopes`,
+  [scopePermissions.ts](../../webapp/src/lib/mcp/scopePermissions.ts)), and an unmapped scope is
+  never usable with the permissions switch on.
+- **ALWAYS reach a project through `assertMcpProjectAccess(ctx.token, projectId, level)`**
+  ([mcpAuth.ts](../../webapp/src/lib/mcpAuth.ts)). Pass the whole token (a bare user id never
+  reaches a shared project) and the level of the permission behind the tool, as the app's route
+  asks it; the default `'O'` keeps the tool the owner's. The returned `userId` is the project's
+  owner: the tenant of every graph, finding, mute and triage call, never `ctx.token.userId`
+  ([sharedTenant.test.ts](../../webapp/src/lib/mcp/sharedTenant.test.ts)). To tell the owner from a
+  collaborator read `mcpProjectAccess()`'s `access.level`; an id comparison fails
+  `authzStaticGuard.test.ts` (`b54b78fe`). The rest is the `rbac-authz` skill.
 - **Order the body's checks: `requireScope` first, then no `McpToolError` before the first
   backend read.** The apiReference test proves declared scopes by calling each example and
   expecting the mocked database failure; a refusal on the example's placeholder arguments
@@ -119,4 +136,4 @@ git commit -m "docs: regenerate MCP API reference"
 
 - [MCP-Server.md](../../redamon.wiki/MCP-Server.md), section "Regenerating the API reference" - what the page is built from, and the stale-page test
 - [README.MCP.SERVER.md](../../docs/readmes/README.MCP.SERVER.md) - security model, settings allowlist, deploy wiring; §3.1-3.2 cover Agent Profiles (never an authorization input) and how the onboarding pack is generated
-- Related skills: `agentic-tool-integration`, `project-settings-cascade`, `redamon-testing`
+- Related skills: `agentic-tool-integration`, `project-settings-cascade`, `rbac-authz`, `redamon-testing`

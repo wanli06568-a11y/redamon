@@ -23,6 +23,7 @@
 import { settableFieldCount } from '@/lib/reconSettings/filter'
 import {
   loadRegistry,
+  rescopableFields,
   settableFields,
   type RegistryField,
 } from '@/lib/reconSettings/registry'
@@ -105,6 +106,24 @@ export function settingGroups(): SettingGroup[] {
   return cachedGroups
 }
 
+/** A rescopable target list, as describe_recon_settings documents it. */
+export interface ScopeFieldDoc extends SettingDoc {
+  group: string
+  /** The Prisma default a new project gets; the shape, not a project's value. */
+  default: unknown
+  changedBy: 'update_project_scope'
+}
+
+/** The create_only fields update_project_scope may change, with their bounds. */
+export function scopeFieldDocs(): ScopeFieldDoc[] {
+  return rescopableFields().map(f => ({
+    ...toDoc(f.key, f),
+    group: groupName(f.tool),
+    default: f.default,
+    changedBy: 'update_project_scope' as const,
+  }))
+}
+
 /** Test seam: the grouping is cached because the registry is constant per build. */
 export function __resetCatalogCache(): void {
   cachedGroups = null
@@ -144,7 +163,7 @@ const NOTES = [
     'roeForbiddenTools, roeForbiddenCategories, the allow flags and roeMaxSeverityPhase - ARE ' +
     'listed and ARE settable here, in either direction. What keeps them honest is not a ' +
     'write-time direction rule but that every one of them is enforced at scan start whatever ' +
-    'the setting says: a ceiling still rewrites all 17 rate fields, an excluded host is still ' +
+    'the setting says: a ceiling still caps every rate field it governs, an excluded host is still ' +
     'dropped in three places. Read preflight_scope_check to see the resolved configuration.',
   'The engagement RECORD - the client name, the contacts, the dates, the document - is not ' +
     'here and is not writable by any tool on this surface. It is the contract, a person ' +
@@ -160,16 +179,26 @@ const NOTES = [
     'leads for the agent (needs_agent_confirmation true, severity info, hidden from reports until ' +
     'confirmed) and findings a signature proves (real severity). It runs whenever active scanning ' +
     'runs, with no scanModules phase of its own, and sends GET and HEAD only.',
+  'urlscanEnabled reads public urlscan.io history only; RedAmon never submits a urlscan scan. ' +
+    'Its findings (Vulnerability source urlscan_leak: leaked one-time links, sensitive files, ' +
+    'open redirects, problem and takeover pages; Secret source urlscan) are "seen on urlscan", ' +
+    'never confirmed by RedAmon, never agent leads, and at most high. An Endpoint with ' +
+    'quarantined true (a leaked link, a secret in its URL) is never a request target and has no ' +
+    'full_url. Without a urlscan key: the last 30 days only, 100 visits per search, at most 1,000 ' +
+    'read. urlscanMaxSearches caps the searches per scan for every caller; Origin Discovery\'s ' +
+    'urlscan source adds at most 3, and is skipped whenever urlscanEnabled is false.',
   'AI hooks have THREE levels: aiInPipeline, then the per-hook AI flag, then the *UseJev engine. ' +
     'At scan start aiInPipeline forces every per-hook AI flag to its own value; it does not touch ' +
     'the engine fields. A *UseJev flag only switches which engine answers (false = the LLM in ' +
     'aiPipelineModel, true = TypeSafe Jev), and switching one ON is refused unless the project ' +
-    'owner has a Jev token. preflight_scope_check reports each hook\'s effective engine.',
+    'selects a Jev provider (jevProviderId) on its owner\'s account. preflight_scope_check reports ' +
+    'each hook\'s effective engine.',
   'Jev-only hooks have TWO levels: aiInPipeline, then the hook\'s own *Jev* flag (ffufJevBasePaths, ' +
     'httpxJevPageType, resourceEnumJevToolHealth, hakrawlerJevSeedOrder, serializedScanJevRank, ' +
     'routeExposureJevRank, routeExposureJevWallCheck, routeExposureJevAssess). ' +
     'They have no LLM engine, aiInPipeline does not set or reset them, and switching one ON is ' +
-    'refused unless the project owner has a Jev token. Page types, base paths and seed order take ' +
+    'refused unless the project selects a Jev provider (jevProviderId) on its owner\'s account. ' +
+    'Page types, base paths and seed order take ' +
     'effect from Jev\'s answers (page-type labels land on the Endpoint, FFuf fuzzes Jev\'s ' +
     'directories, Hakrawler crawls Jev\'s host order, and each serialized-object candidate gets ' +
     'Jev\'s deser_jev_format and deser_jev_exploitability, the order the deserialization skill ' +
@@ -199,8 +228,10 @@ export async function describeReconSettings(ctx: McpContext, args: { group?: str
   const groups = wanted
     ? all.filter(g => g.group.toLowerCase().includes(wanted))
     : all
+  const scopeFields = scopeFieldDocs()
+    .filter(s => !wanted || s.group.toLowerCase().includes(wanted) || s.key.toLowerCase().includes(wanted))
 
-  if (wanted && groups.length === 0) {
+  if (wanted && groups.length === 0 && scopeFields.length === 0) {
     throw new McpToolError(
       `No settings group matches '${args.group}'. Call this tool with no arguments to see the ` +
       `group names.`,
@@ -212,10 +243,15 @@ export async function describeReconSettings(ctx: McpContext, args: { group?: str
     phases: SCAN_MODULE_VALUES.map(module => ({ module, what: PHASE_NOTES[module] ?? '' })),
     enums: { scanModules: SCAN_MODULE_VALUES, severity: SEVERITY_VALUES },
     groups,
+    // Not settable here: the target lists update_project_scope changes, an IP
+    // project's hostname policy and its caps among them. Listed with their
+    // bounds so a rescope can be composed without a refusal.
+    scopeFields,
     settableFieldCount: settableFieldCount(),
     dispositions: {
       settable: 'write any time through update_recon_settings',
-      create_only: 'the engagement scope: set once by create_project, immutable after',
+      create_only: 'the engagement scope: set once by create_project, immutable after, except ' +
+        'the target lists in scopeFields, which update_project_scope changes',
       never: 'not a pipeline parameter; refused with its class',
     },
     notes: NOTES,

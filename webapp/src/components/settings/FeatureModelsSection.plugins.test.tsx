@@ -37,6 +37,8 @@ beforeEach(() => {
   fetchMock.mockReset().mockImplementation(async (url: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET'
     if (url === '/api/models') return json(200, MODELS)
+    // Tradecraft 2.0 on: every core feature has its tile (the librarian's shows only then, T7.1).
+    if (url === '/api/users/user-1/tradecraft-settings') return json(200, { v2Enabled: true })
     if (url === '/api/plugins/llm-features') return json(pluginFeatures.status, pluginFeatures.body)
     if (url === '/api/users/user-1/settings' && method === 'GET') return json(200, { featureModels: { ...saved } })
     if (url === '/api/users/user-1/settings' && method === 'PUT') {
@@ -121,6 +123,15 @@ describe('plugin tiles', () => {
     fireEvent.click(within(notice).getByRole('button', { name: /Retry/ }))
     await pluginTile()
     await waitFor(() => expect(screen.queryByText(/Plugin items could not be loaded/)).toBeNull())
+  })
+
+  test('refused for plugins:use: no plugin tile and no notice, the core tiles as before (step 3.9)', async () => {
+    pluginFeatures = { status: 403, body: { error: 'You do not hold the permission this action needs (plugins:use).', code: 'forbidden', permission: 'plugins:use' } }
+    renderSection()
+    await screen.findByText(LLM_FEATURES[0].label)
+    await waitFor(() => expect(fetchMock.mock.calls.some(([u]) => u === '/api/plugins/llm-features')).toBe(true))
+    expect(screen.queryByText(/Plugin items could not be loaded/)).toBeNull()
+    expect(document.querySelector('[data-feature="plugin:skiller"]')).toBeNull()
   })
 
   test('a list that is not a list shows no notice: nothing failed', async () => {

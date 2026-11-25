@@ -8,7 +8,7 @@ import styles from '../ProjectForm.module.css'
 import { NodeInfoTooltip } from '../NodeInfoTooltip'
 import { TimeEstimate } from '../TimeEstimate'
 import { FileImportButton } from '../FileImportButton'
-import { RegistryFields } from '../RegistryFields'
+import { numericDefault } from '../formDefaults'
 
 type FormData = Omit<Project, 'id' | 'userId' | 'createdAt' | 'updatedAt' | 'user'>
 
@@ -120,6 +120,21 @@ export function ZapAjaxSpiderSection({ data, updateField, onRun }: ZapAjaxSpider
 
               <div className={styles.fieldRow}>
                 <div className={styles.fieldGroup}>
+                  <label className={styles.fieldLabel}>Max Seeds</label>
+                  <input
+                    type="number"
+                    className="textInput"
+                    value={data.zapAjaxSpiderMaxSeeds}
+                    onChange={(e) => updateField('zapAjaxSpiderMaxSeeds', parseInt(e.target.value) || 250)}
+                    min={1}
+                    max={100000}
+                  />
+                  <span className={styles.fieldHint}>Most seed URLs crawled per run; each is a full browser crawl, so this bounds the phase&apos;s duration. Over the cap, every host keeps its base URL first</span>
+                </div>
+              </div>
+
+              <div className={styles.fieldRow}>
+                <div className={styles.fieldGroup}>
                   <label className={styles.fieldLabel}>Max Crawl Depth</label>
                   <input
                     type="number"
@@ -162,7 +177,7 @@ export function ZapAjaxSpiderSection({ data, updateField, onRun }: ZapAjaxSpider
                     type="number"
                     className="textInput"
                     value={data.zapAjaxSpiderMaxUrls}
-                    onChange={(e) => updateField('zapAjaxSpiderMaxUrls', parseInt(e.target.value) || 5000)}
+                    onChange={(e) => updateField('zapAjaxSpiderMaxUrls', parseInt(e.target.value) || numericDefault('zapAjaxSpiderMaxUrls'))}
                     min={1}
                   />
                   <span className={styles.fieldHint}>Maximum in-scope URLs to ingest into the graph</span>
@@ -294,26 +309,8 @@ export function ZapAjaxSpiderSection({ data, updateField, onRun }: ZapAjaxSpider
                   <span className={styles.fieldHint}>Regexes for logout routes, static assets, and noisy browser paths</span>
                 </div>
               </div>
-
-              <div className={styles.fieldGroup}>
-                <label className={styles.fieldLabel}>Docker Image</label>
-                <input
-                  type="text"
-                  className="textInput"
-                  value={data.zapAjaxSpiderDockerImage}
-                  disabled
-                />
-              </div>
             </>
           )}
-
-          <RegistryFields
-            keys={['zapAjaxSpiderDockerImage']}
-            data={data}
-            updateField={updateField}
-            title="Advanced"
-            description="Settings this tool accepts that have no dedicated control. Bounds, options and descriptions come from the settings registry, so they are the same ones the API enforces."
-          />
         </div>
       )}
     </div>

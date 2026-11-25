@@ -21,7 +21,6 @@ vi.mock('next/navigation', () => ({
   usePathname: () => '/settings',
 }))
 vi.mock('@/providers/ProjectProvider', () => ({ useProject: () => ({ userId: 'user-1' }) }))
-vi.mock('@/providers/AuthProvider', () => ({ useAuth: () => ({ isAdmin: false }) }))
 
 const alertSpies = vi.hoisted(() => ({
   alert: vi.fn(async () => {}),
@@ -109,6 +108,26 @@ describe('U-1: a failed settings load never reaches a save', () => {
     routes[`GET ${BASE}/settings`] = () => { throw new TypeError('Failed to fetch') }
     renderPage()
     expect((await screen.findAllByText(/Couldn't load your saved keys \(network_error\)/)).length).toBeGreaterThan(0)
+  })
+})
+
+describe('the keys tab Save is in its header, never a scroll away', () => {
+  test('there before any edit and disabled; an edit enables it and flags unsaved work; a save clears both', async () => {
+    renderPage()
+    const save = await screen.findByRole('button', { name: 'Save Settings' })
+    // Beside Import Keys, in the sticky header above both sections it saves.
+    expect(save.parentElement).toBe(screen.getByRole('button', { name: /Import Keys/ }).parentElement)
+    expect(save).toBeDisabled()
+    expect(screen.queryByText('Unsaved changes')).toBeNull()
+
+    fireEvent.change(await screen.findByPlaceholderText('e.g. http://your-vps.com:9090'), { target: { value: 'http://vps.example:9090' } })
+    expect(save).toBeEnabled()
+    expect(screen.getByText('Unsaved changes')).toBeInTheDocument()
+
+    fireEvent.click(save)
+    await waitFor(() => expect(puts()).toHaveLength(1))
+    await waitFor(() => expect(save).toBeDisabled())
+    expect(screen.queryByText('Unsaved changes')).toBeNull()
   })
 })
 
@@ -216,10 +235,6 @@ describe('chat skills (U-10, U-30, U-31, U-32)', () => {
 
 describe('Tradecraft (U-13, U-61, U-62)', () => {
   beforeEach(() => { nav.tab = 'tradecraft' })
-  const RES = {
-    id: 'r1', name: 'HackTricks', url: 'https://book.hacktricks.wiki', enabled: true, llmModel: 'm',
-    lastVerifiedAt: '2026-01-01T00:00:00Z', summary: 's', resourceType: 'mkdocs-wiki',
-  }
 
   test('a list that failed says why', async () => {
     routes[`GET ${BASE}/tradecraft-resources`] = { status: 500, body: { error: 'Failed to fetch tradecraft resources', code: 'P1001' } }
@@ -227,27 +242,57 @@ describe('Tradecraft (U-13, U-61, U-62)', () => {
     expect(await screen.findByText(/Couldn't load your tradecraft resources \(P1001 · HTTP 500\)\./)).toBeInTheDocument()
   })
 
-  test('a refresh the agent could not do names the cause and re-reads the row', async () => {
-    routes[`GET ${BASE}/tradecraft-resources`] = { status: 200, body: [RES] }
-    routes[`POST ${BASE}/tradecraft-resources/r1/refresh`] = {
-      status: 502, body: { error: 'The agent could not refresh this resource', code: 'agent_error', upstreamStatus: 503 },
+  // The 1.x tab's refresh and delete error texts moved with the tab's removal (T9.3) to
+  // CMP/ResourceListV2.test.tsx ('a refresh the agent could not start …', 'a refused delete names the code').
+})
+
+describe('HD-24: a new chisel URL with the masked auth asks for it again', () => {
+  test('the refusal is shown with its code and the chisel auth field takes the focus', async () => {
+    routes[`GET ${BASE}/settings`] = {
+      status: 200,
+      body: { chiselServerUrl: 'http://vps.example:9090', chiselAuth: '••••••••pass', rotationConfigs: {} },
+    }
+    routes[`PUT ${BASE}/settings`] = {
+      status: 400,
+      body: {
+        error: 'The chisel server URL changed: type the chisel auth again, or clear it. A stored secret is never sent to a new address unless it is entered again.',
+        code: 'secret_reentry_required', field: 'chiselAuth', fields: ['chiselAuth'], endpoint: 'chiselServerUrl',
+      },
     }
     renderPage()
-    await screen.findByText('HackTricks')
-    const listReads = () => fetchMock.mock.calls.filter(c => c[0] === `${BASE}/tradecraft-resources` && !(c[1] as RequestInit | undefined)?.method).length
-    const before = listReads()
-    fireEvent.click(screen.getByTitle('Re-fetch and rebuild the sitemap + summary'))
-    expect(await screen.findByText(
-      'Refresh failed: The agent could not refresh this resource (agent_error · HTTP 502 · upstream HTTP 503)')).toBeInTheDocument()
-    await waitFor(() => expect(listReads()).toBeGreaterThan(before))
-  })
+    fireEvent.change(await screen.findByPlaceholderText('e.g. http://your-vps.com:9090'), { target: { value: 'http://elsewhere.example:9090' } })
+    fireEvent.click(await screen.findByRole('button', { name: 'Save Settings' }))
 
-  test('a refused delete names the code', async () => {
-    routes[`GET ${BASE}/tradecraft-resources`] = { status: 200, body: [RES] }
-    routes[`DELETE ${BASE}/tradecraft-resources/r1`] = { status: 500, body: { error: 'Failed to delete tradecraft resource', code: 'P2024' } }
+    expect(await screen.findByText(/type the chisel auth again, or clear it\..*\(secret_reentry_required · HTTP 400\)/)).toBeInTheDocument()
+    await waitFor(() => expect(screen.getByPlaceholderText('Enter chisel auth')).toHaveFocus())
+  })
+})
+
+describe('ID-25: re-pointing the chisel server asks for the password (review of 1.6)', () => {
+  test('the refused save opens the password dialog; the password goes with the same save', async () => {
+    routes[`GET ${BASE}/settings`] = {
+      status: 200,
+      body: { chiselServerUrl: 'http://vps.example:9090', chiselAuth: '••••••••pass', rotationConfigs: {} },
+    }
+    let n = 0
+    routes[`PUT ${BASE}/settings`] = () => (n++ === 0
+      ? { status: 403, body: { error: 'Enter your password to confirm this action.', code: 'step_up_required' } }
+      : { status: 200, body: { chiselServerUrl: 'http://elsewhere.example:9090', chiselAuth: '••••••••ped!', rotationConfigs: {} } })
     renderPage()
-    const row = (await screen.findByText('HackTricks')).closest('div')!.parentElement!
-    fireEvent.click(within(row.parentElement ?? row).getByTitle('Delete'))
-    expect(await screen.findByText('Delete failed: Failed to delete tradecraft resource (P2024 · HTTP 500)')).toBeInTheDocument()
+    fireEvent.change(await screen.findByPlaceholderText('e.g. http://your-vps.com:9090'), { target: { value: 'http://elsewhere.example:9090' } })
+    fireEvent.change(screen.getByPlaceholderText('Enter chisel auth'), { target: { value: 'user:typed!' } })
+    fireEvent.click(await screen.findByRole('button', { name: 'Save Settings' }))
+
+    const dialog = await screen.findByRole('dialog')
+    expect(dialog).toHaveTextContent('new address')
+    fireEvent.change(within(dialog).getByLabelText('Your password'), { target: { value: 'my-password' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }))
+
+    expect(await screen.findByText('Settings saved')).toBeInTheDocument()
+    const bodies = puts().map(c => JSON.parse(String((c[1] as RequestInit).body)))
+    expect(bodies).toHaveLength(2)
+    expect(bodies[0].stepUpPassword).toBeUndefined()
+    expect(bodies[1]).toMatchObject({ chiselServerUrl: 'http://elsewhere.example:9090', chiselAuth: 'user:typed!', stepUpPassword: 'my-password' })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
   })
 })

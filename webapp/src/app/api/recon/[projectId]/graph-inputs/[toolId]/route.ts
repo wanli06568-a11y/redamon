@@ -1,16 +1,22 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { guardProject } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
 import prisma from '@/lib/prisma'
 import { getGraphSession } from '@/app/api/graph/neo4j'
 import {
   discoveryDomains,
   graphHostInScopeCypher,
   graphScopeParams,
+  ipModeScopeParams,
+  ipTargetMatcher,
   partialScopeFields,
   resolveProjectRoots,
   type GraphDomainRow,
 } from '@/lib/partialReconScope'
+import { admittedByCurrentPolicy } from '@/lib/ipHostnamePolicy'
+import { IP_HOSTNAME_SELECT } from '@/lib/scopeGroups'
 import { findLegacyDomains } from '@/lib/legacyGraph'
+import { notQuarantined } from '@/lib/graph/requestTargets'
+import { currentDns } from '@/lib/graph/forwardDns'
 import { internalError, safeErrorCode } from '@/lib/routeErrors'
 
 interface RouteParams {
@@ -48,6 +54,10 @@ function strings(record: Neo4jRecord | undefined, key: string): string[] {
  * itself in scope); `subPath(tail)` binds `s` (plus `tail`'s variables);
  * `hostOk(expr)` tests a lower-cased host expression.
  */
+// A path through RESOLVES_TO counts only current forward DNS: an address a
+// passive source once saw is not a target the tool reads (FORWARD_DNS).
+const dnsTail = (tail: string, joiner: string) => (tail.includes('dnsr:RESOLVES_TO') ? `${joiner}${currentDns('dnsr')}` : '')
+
 interface ScopeCypher {
   domains: string
   subPath: (tail: string) => string
@@ -57,7 +67,7 @@ interface ScopeCypher {
 const BY_GRAPH_SCOPE: ScopeCypher = {
   domains: `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid}) WHERE ${graphHostInScopeCypher('toLower(d.name)')}`,
   subPath: tail => `OPTIONAL MATCH (s:Subdomain {user_id: $uid, project_id: $pid})${tail}
-    WHERE ${graphHostInScopeCypher('toLower(s.name)')}`,
+    WHERE ${graphHostInScopeCypher('toLower(s.name)')}${dnsTail(tail, ' AND ')}`,
   hostOk: host => graphHostInScopeCypher(host),
 }
 
@@ -71,8 +81,20 @@ function notUnderOtherDomain(host: string): string {
 
 const BY_DOMAIN_NAME: ScopeCypher = {
   domains: `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid}) WHERE d.name IN $domains`,
-  subPath: tail => `OPTIONAL MATCH (d)-[:HAS_SUBDOMAIN]->(s:Subdomain)${tail}`,
+  subPath: tail => `OPTIONAL MATCH (d)-[:HAS_SUBDOMAIN]->(s:Subdomain)${tail}${dnsTail(tail, ' WHERE ')}`,
   hostOk: notUnderOtherDomain,
+}
+
+// IP mode: a Subdomain counts when it is a target's label or a name
+// the current hostname policy admits among those a run scanned ($ipSubs), and a
+// URL host when it is a target address or such a name ($ipHosts), as the
+// container decides (helpers._GraphScope, graph_url_scope). Both lists are
+// built in TypeScript (ipModeScopeParams): Cypher cannot test CIDR membership.
+const BY_IP_TARGETS: ScopeCypher = {
+  domains: `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid}) WHERE d.name IN $domains`,
+  subPath: tail => `OPTIONAL MATCH (s:Subdomain {user_id: $uid, project_id: $pid})${tail}
+    WHERE toLower(s.name) IN $ipSubs${dnsTail(tail, ' AND ')}`,
+  hostOk: host => `${host} IN $ipHosts`,
 }
 
 const SUBDOMAIN_COUNT = (q: ScopeCypher) => `${q.domains}
@@ -80,16 +102,16 @@ const SUBDOMAIN_COUNT = (q: ScopeCypher) => `${q.domains}
   RETURN count(DISTINCT s) AS subdomainCount`
 
 const SUBDOMAINS_AND_IPS = (q: ScopeCypher) => `${q.domains}
-  ${q.subPath('-[:RESOLVES_TO]->(i:IP)')}
-  OPTIONAL MATCH (d)-[:RESOLVES_TO]->(di:IP)
+  ${q.subPath('-[dnsr:RESOLVES_TO]->(i:IP)')}
+  OPTIONAL MATCH (d)-[ddns:RESOLVES_TO]->(di:IP) WHERE ${currentDns('ddns')}
   WITH collect(DISTINCT s.name) AS subdomains,
        count(DISTINCT i) + count(DISTINCT di) AS ipCount
   RETURN subdomains, size(subdomains) AS subCount, ipCount`
 
 // Same IP + Port shape as Nmap: tlsx grabs certs on already-open ports.
 const PORTS = (q: ScopeCypher) => `${q.domains}
-  ${q.subPath('-[:RESOLVES_TO]->(i:IP)-[:HAS_PORT]->(p:Port)')}
-  OPTIONAL MATCH (d)-[:RESOLVES_TO]->(di:IP)-[:HAS_PORT]->(dp:Port)
+  ${q.subPath('-[dnsr:RESOLVES_TO]->(i:IP)-[:HAS_PORT]->(p:Port)')}
+  OPTIONAL MATCH (d)-[ddns:RESOLVES_TO]->(di:IP)-[:HAS_PORT]->(dp:Port) WHERE ${currentDns('ddns')}
   WITH collect(DISTINCT s.name) AS subdomains,
        count(DISTINCT i) + count(DISTINCT di) AS ipCount,
        count(DISTINCT p) + count(DISTINCT dp) AS portCount
@@ -109,8 +131,9 @@ const BASEURL_HOST = `toLower(coalesce(b.host, ${hostOfUrl('b.url')}))`
 const SCOPED_BASEURLS = (q: ScopeCypher) => `OPTIONAL MATCH (b:BaseURL {user_id: $uid, project_id: $pid})
   WHERE ${q.hostOk(BASEURL_HOST)}`
 
+// The tools that read Endpoints never request a quarantined one.
 const SCOPED_ENDPOINTS = (q: ScopeCypher) => `OPTIONAL MATCH (e:Endpoint {user_id: $uid, project_id: $pid})
-  WHERE ${q.hostOk(`toLower(${hostOfUrl('e.baseurl')})`)}`
+  WHERE ${q.hostOk(`toLower(${hostOfUrl('e.baseurl')})`)} AND ${notQuarantined('e')}`
 
 const BASEURLS = (q: ScopeCypher) => `${SCOPED_BASEURLS(q)}
   RETURN collect(DISTINCT b.url) AS baseurls`
@@ -212,7 +235,7 @@ const TOOL_QUERIES: Record<string, ToolQuery> = {
     cypher: q => `${SCOPED_BASEURLS(q)}
       WITH collect(DISTINCT b.url) AS baseurls
       OPTIONAL MATCH (b:BaseURL {user_id: $uid, project_id: $pid})-[:HAS_ENDPOINT]->(e:Endpoint)
-      WHERE ${q.hostOk(BASEURL_HOST)}
+      WHERE ${q.hostOk(BASEURL_HOST)} AND ${notQuarantined('e')}
       RETURN baseurls, count(DISTINCT e) AS endpointCount`,
     respond: r => ({
       ...baseurlFields(r),
@@ -223,6 +246,7 @@ const TOOL_QUERIES: Record<string, ToolQuery> = {
   Arjun: {
     cypher: q => `${SCOPED_BASEURLS(q)}
       OPTIONAL MATCH (b)-[:HAS_ENDPOINT]->(e:Endpoint {user_id: $uid, project_id: $pid})
+        WHERE ${notQuarantined('e')}
       WITH collect(DISTINCT b.url) AS baseurls, count(DISTINCT e) AS endpointCount
       RETURN baseurls, endpointCount`,
     respond: r => ({
@@ -247,8 +271,8 @@ const TOOL_QUERIES: Record<string, ToolQuery> = {
   },
   SecurityChecks: {
     cypher: q => `${q.domains}
-      ${q.subPath('-[:RESOLVES_TO]->(i:IP)')}
-      OPTIONAL MATCH (d)-[:RESOLVES_TO]->(di:IP)
+      ${q.subPath('-[dnsr:RESOLVES_TO]->(i:IP)')}
+      OPTIONAL MATCH (d)-[ddns:RESOLVES_TO]->(di:IP) WHERE ${currentDns('ddns')}
       WITH collect(DISTINCT s.name) AS subdomains,
            count(DISTINCT i) + count(DISTINCT di) AS ipCount
       ${SCOPED_BASEURLS(q)}
@@ -265,8 +289,8 @@ const TOOL_QUERIES: Record<string, ToolQuery> = {
       ${q.subPath('')}
       WITH collect(DISTINCT s.name) AS subdomains
       ${q.domains}
-      ${q.subPath('-[:RESOLVES_TO]->(i:IP)-[:HAS_PORT]->(p:Port)')}
-      OPTIONAL MATCH (d)-[:RESOLVES_TO]->(di:IP)-[:HAS_PORT]->(dp:Port)
+      ${q.subPath('-[dnsr:RESOLVES_TO]->(i:IP)-[:HAS_PORT]->(p:Port)')}
+      OPTIONAL MATCH (d)-[ddns:RESOLVES_TO]->(di:IP)-[:HAS_PORT]->(dp:Port) WHERE ${currentDns('ddns')}
       OPTIONAL MATCH (p)-[:RUNS_SERVICE]->(:Service)-[:SERVES_URL]->(bu:BaseURL)
       OPTIONAL MATCH (dp)-[:RUNS_SERVICE]->(:Service)-[:SERVES_URL]->(dbu:BaseURL)
       WITH subdomains,
@@ -313,7 +337,7 @@ const TOOL_QUERIES: Record<string, ToolQuery> = {
   VhostSni: {
     cypher: q => `${q.domains}
       ${q.subPath('')}
-      OPTIONAL MATCH (s)-[:RESOLVES_TO]->(i:IP)
+      OPTIONAL MATCH (s)-[dnsr:RESOLVES_TO]->(i:IP) WHERE ${currentDns('dnsr')}
       OPTIONAL MATCH (i)-[:HAS_PORT]->(p:Port)
       OPTIONAL MATCH (s)-[:HAS_BASE_URL|HAS_BASEURL]->(bu:BaseURL)
       WITH collect(DISTINCT s.name) AS subdomains,
@@ -364,11 +388,51 @@ const TOOL_QUERIES: Record<string, ToolQuery> = {
     cypher: q => `${q.domains}
       ${q.subPath('')}
       RETURN collect(DISTINCT s.name) AS subdomains, count(DISTINCT s) AS subCount,
-             count(DISTINCT CASE WHEN EXISTS { (s)-[:RESOLVES_TO]->(ci:IP) WHERE ci.is_cdn = true }
+             count(DISTINCT CASE WHEN EXISTS { (s)-[cr:RESOLVES_TO]->(ci:IP) WHERE ci.is_cdn = true AND ${currentDns('cr')} }
                OR EXISTS { (s)-[:HAS_BASE_URL|HAS_BASEURL]->(:BaseURL)-[:HAS_ENDPOINT]->(ep:Endpoint)
                            WHERE ep.is_cdn = true OR ep.favicon_hash IS NOT NULL } THEN s END) AS frontedCount`,
     respond: r => ({ ...subdomainFields(r), fronted_count: num(r, 'frontedCount') }),
   },
+}
+
+// IP mode: what ipModeScopeParams is built from. The names a run scanned, with
+// the Domain each hangs off (an org Domain is not stale while the policy admits
+// one of its names); the labels under the synthetic root; every URL host the
+// BaseURL and Endpoint counts test.
+const IP_MODE_SCANNED = `MATCH (s:Subdomain {user_id: $uid, project_id: $pid, source: 'ip_hostname_selection'})
+  WHERE s.ip_hostname_reason = 'scanned'
+  OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})-[:HAS_SUBDOMAIN]->(s)
+  RETURN s.name AS name, collect(DISTINCT d.name) AS orgs`
+
+const IP_MODE_LABELS = `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})-[:HAS_SUBDOMAIN]->(s:Subdomain)
+  WHERE d.name IN $domains
+  RETURN collect(DISTINCT s.name) AS labels`
+
+const IP_MODE_HOSTS = `OPTIONAL MATCH (b:BaseURL {user_id: $uid, project_id: $pid})
+  WITH collect(DISTINCT ${BASEURL_HOST}) AS hosts
+  OPTIONAL MATCH (e:Endpoint {user_id: $uid, project_id: $pid})
+  RETURN hosts, collect(DISTINCT toLower(${hostOfUrl('e.baseurl')})) AS endpointHosts`
+
+type GraphReader = { run: (q: string, p: Record<string, unknown>) => Promise<{ records: Neo4jRecord[] }> }
+
+type IpProjectRow = Parameters<typeof admittedByCurrentPolicy>[1] & { targetIps?: readonly string[] | null }
+
+/** The IP-mode Cypher parameters, and the org Domains of the names the
+ *  project's current policy still scans (design §6.3: the graph's
+ *  `scanned` reason alone is never trusted). */
+async function ipModeScope(session: GraphReader, uid: string, pid: string, roots: string[],
+  project: IpProjectRow): Promise<{ ipSubs: string[]; ipHosts: string[]; orgs: string[] }> {
+  const orgsOf = new Map<string, string[]>()
+  for (const r of (await session.run(IP_MODE_SCANNED, { uid, pid })).records) {
+    const name = r.get('name')
+    if (typeof name === 'string' && name) orgsOf.set(name.toLowerCase(), strings(r, 'orgs'))
+  }
+  const names = admittedByCurrentPolicy([...orgsOf.keys()], project)
+  const labels = strings((await session.run(IP_MODE_LABELS, { uid, pid, domains: roots })).records[0], 'labels')
+  const hosts = (await session.run(IP_MODE_HOSTS, { uid, pid })).records[0]
+  const params = ipModeScopeParams(ipTargetMatcher(project.targetIps ?? []), labels,
+    [...strings(hosts, 'hosts'), ...strings(hosts, 'endpointHosts')], names)
+  return { ...params, orgs: [...new Set(names.flatMap(n => orgsOf.get(n) ?? []))] }
 }
 
 // One read of the project's Domain nodes: which roots exist, which have recon
@@ -386,14 +450,14 @@ const ZERO_COUNTS = {
 export async function GET(request: NextRequest, { params }: RouteParams) {
   try {
     const { projectId, toolId } = await params
-    const __denied = await guardProject(projectId)
-    if (__denied) return __denied
+    const auth = await requirePermission(request, 'recon:read', { projectId })
+    if (auth instanceof NextResponse) return auth
 
     const project = await prisma.project.findUnique({
       where: { id: projectId },
       select: {
         userId: true, targetDomain: true, ipMode: true, subdomainList: true,
-        domainBatchMode: true, domainBatchHosts: true,
+        domainBatchMode: true, domainBatchHosts: true, targetIps: true, ...IP_HOSTNAME_SELECT,
       },
     })
 
@@ -418,14 +482,20 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
           const graph: GraphDomainRow[] = domainRows.records
             .map((r: Neo4jRecord) => ({ name: String(r.get('name') ?? ''), hasData: r.get('hasData') === true }))
             .filter((row: GraphDomainRow) => row.name)
-          const fields = partialScopeFields(scope, graph)
+          const ipScope = scope.mode === 'ip'
+            ? await ipModeScope(session, uid, projectId, scope.roots, project)
+            : null
+          const fields = partialScopeFields(scope, graph, ipScope?.orgs ?? [])
 
-          // Domain projects test hosts against the scope groups; IP mode (and a
-          // row whose groups cannot be derived) matches the Domain by name.
+          // Domain projects test hosts against the scope groups; IP mode
+          // against its targets and current names; a row whose groups cannot
+          // be derived matches the Domain by name.
           const byScope = scope.groups.length > 0
-          const result = await session.run(tool.cypher(byScope ? BY_GRAPH_SCOPE : BY_DOMAIN_NAME), {
+          const scopeCypher = ipScope ? BY_IP_TARGETS : byScope ? BY_GRAPH_SCOPE : BY_DOMAIN_NAME
+          const result = await session.run(tool.cypher(scopeCypher), {
             uid, pid: projectId, domains: fields.domains,
             ...(byScope ? graphScopeParams(scope, fields.domains) : {}),
+            ...(ipScope ? { ipSubs: ipScope.ipSubs, ipHosts: ipScope.ipHosts } : {}),
           })
           // Old-model Domain nodes (§4.11.6): the modal shows a banner and
           // disables Run, as the partial route refuses the start.

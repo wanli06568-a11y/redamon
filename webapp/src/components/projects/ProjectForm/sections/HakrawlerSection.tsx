@@ -7,10 +7,10 @@ import type { Project } from '@prisma/client'
 import styles from '../ProjectForm.module.css'
 import { NodeInfoTooltip } from '../NodeInfoTooltip'
 import { FileImportButton } from '../FileImportButton'
-import { RegistryFields } from '../RegistryFields'
 import { AiToggleLabel } from '../AiToggleLabel'
 import { JevEngineControl } from '../JevEngineControl'
 import { useHasJevProvider } from '@/hooks/useHasJevProvider'
+import { numericDefault } from '../formDefaults'
 
 type FormData = Omit<Project, 'id' | 'userId' | 'createdAt' | 'updatedAt' | 'user'>
 
@@ -124,8 +124,8 @@ export function HakrawlerSection({ data, updateField, onRun }: HakrawlerSectionP
                   <input
                     type="number"
                     className="textInput"
-                    value={data.hakrawlerParallelism ?? 4}
-                    onChange={(e) => updateField('hakrawlerParallelism', parseInt(e.target.value) || 4)}
+                    value={data.hakrawlerParallelism ?? numericDefault('hakrawlerParallelism')}
+                    onChange={(e) => updateField('hakrawlerParallelism', parseInt(e.target.value) || numericDefault('hakrawlerParallelism'))}
                     min={1}
                     max={10}
                   />
@@ -200,26 +200,8 @@ export function HakrawlerSection({ data, updateField, onRun }: HakrawlerSectionP
                   <span className={styles.fieldHint}>One header per line (e.g., Cookie: value). Sent with every request</span>
                 </div>
               </div>
-
-              <div className={styles.fieldGroup}>
-                <label className={styles.fieldLabel}>Docker Image</label>
-                <input
-                  type="text"
-                  className="textInput"
-                  value={data.hakrawlerDockerImage}
-                  disabled
-                />
-              </div>
             </>
           )}
-
-          <RegistryFields
-            keys={['hakrawlerDockerImage']}
-            data={data}
-            updateField={updateField}
-            title="Advanced"
-            description="Settings this tool accepts that have no dedicated control. Bounds, options and descriptions come from the settings registry, so they are the same ones the API enforces."
-          />
         </div>
       )}
     </div>

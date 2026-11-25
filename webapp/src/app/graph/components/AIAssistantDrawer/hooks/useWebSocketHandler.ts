@@ -17,11 +17,18 @@ import {
   type FireteamMemberCompletedPayload,
   type FireteamCompletedPayload,
   type FireteamMemberAwaitingConfirmationPayload,
+  type LoopStatusPayload,
 } from '@/lib/websocket-types'
 import type { ChatItem, Message, FileDownloadItem, Phase, FireteamItem, FireteamMemberPanel } from '../types'
 import type { ThinkingItem, ToolExecutionItem, PlanWaveItem, DeepThinkItem } from '../AgentTimeline'
 import { findToolCardIndex, settleRunningTools } from './toolCardState'
-import { agentErrorText, isPersistFailedNotice, type AgentErrorPayload } from './agentErrorText'
+import { agentErrorText, isPersistFailedNotice, reopensPendingRequest, type AgentErrorPayload } from './agentErrorText'
+import {
+  fireteamUndoKey, refusedAnswer, withFireteamWaveRestored, withItemRestored, withoutItem,
+  type AnswerUndo, type RefusedAnswer,
+} from './answerUndo'
+import { endsRateLimitWait, rateLimitWaitFromPayload, type RateLimitWait } from './rateLimitWait'
+import { stampLoopStatus, type LoopStatusView } from './loopStatus'
 import {
   handleFireteamDeployed,
   handleFireteamMemberStarted,
@@ -67,10 +74,20 @@ interface WebSocketHandlerDeps {
   isProcessingToolConfirmation: React.MutableRefObject<boolean>
   pendingApprovalToolId: React.MutableRefObject<string | null>
   pendingApprovalWaveId: React.MutableRefObject<string | null>
+  answerUndo: React.MutableRefObject<AnswerUndo>
+  // Put back what the person entered for a question whose answer the agent refused.
+  setAnswerText?: (v: string) => void
+  setSelectedOptions?: (v: string[]) => void
   // Fired after events that may have written new nodes to the graph DB
   // (TOOL_COMPLETE, FIRETEAM_TOOL_COMPLETE, TASK_COMPLETE, FIRETEAM_COMPLETED).
   // Debounced internally so concurrent wave tools coalesce into one refetch.
   onGraphMutation?: () => void
+  // Agent in the Loop: the live status of a loop run (never persisted).
+  setLoopStatus?: (status: LoopStatusView | null) => void
+  // A model call waiting for the provider's rate limit (never persisted).
+  setRateLimitWait?: (wait: RateLimitWait | null) => void
+  // The run's Kali sandbox status frame (sandboxStatus.ts; never persisted).
+  onSandboxStatus?: (payload: unknown) => void
 }
 
 export function useWebSocketHandler(deps: WebSocketHandlerDeps) {
@@ -84,8 +101,8 @@ export function useWebSocketHandler(deps: WebSocketHandlerDeps) {
     awaitingApprovalRef, isProcessingApproval,
     awaitingQuestionRef, isProcessingQuestion,
     awaitingToolConfirmationRef, isProcessingToolConfirmation,
-    pendingApprovalToolId, pendingApprovalWaveId,
-    onGraphMutation,
+    pendingApprovalToolId, pendingApprovalWaveId, answerUndo, setAnswerText, setSelectedOptions,
+    onGraphMutation, setLoopStatus, setRateLimitWait, onSandboxStatus,
   } = deps
 
   // Use a ref to avoid recreating the callback when todoList changes
@@ -108,11 +125,92 @@ export function useWebSocketHandler(deps: WebSocketHandlerDeps) {
     if (graphRefetchTimerRef.current) clearTimeout(graphRefetchTimerRef.current)
   }, [])
 
+  /**
+   * The agent refused an answer and keeps waiting (answerUndo.ts): nothing of that kind stays in
+   * flight, the card the answer hid comes back, the optimistic decision line goes, and the chat
+   * says why. A Fireteam answer never paused the run, so its spinner stays as it is.
+   */
+  const restoreRefusedAnswer = useCallback((refused: RefusedAnswer) => {
+    const undo = answerUndo.current
+    let restore = (items: ChatItem[]) => items
+    if (refused.answer === 'approval') {
+      isProcessingApproval.current = false
+      const entry = undo.approval
+      if (entry) {
+        undo.approval = null
+        awaitingApprovalRef.current = true
+        setApprovalRequest(entry.request)
+        setAwaitingApproval(true)
+        restore = (items) => withoutItem(items, entry.messageId)
+      }
+    } else if (refused.answer === 'question') {
+      isProcessingQuestion.current = false
+      const entry = undo.question
+      if (entry) {
+        undo.question = null
+        awaitingQuestionRef.current = true
+        setQuestionRequest(entry.request)
+        setAwaitingQuestion(true)
+        setAnswerText?.(entry.answerText)
+        setSelectedOptions?.(entry.selectedOptions)
+        restore = (items) => withoutItem(items, entry.messageId)
+      }
+    } else if (refused.answer === 'tool_confirmation') {
+      isProcessingToolConfirmation.current = false
+      const entry = undo.toolConfirmation
+      if (entry) {
+        const { request, item, toolId, waveId } = entry
+        undo.toolConfirmation = null
+        awaitingToolConfirmationRef.current = true
+        pendingApprovalToolId.current = toolId
+        pendingApprovalWaveId.current = waveId
+        setToolConfirmationRequest(request)
+        setAwaitingToolConfirmation(true)
+        if (item) restore = (items) => withItemRestored(items, item)
+      }
+    } else if (refused.answer === 'fireteam_member_confirmation') {
+      const key = fireteamUndoKey(refused.waveId, refused.memberId)
+      const entry = undo.fireteam[key]
+      if (entry) {
+        delete undo.fireteam[key]
+        isProcessingToolConfirmation.current = false
+        restore = (items) => withFireteamWaveRestored(items, refused.waveId, refused.memberId, entry)
+      }
+    }
+    const notice: Message = {
+      type: 'message',
+      id: `error-${Date.now()}-${itemIdCounter.current++}`,
+      role: 'assistant',
+      content: 'Your answer was not applied.',
+      error: refused.text,
+      timestamp: new Date(),
+    }
+    setChatItems(prev => [...restore(prev), notice])
+    if (refused.answer !== 'fireteam_member_confirmation') setIsLoading(false)
+  }, [answerUndo, awaitingApprovalRef, isProcessingApproval, setApprovalRequest, setAwaitingApproval,
+      awaitingQuestionRef, isProcessingQuestion, setQuestionRequest, setAwaitingQuestion,
+      setAnswerText, setSelectedOptions,
+      awaitingToolConfirmationRef, isProcessingToolConfirmation, pendingApprovalToolId, pendingApprovalWaveId,
+      setToolConfirmationRequest, setAwaitingToolConfirmation, setChatItems, setIsLoading, itemIdCounter])
+
   const handleWebSocketMessage = useCallback((message: ServerMessage) => {
+    if (endsRateLimitWait(message.type)) setRateLimitWait?.(null)
     // A server message with no case here must be listed, with its reason, in
     // IGNORED_SERVER_MESSAGES (websocket-types.ts).
     switch (message.type) {
       case MessageType.CONNECTED:
+        break
+
+      case MessageType.LOOP_STATUS:
+        setLoopStatus?.(stampLoopStatus(message.payload as LoopStatusPayload, Date.now()))
+        break
+
+      case MessageType.RATE_LIMIT_WAIT:
+        setRateLimitWait?.(rateLimitWaitFromPayload(message.payload, Date.now()))
+        break
+
+      case MessageType.SANDBOX_STATUS:
+        onSandboxStatus?.(message.payload)
         break
 
       case MessageType.THINKING: {
@@ -141,6 +239,7 @@ export function useWebSocketHandler(deps: WebSocketHandlerDeps) {
           productivity_score: message.payload.productivity_score ?? null,
           productivity_tier: (message.payload.productivity_tier as string) ?? null,
           stall: message.payload.stall ?? null,
+          answeredBy: message.payload.answeredBy ?? null,
         }
         setChatItems(prev => [...prev, thinkingItem])
         if (!awaitingToolConfirmationRef.current && !awaitingApprovalRef.current && !awaitingQuestionRef.current) {
@@ -160,7 +259,7 @@ export function useWebSocketHandler(deps: WebSocketHandlerDeps) {
               const wave = prev[idx] as PlanWaveItem
               return [
                 ...prev.slice(0, idx),
-                { ...wave, wave_id: message.payload.wave_id, status: 'running' as const, timestamp: new Date(), tool_count: message.payload.tool_count || wave.tool_count },
+                { ...wave, wave_id: message.payload.wave_id, status: 'running' as const, approving: undefined, timestamp: new Date(), tool_count: message.payload.tool_count || wave.tool_count },
                 ...prev.slice(idx + 1),
               ]
             }
@@ -245,7 +344,7 @@ export function useWebSocketHandler(deps: WebSocketHandlerDeps) {
             pendingApprovalToolId.current = null
             setChatItems((prev: ChatItem[]) => prev.map((item: ChatItem) =>
               'type' in item && item.type === 'tool_execution' && item.id === pendingToolId
-                ? { ...item, status: 'running' as const, timestamp: new Date(), tool_args: message.payload.tool_args, step_id: message.payload.step_id }
+                ? { ...item, status: 'running' as const, approving: undefined, timestamp: new Date(), tool_args: message.payload.tool_args, step_id: message.payload.step_id }
                 : item
             ))
           } else {
@@ -527,15 +626,16 @@ export function useWebSocketHandler(deps: WebSocketHandlerDeps) {
         if (awaitingToolConfirmationRef.current || isProcessingToolConfirmation.current) {
           break
         }
+        const request = message.payload as ToolConfirmationRequestPayload
         awaitingToolConfirmationRef.current = true
         setAwaitingToolConfirmation(true)
-        setToolConfirmationRequest(message.payload)
+        setToolConfirmationRequest(request)
         setIsLoading(false)
 
-        const confMode = message.payload.mode || 'single'
-        const confTools = message.payload.tools || []
-        const escalatedAgentId = (message.payload as any).agent_id || null
-        const escalatedAgentName = (message.payload as any).agent_name || null
+        const confMode = request.mode || 'single'
+        const confTools = request.tools || []
+        const escalatedAgentId = request.agent_id || null
+        const escalatedAgentName = request.agent_name || null
         const isFireteamEscalation = Boolean(
           confMode === 'fireteam_escalation' || escalatedAgentId || escalatedAgentName,
         )
@@ -547,7 +647,7 @@ export function useWebSocketHandler(deps: WebSocketHandlerDeps) {
           const waveId = `wave-conf-${Date.now()}-${itemIdCounter.current++}`
           pendingApprovalWaveId.current = waveId
           pendingApprovalToolId.current = null
-          const pendingTools: ToolExecutionItem[] = confTools.map((t: any, idx: number) => ({
+          const pendingTools: ToolExecutionItem[] = confTools.map((t, idx) => ({
             type: 'tool_execution' as const,
             id: `tool-conf-${Date.now()}-${idx}-${itemIdCounter.current++}`,
             timestamp: new Date(),
@@ -561,7 +661,7 @@ export function useWebSocketHandler(deps: WebSocketHandlerDeps) {
             id: waveId,
             timestamp: new Date(),
             wave_id: '',
-            plan_rationale: message.payload.reasoning || '',
+            plan_rationale: request.reasoning || '',
             tool_count: confTools.length,
             tools: pendingTools,
             status: 'pending_approval',
@@ -617,7 +717,7 @@ export function useWebSocketHandler(deps: WebSocketHandlerDeps) {
           const waveId = `wave-conf-${Date.now()}-${itemIdCounter.current++}`
           pendingApprovalWaveId.current = waveId
           pendingApprovalToolId.current = null
-          const pendingTools: ToolExecutionItem[] = confTools.map((t: any, idx: number) => ({
+          const pendingTools: ToolExecutionItem[] = confTools.map((t, idx) => ({
             type: 'tool_execution' as const,
             id: `tool-conf-${Date.now()}-${idx}-${itemIdCounter.current++}`,
             timestamp: new Date(),
@@ -631,7 +731,7 @@ export function useWebSocketHandler(deps: WebSocketHandlerDeps) {
             id: waveId,
             timestamp: new Date(),
             wave_id: '',
-            plan_rationale: message.payload.reasoning || '',
+            plan_rationale: request.reasoning || '',
             tool_count: confTools.length,
             tools: pendingTools,
             status: 'pending_approval',
@@ -651,7 +751,8 @@ export function useWebSocketHandler(deps: WebSocketHandlerDeps) {
               pendingApprovalToolId.current = existing.id
               return [
                 ...prev.slice(0, existingIdx),
-                { ...existing, status: 'pending_approval' as const, tool_args: tool.tool_args || existing.tool_args },
+                // A new request: the Allow given to this card's last one must not hide its buttons.
+                { ...existing, status: 'pending_approval' as const, approving: undefined, tool_args: tool.tool_args || existing.tool_args },
                 ...prev.slice(existingIdx + 1),
               ]
             }
@@ -817,6 +918,18 @@ export function useWebSocketHandler(deps: WebSocketHandlerDeps) {
           } as Message])
           break
         }
+        const refused = refusedAnswer(payload)
+        if (refused) {
+          restoreRefusedAnswer(refused)
+          break
+        }
+        if (reopensPendingRequest(payload)) {
+          // The request comes again at once: the guard against a duplicate request
+          // while an answer is in flight would drop it.
+          isProcessingApproval.current = false
+          isProcessingQuestion.current = false
+          isProcessingToolConfirmation.current = false
+        }
         const errorMessage: Message = {
           type: 'message',
           id: `error-${Date.now()}`,
@@ -869,6 +982,7 @@ export function useWebSocketHandler(deps: WebSocketHandlerDeps) {
           filename: message.payload.filename,
           description: message.payload.description,
           source: message.payload.source,
+          projectId: message.payload.projectId,
         }
         setChatItems(prev => [...prev, fileItem])
         break

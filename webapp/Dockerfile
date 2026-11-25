@@ -112,19 +112,31 @@ RUN PRISMA_VER=$(node -p "require('/tmp/prisma-pkg.json').version") && \
 #             schema.prisma. Anything that needs to read a dropped column has to
 #             run first; the TruffleHog profile migration does, and it exits
 #             non-zero on failure so the push never destroys the source data.
+#             So does a column whose default is meant for new rows only: it is
+#             added first with the value existing rows must keep, because the
+#             push would fill them with the new default (the JS Recon TruffleHog
+#             switch, off in the projects that predate it).
 #   AFTER   — the push would also drop the FTS objects, the ingest role and the
 #             engagement append-only trigger, so those are re-applied
 #             immediately afterwards (§6.3). The trigger is what makes "an
 #             authorization record cannot be rewritten" enforcement rather than
-#             a model comment. The plugin tables' one-active index and CHECK
+#             a model comment. The Tradecraft search triggers survive the push but
+#             need the tables it creates, and a release may change them, so their
+#             script runs after it and changes only what differs. The plugin
+#             tables' one-active index and CHECK
 #             constraints are re-checked here too (never fatal: the stores
 #             enforce the same rules). Row fix-ups that need the pushed columns
-#             (clamp-triage-review-budget, the one-time user-skill toggle
-#             backfill) run here too.
+#             (clamp-triage-review-budget, the one-time user-skill toggle,
+#             Jev provider selection, the one-time move of the Tradecraft
+#             tools' phases to their new default, RBAC legacy-grant, Nuclei
+#             template owner and instance settings backfills, the boot's
+#             Root choice, and the conversion of kept legacy grants into
+#             overrides, which acts only with RBAC_PERMISSIONS_ENABLED on)
+#             run here too.
 # The push itself is fatal: a webapp serving without the columns its code
 # expects fails on every request that touches them, which is worse than a
 # restart. compose restarts it (unless-stopped) once Postgres answers.
-RUN printf '#!/bin/sh\nnode scripts/migrate-trufflehog-profiles.mjs 2>&1 || exit 1\necho "Syncing Prisma schema..."\nnode node_modules/prisma/build/index.js db push --skip-generate --accept-data-loss --schema ./prisma/schema.prisma 2>&1 || exit 1\nnode scripts/apply-ingest-role.mjs 2>&1\nnode scripts/apply-traffic-fts.mjs 2>&1\nnode scripts/apply-engagement-immutability.mjs 2>&1\nnode scripts/apply-plugin-constraints.mjs 2>&1 || echo "[plugins] constraint script failed"\nnode scripts/clamp-triage-review-budget.mjs 2>&1\nnode scripts/backfill-user-skill-toggles.mjs 2>&1\nexec node server.js\n' > /app/entrypoint.sh \
+RUN printf '#!/bin/sh\nnode scripts/migrate-trufflehog-profiles.mjs 2>&1 || exit 1\nnode scripts/add-js-recon-trufflehog-column.mjs 2>&1 || exit 1\necho "Syncing Prisma schema..."\nnode scripts/db-push-locked.mjs db push --skip-generate --accept-data-loss --schema ./prisma/schema.prisma 2>&1 || exit 1\nnode scripts/apply-ingest-role.mjs 2>&1\nnode scripts/apply-traffic-fts.mjs 2>&1\nnode scripts/apply-tradecraft-search.mjs 2>&1\nnode scripts/apply-engagement-immutability.mjs 2>&1\nnode scripts/apply-plugin-constraints.mjs 2>&1 || echo "[plugins] constraint script failed"\nnode scripts/clamp-triage-review-budget.mjs 2>&1\nnode scripts/backfill-user-skill-toggles.mjs 2>&1\nnode scripts/backfill-jev-provider-selection.mjs 2>&1\nnode scripts/backfill-tradecraft-phases.mjs 2>&1\nnode scripts/backfill-rbac-legacy-grants.mjs 2>&1\nnode scripts/backfill-nuclei-template-owners.mjs 2>&1\nnode scripts/backfill-rbac-instance-settings.mjs 2>&1\nnode scripts/backfill-rbac-root.mjs 2>&1\nnode scripts/backfill-rbac-legacy-overrides.mjs 2>&1\nexec node scripts/serve.cjs\n' > /app/entrypoint.sh \
     && chmod +x /app/entrypoint.sh
 
 USER nextjs

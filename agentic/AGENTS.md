@@ -11,20 +11,29 @@ When performing these actions, ALWAYS invoke the corresponding skill FIRST:
 | Action | Skill |
 | ------ | ----- |
 | Adding a Community Agent Skill (importable .md attack workflow) | `add-community-skill` |
+| Adding a Tradecraft setting, table or column | `tradecraft-library` |
 | Adding a built-in attack skill to the agent | `builtin-agent-skill` |
 | Adding a non-chat provider type, or a path that picks any provider row | `llm-provider-integration` |
+| Adding a path a project collaborator can reach, or a ticket, token or job that carries a tenant and an actor | `rbac-authz` |
+| Adding a tool AI Navigator can call | `navigator` |
 | Adding a tool the agent can call | `agentic-tool-integration` |
+| Adding an agent model call site, a retry loop, or a path that builds an LLM from a model id | `agent-in-the-loop` |
 | Adding or editing an MCP server the agent uses | `agentic-tool-integration` |
 | Adding or integrating an LLM provider | `llm-provider-integration` |
 | Changing how a triage score, review or verdict is computed or written | `priority-board-triage` |
 | Changing how plugin services, networks or the plugins overlay are started by redamon.sh or compose | `plugin-platform` |
 | Changing or adding a project setting or default value | `project-settings-cascade` |
+| Editing AI Navigator (agentic/navigator, lib/navigator, the navigator routes or components) | `navigator` |
+| Editing Tradecraft (agentic/tradecraft, lib/tradecraft, the tradecraft routes or components) | `tradecraft-library` |
 | Editing a Prisma @default, a Python settings default, or the /defaults endpoint | `project-settings-cascade` |
 | Editing agent skill classification, phase injection, or the attack-skill UI | `builtin-agent-skill` |
 | Editing model-id routing or provider credential handling | `llm-provider-integration` |
+| Editing the Agent in the Loop broker, adapter, routes or loop MCP tools | `agent-in-the-loop` |
 | Editing the Priority Board, the triage graph mixin, or the MCP triage tools | `priority-board-triage` |
 | Editing the agent tool registry, phase map, or PhaseAwareToolExecutor dispatch | `agentic-tool-integration` |
+| Editing the caller-supplied Cypher filters (injectProjectFilter.ts, graph_db/tenant_filter.py) | `rbac-authz` |
 | Editing the plugin platform: the plugins lib or routes, the plugin runner, or the Gateway | `plugin-platform` |
+| Editing webapp/src/lib/authz, a route's permission guard, or the route manifest | `rbac-authz` |
 
 ---
 
@@ -46,6 +55,11 @@ When performing these actions, ALWAYS invoke the corresponding skill FIRST:
   ([prompts/\_\_init\_\_.py](prompts/__init__.py)). When the label's skill is off,
   it returns the enabled skill whose `supersedes` lists it. That substitution is
   render-only: never relabel, `switch_skill`, write Neo4j or reset LATS for it.
+- **ALWAYS** route a Kali call by **person**, never by tenant: through
+  [sandbox_router.py](sandbox_router.py), to the sandbox of `sandbox_user()` (the
+  run's actor, the MCP token's owner, the terminal ticket's `sub`), in the `act_as`
+  view under act-as. Never dial a fixed `kali-sandbox` address, and never send a call
+  to another person's sandbox or the other view's.
 - **ALWAYS** record rendered user-skill text with `record_applied_user()`
   ([prompts/skill_part_seam.py](prompts/skill_part_seam.py)): `skill_workflow`
   becomes `{skillId: "user_skill:<id>", kind: "user", contentSha256}` (16 hex of
@@ -75,8 +89,19 @@ plugin_api.py                            master-key /plugins/* routes (skill par
 skills/               Chat Skills (volume-mounted, no rebuild)
 community-skills/     Community Agent Skills (volume-mounted, no rebuild)
 cypherfix_triage/  cypherfix_codefix/    CypherFix triage + codefix agents
+workspace_import/                        folder/archive upload sessions and URL imports (staging,
+                                         safe extraction, provenance, website mirror)
+agent_in_the_loop/                       Agent in the Loop: step broker, the loop/mcp chat-model
+                                         adapter and the master-key /loop routes (`agent-in-the-loop` skill)
+tradecraft/                              Tradecraft: ingestion jobs (ingest/, jobs.py), the page store
+                                         (store.py, raw SQL), the /tradecraft/v2 routes, the three tools,
+                                         search, the librarian, hints (`tradecraft-library` skill)
 graph_db/  knowledge_base/               COPY-baked copies of the repo-root layers
 mcp_registry.py  project_settings.py     tool registry + per-project settings
+sandbox_router.py  sandbox_runs.py       per-person Kali sandboxes: routing, leases, run stops;
+sandbox_hold.py  sandbox_http.py         the hold watcher; bounded reads of a sandbox's answer
+sandbox_contract.py  kali_auth.py        contract copy, byte-identical to recon_orchestrator's
+                                         (tests/test_sandbox_contract.py); per-instance bearer
 tests/                                   pytest (run via ../agentic/run_tests.sh)
 ```
 

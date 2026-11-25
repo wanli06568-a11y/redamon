@@ -17,6 +17,7 @@ const mockGuard = vi.fn()
 const mockFindUnique = vi.fn()
 const mockRun = vi.fn()
 
+vi.mock('@/lib/authz/guards', () => import('@/lib/authz/__testing__/routeGuardDoubles').then(m => m.overGuardProject()))
 vi.mock('@/lib/access', () => ({ guardProject: (...a: unknown[]) => mockGuard(...a) }))
 vi.mock('@/lib/prisma', () => ({ default: { project: { findUnique: (...a: unknown[]) => mockFindUnique(...a) } } }))
 vi.mock('@/app/api/graph/neo4j', () => ({
@@ -158,7 +159,7 @@ describe('vuln tools count only the run roots', () => {
     // Subdomain of the project.
     expect(cypher).toContain('d.name IN $domains')
     expect(cypher).toContain('(d)-[:HAS_SUBDOMAIN]->(s:Subdomain)')
-    expect(cypher).toMatch(/count\(DISTINCT CASE WHEN EXISTS \{ \(s\)-\[:RESOLVES_TO\]/)
+    expect(cypher).toMatch(/count\(DISTINCT CASE WHEN EXISTS \{ \(s\)-\[cr:RESOLVES_TO\]->\(ci:IP\) WHERE ci\.is_cdn = true AND cr\.source IS NULL/)
     expect(cypher).not.toMatch(/MATCH \(s:Subdomain \{/)
   })
 })

@@ -42,6 +42,17 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     'SUBDOMAIN_LIST': [],
     'IP_MODE': False,
     'TARGET_IPS': [],
+    # Hostnames on target IPs (IP mode only): what a run does with the names it
+    # sees on the target addresses. Re-validated at load by
+    # _resolve_ip_hostname_policy; apply_ip_hostname_overrides forces the
+    # settings that would send a name the mode does not allow.
+    'IP_HOSTNAME_MODE': 'ip_only',
+    'IP_HOSTNAME_INCLUDE': [],
+    'IP_HOSTNAME_EXCLUDE': [],
+    'IP_HOSTNAME_PASSIVE_EXPAND': True,
+    'IP_HOSTNAME_SCAN_ALL_CONFIRMED': False,
+    'IP_HOSTNAME_MAX_SCANNED': 100,
+    'IP_HOSTNAME_PASSIVE_MAX_NAMES': 500,
     # Domain batch: the third targeting mode. SCOPE_GROUPS is the project's scope
     # as the webapp derived it (`scopeGroups`), one group per scan root, in run
     # order: [{'scanRoot', 'orgDomain', 'mode': 'enumerate'|'exact',
@@ -52,7 +63,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     'DOMAIN_BATCH_GROUPS': [],
     'SCOPE_GROUPS': [],
     'VERIFY_DOMAIN_OWNERSHIP': False,
-    'OWNERSHIP_TOKEN': 'your-secret-token-here',
+    # No shared default: each project gets its own random token when it is
+    # created (Prisma @default(uuid())). A default printed here would be a value
+    # anyone can publish to pass every project that kept it.
+    'OWNERSHIP_TOKEN': '',
     'OWNERSHIP_TXT_PREFIX': '_redamon-verify',
 
     # Scan Modules
@@ -82,6 +96,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     'NAABU_THREADS': 25,
     'NAABU_TIMEOUT': 10000,
     'NAABU_RETRIES': 1,
+    'NAABU_RUN_TIMEOUT': 1800,
     'NAABU_SCAN_TYPE': 's',
     'NAABU_EXCLUDE_CDN': False,
     'NAABU_DISPLAY_CDN': True,
@@ -320,7 +335,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     'AI_SURFACE_RECON_VECTOR_DB_READ_ENABLED': True,
     'AI_SURFACE_RECON_JULIUS_PROBE_PACK_ENABLED': True,
     'AI_SURFACE_RECON_LATENCY_BASELINE_ENABLED': True,
-    'AI_SURFACE_RECON_CACHE_ENABLED': True,
     'AI_SURFACE_RECON_PROBE_PACK_VERSION': 'latest',
 
     # Katana Web Crawler
@@ -413,6 +427,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     'ZAP_AJAX_SPIDER_EXCLUDE_PATTERNS': [],
     'ZAP_AJAX_SPIDER_MAX_URLS': 1000,
     'ZAP_AJAX_SPIDER_PARALLELISM': 3,
+    'ZAP_AJAX_SPIDER_MAX_SEEDS': 250,
 
     # GAU Passive URL Discovery
     'GAU_ENABLED': False,
@@ -421,12 +436,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     'GAU_MAX_URLS': 50000,
     'GAU_TIMEOUT': 60,
     'GAU_THREADS': 5,
+    # Images, fonts and media only: archived documents, exports and backups
+    # must reach urlscan's file checks and the URL quarantine (F4).
     'GAU_BLACKLIST_EXTENSIONS': [
         'png', 'jpg', 'jpeg', 'gif', 'svg', 'ico', 'webp', 'avif',
         'css', 'woff', 'woff2', 'ttf', 'eot', 'otf',
         'mp3', 'mp4', 'avi', 'mov', 'wmv', 'flv', 'webm',
-        'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
-        'zip', 'rar', '7z', 'tar', 'gz',
     ],
     'GAU_YEAR_RANGE': [],
     'GAU_VERBOSE': False,
@@ -505,6 +520,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     'JS_RECON_CONCURRENCY': 10,
     'JS_RECON_VALIDATE_KEYS': True,
     'JS_RECON_VALIDATION_TIMEOUT': 5,
+    # TruffleHog over the analysed JS, in a sidecar (trufflehog_bridge.py).
+    'JS_RECON_TRUFFLEHOG_ENABLED': True,
+    # Which TruffleHog-only results to keep when keys are verified.
+    'JS_RECON_TRUFFLEHOG_RESULTS': ['verified', 'unknown', 'unverified'],
     'JS_RECON_EXTRACT_ENDPOINTS': True,
     'JS_RECON_VALIDATE_ENDPOINTS': False,
     'JS_RECON_ENDPOINT_ACCEPT_STATUS': [200, 201, 204, 301, 302, 307, 308, 401, 403, 405],
@@ -520,8 +539,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     'JS_RECON_INCLUDE_FRAMEWORK_JS': True,
     'JS_RECON_INCLUDE_ARCHIVED_JS': True,
     'JS_RECON_MIN_CONFIDENCE': 'low',
-    'JS_RECON_STANDALONE_CRAWL_DEPTH': 3,
-    'JS_RECON_STANDALONE_CRAWL_SCOPE': 'subdomain',
     'JS_RECON_UPLOADED_FILES': [],
     'JS_RECON_CUSTOM_PATTERNS': '',
     'JS_RECON_CUSTOM_SOURCEMAP_PATHS': '',
@@ -679,6 +696,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     'SECURITY_CHECK_CSP_UNSAFE_INLINE': True,
     'SECURITY_CHECK_INSECURE_FORM_ACTION': True,
     'SECURITY_CHECK_NO_RATE_LIMITING': True,
+    'SECURITY_CHECK_OPEN_CONSOLES': True,
+    'SECURITY_CHECK_DEBUG_PAGES': True,
+    'SECURITY_CHECK_UNFINISHED_INSTALLERS': True,
+    'SECURITY_CHECK_DEV_SERVERS': True,
+    'SECURITY_CHECK_DIRECTORY_LISTING': True,
+    'SECURITY_CHECK_DEFACED_PAGES': True,
+    'SECURITY_CHECK_TAKEOVER_ERROR_PAGES': True,
+    'SECURITY_CHECK_TEST_CERTIFICATES': True,
     'SECURITY_CHECK_TIMEOUT': 10,
     'SECURITY_CHECK_MAX_WORKERS': 10,
 
@@ -688,6 +713,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     'ORIGIN_DISCOVERY_KEYLESS': True,        # subdomain probe + SPF/MX + crt.sh + favicon (no key needed)
     'ORIGIN_DISCOVERY_SCANNERS': True,       # Shodan/Censys/FOFA/ZoomEye/OTX/VT (each still needs its own key)
     'ORIGIN_DISCOVERY_PASSIVE_DNS': True,    # SecurityTrails + ViewDNS history
+    'ORIGIN_DISCOVERY_URLSCAN': True,
     'ORIGIN_DISCOVERY_MAX_CANDIDATES': 25,   # cap probed candidate IPs per host
     'ORIGIN_DISCOVERY_MAX_SEARCH_CALLS': 50, # per-scan budget of genuine keyed search calls
     'ORIGIN_DISCOVERY_THRESHOLD': 60,        # weighted-similarity confirm threshold (0-100)
@@ -709,7 +735,17 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 
     # URLScan.io Passive Enrichment
     'URLSCAN_ENABLED': True,
-    'URLSCAN_MAX_RESULTS': 50000,
+    'URLSCAN_MAX_RESULTS': 10000,
+    'URLSCAN_MAX_SEARCHES': 60,
+    'URLSCAN_INJECT_MAX_AGE_DAYS': 90,
+    'URLSCAN_MAX_INJECTED_HOSTS': 200,
+    'URLSCAN_LEAKED_LINKS': True,
+    'URLSCAN_SECRETS_IN_URLS': True,
+    'URLSCAN_SENSITIVE_FILES': True,
+    'URLSCAN_DOCUMENT_LINKS': True,
+    'URLSCAN_REDIRECT_SEARCH': False,
+    'URLSCAN_TAKEOVER_PAGES': True,
+    'URLSCAN_PROBLEM_PAGES': True,
 
     # OSINT & Threat Intelligence Enrichment
     'OSINT_ENRICHMENT_ENABLED': False,
@@ -891,22 +927,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 
 
 # ---------------------------------------------------------------------------
-# V3 — tool Docker image allowlist (anti image-injection)
+# V3 — tool Docker images are fixed (anti image-injection)
 # ---------------------------------------------------------------------------
-# Recon modules read `*_DOCKER_IMAGE` from project settings and pass them
-# verbatim to `docker run` on the host Docker daemon (often with `--net=host`).
-# These settings are user-editable (Prisma columns + project-settings UI) and
-# flow from the webapp API, so an unvalidated value is arbitrary-container
-# execution on the host. We pin every tool image to a known-good allowlist at the
-# settings chokepoint (`fetch_project_settings`).
-#
-# The allowlist is the set of images we ship (derived from DEFAULT_SETTINGS so it
-# stays in sync as tools are added/bumped) PLUS any images the *operator* approves
-# server-side via the `RECON_EXTRA_ALLOWED_IMAGES` env var (comma-separated). The
-# env is server-controlled (set on the orchestrator / spawned recon container),
-# NOT attacker-influenceable like project settings — so air-gapped / private-
-# registry deployments can keep their custom mirror images (e.g.
-# `myregistry.local/naabu:latest`) without re-opening the injection hole.
+# Recon modules pass `*_DOCKER_IMAGE` verbatim to `docker run` on the host Docker
+# daemon (often with `--net=host`), so a value a user could choose would be
+# arbitrary container execution on the host. No image is a project setting: there
+# is no column, form field, preset key or MCP write for one, and every key is
+# pinned to its shipped default at the settings chokepoint
+# (`fetch_project_settings`) in case some other path ever puts one in a dict.
 ALLOWED_TOOL_IMAGES = frozenset(
     v for k, v in DEFAULT_SETTINGS.items()
     if k.endswith('_DOCKER_IMAGE') and isinstance(v, str) and v
@@ -926,33 +954,26 @@ def _env_int(name: str, default: int) -> int:
     return val if val > 0 else default
 
 
-def _operator_allowed_images() -> frozenset:
-    """Operator-approved extra images from `RECON_EXTRA_ALLOWED_IMAGES` (env)."""
-    raw = os.environ.get('RECON_EXTRA_ALLOWED_IMAGES', '')
-    return frozenset(part.strip() for part in raw.split(',') if part.strip())
-
-
 def sanitize_image_settings(settings: dict[str, Any]) -> dict[str, Any]:
-    """Force every `*_DOCKER_IMAGE` setting to a known-good image (V3).
+    """Pin every `*_DOCKER_IMAGE` setting to the image RedAmon ships for it (V3).
 
-    Allowed = shipped images (``ALLOWED_TOOL_IMAGES``) plus operator-approved
-    images from ``RECON_EXTRA_ALLOWED_IMAGES``. A value outside that set is
-    replaced with the shipped default for that key (or dropped if the key is
-    unknown, so the consumer falls back to its own hardcoded default). Mutates and
-    returns ``settings``.
+    Each key must equal its own default, not merely some shipped image: the
+    naabu key carrying the nuclei image is as wrong as a foreign one. A different
+    value is replaced with the default (or dropped if the key is unknown, so the
+    consumer falls back to its own hardcoded default). Mutates and returns
+    ``settings``.
     """
-    allowed = ALLOWED_TOOL_IMAGES | _operator_allowed_images()
     for key in list(settings.keys()):
         if not key.endswith('_DOCKER_IMAGE'):
             continue
         value = settings.get(key)
-        if isinstance(value, str) and value in allowed:
-            continue  # allowlisted — keep
         safe = DEFAULT_SETTINGS.get(key)
+        if safe is not None and value == safe:
+            continue
         if safe is not None:
             logger.warning(
-                f"[guardrail] Rejected non-allowlisted Docker image for {key}: "
-                f"{value!r} -> pinned to {safe!r}"
+                f"[guardrail] Rejected Docker image for {key}: "
+                f"{value!r} -> pinned to the shipped {safe!r}"
             )
             settings[key] = safe
         else:
@@ -980,21 +1001,27 @@ def apply_roe_rate_cap(settings: dict[str, Any]) -> dict[str, Any]:
       * `WEB_CACHE_POISON_MAX_RPS_PER_HOST` has the same 0-means-unlimited
         default and was in neither list.
 
-    Deriving both from `roe_capped` and `zero_means` closes all three, and the
+    Deriving the key list from `roe_capped` closes all three, and the
     registry's own tests make it impossible to add a fourth: an active `rps`
     field that is not `roe_capped` fails the build.
+
+    A value at or below 0 is raised to the ceiling for EVERY capped key, not
+    only the ones marked `zero_means: unlimited`. The readers decide what a 0
+    does, not the registry: graphql's delay is 0 at rate 0, and a nuclei or
+    httpx command built from a 0 carries no rate flag, so the tool's own
+    default applies. A REST save or an import that writes 0 must not turn a
+    3 rps engagement into an unthrottled one.
     """
     roe_max_rps = settings.get('ROE_GLOBAL_MAX_RPS', 0)
     if not settings.get('ROE_ENABLED', False) or not roe_max_rps or roe_max_rps <= 0:
         return settings
 
-    unlimited_at_zero = _registry.unlimited_zero_runtime_keys()
     for key in _registry.roe_capped_runtime_keys():
         value = settings.get(key)
         if not isinstance(value, (int, float)) or isinstance(value, bool):
             continue
-        if value == 0 and key in unlimited_at_zero:
-            logger.info(f"RoE: capping {key} from unlimited (0) to {roe_max_rps} rps")
+        if value <= 0:
+            logger.info(f"RoE: capping {key} from {value} (no limit) to {roe_max_rps} rps")
             settings[key] = roe_max_rps
         elif value > roe_max_rps:
             logger.info(f"RoE: capping {key} from {value} to {roe_max_rps} rps")
@@ -1082,8 +1109,8 @@ def _is_safe_basename(raw: Any) -> bool:
 def sanitize_project_file_settings(settings: dict[str, Any]) -> dict[str, Any]:
     """Drop every path-valued setting that escapes its allowed directory.
 
-    Mirrors `sanitize_image_settings`: the column is OPEN and the runtime is the
-    control, so an escaping value is replaced with the shipped default and a
+    The column is OPEN and the runtime is the control, so an escaping value is
+    replaced with the shipped default and a
     `[guardrail]` line records it rather than the scan failing. The MCP write
     path rejects the same values outright; this is the authoritative half,
     because a row can also be written through the webapp, an import, or a
@@ -1155,8 +1182,8 @@ def _fetch_user_api_key(user_id: str, webapp_url: str, key_name: str) -> str:
     import requests as _req
     try:
         url = f"{webapp_url.rstrip('/')}/api/users/{user_id}/settings?internal=true"
-        _headers = {"X-Internal-Key": (os.environ.get("SCANNER_API_KEY") or os.environ.get("INTERNAL_API_KEY", ""))}
-        resp = _req.get(url, timeout=10, headers=_headers)
+        from recon.helpers.scan_auth import scan_auth_headers
+        resp = _req.get(url, timeout=10, headers=scan_auth_headers())
         resp.raise_for_status()
         return resp.json().get(key_name, '')
     except Exception as e:
@@ -1169,8 +1196,8 @@ def _fetch_user_settings_full(user_id: str, webapp_url: str) -> dict:
     import requests as _req
     try:
         url = f"{webapp_url.rstrip('/')}/api/users/{user_id}/settings?internal=true"
-        _headers = {"X-Internal-Key": (os.environ.get("SCANNER_API_KEY") or os.environ.get("INTERNAL_API_KEY", ""))}
-        resp = _req.get(url, timeout=10, headers=_headers)
+        from recon.helpers.scan_auth import scan_auth_headers
+        resp = _req.get(url, timeout=10, headers=scan_auth_headers())
         resp.raise_for_status()
         return resp.json()
     except Exception as e:
@@ -1341,16 +1368,93 @@ def _single_domain_group(target: str, subdomain_list: list[str]) -> dict[str, An
             'includeRoot': info['include_root_domain'], 'exactHosts': exact}
 
 
+def _ip_hostname_cap(settings: dict[str, Any], key: str) -> None:
+    """A cap outside its registry bound never came through a write path, so it
+    is pulled back inside the bound rather than trusted."""
+    value = settings.get(key)
+    low, high = _registry.bounds_for(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        print(f"[!][IpNames] {key} {str(value)[:20]!r} is not a whole number: using {DEFAULT_SETTINGS[key]}.")
+        settings[key] = DEFAULT_SETTINGS[key]
+    elif not low <= value <= high:
+        settings[key] = int(min(max(value, low), high))
+        print(f"[!][IpNames] {key} {value} is outside {int(low)}-{int(high)}: using {settings[key]}.")
+
+
+def _resolve_ip_hostname_policy(project: dict[str, Any], settings: dict[str, Any]) -> None:
+    """Re-validate an IP-mode project's hostname policy, or refuse the run.
+
+    Every webapp write path validates the policy (reconSettings/crossField.ts);
+    this is the second look at the trust boundary, for a row edited in the
+    database, imported from an older release or restored. It never narrows a
+    refusal into a quieter run: an unknown mode reads as ip_only, which looks no
+    name up (I-7), but scan_all without its confirmation, scan_all on a
+    third_party engagement and record_filter with no usable include entry each
+    refuse the run rather than scan names the operator did not approve.
+
+    Include entries that do not parse, or are a public suffix, are dropped with a
+    log line (that only narrows). Exclude entries that do not parse are KEPT:
+    the rule then gives every name invalid_filter, because dropping an exclude
+    entry would widen what is scanned (I-6).
+    """
+    from recon_settings.ip_hostnames import MODES, parse_entries
+
+    mode = settings.get('IP_HOSTNAME_MODE')
+    if mode not in MODES:
+        print(f"[!][IpNames] Unknown hostname mode {str(mode)[:40]!r}: using ip_only, which looks no name up.")
+        mode = 'ip_only'
+    settings['IP_HOSTNAME_MODE'] = mode
+    settings['IP_HOSTNAME_SCAN_ALL_CONFIRMED'] = settings.get('IP_HOSTNAME_SCAN_ALL_CONFIRMED') is True
+    if not isinstance(settings.get('IP_HOSTNAME_PASSIVE_EXPAND'), bool):
+        settings['IP_HOSTNAME_PASSIVE_EXPAND'] = DEFAULT_SETTINGS['IP_HOSTNAME_PASSIVE_EXPAND']
+    for key in ('IP_HOSTNAME_MAX_SCANNED', 'IP_HOSTNAME_PASSIVE_MAX_NAMES'):
+        _ip_hostname_cap(settings, key)
+
+    raw_include = settings.get('IP_HOSTNAME_INCLUDE')
+    raw_exclude = settings.get('IP_HOSTNAME_EXCLUDE')
+    if not isinstance(raw_exclude, list):
+        if mode == 'record_filter':
+            print("[!][IpNames] The exclude list cannot be read: refusing the run.")
+            raise ScopeRefused('the hostname exclude list cannot be read')
+        raw_exclude = []
+    patterns, invalid = parse_entries(raw_include if isinstance(raw_include, list) else [])
+    for bad in invalid:
+        print(f"[!][IpNames] Ignoring include entry {bad.entry[:80]!r}: {bad.reason}.")
+    if mode == 'record_filter' and patterns:
+        psl = _psl()
+        for p in [p for p in patterns if psl.org_domain(p.host) is None]:
+            print(f"[!][IpNames] Ignoring include entry {p.token!r}: a public suffix reaches every registrant.")
+            patterns.remove(p)
+    settings['IP_HOSTNAME_INCLUDE'] = [p.token for p in patterns]
+    excluded, unreadable = parse_entries(raw_exclude)
+    for bad in unreadable:
+        print(f"[!][IpNames] Exclude entry {bad.entry[:80]!r} cannot be read ({bad.reason}): "
+              f"no hostname is scanned this run.")
+    settings['IP_HOSTNAME_EXCLUDE'] = [p.token for p in excluded] + [bad.entry for bad in unreadable]
+
+    if mode == 'scan_all' and not settings['IP_HOSTNAME_SCAN_ALL_CONFIRMED']:
+        print("[!][IpNames] Mode scan_all without its confirmation: refusing the run.")
+        raise ScopeRefused('hostname mode scan_all is not confirmed')
+    if mode == 'scan_all' and project.get('engagementKind') == 'third_party':
+        print("[!][IpNames] Mode scan_all on a third_party engagement: refusing the run.")
+        raise ScopeRefused('hostname mode scan_all is refused on a third_party engagement')
+    if mode == 'record_filter' and not settings['IP_HOSTNAME_INCLUDE']:
+        print("[!][IpNames] Mode record_filter with no usable include entry: refusing the run.")
+        raise ScopeRefused('hostname mode record_filter has no usable include entry')
+
+
 def _resolve_scope(project: dict[str, Any], settings: dict[str, Any]) -> None:
     """Fill TARGET_DOMAIN, SCOPE_GROUPS and DOMAIN_BATCH_GROUPS, or refuse.
 
     Fails closed: a batch with no group left, or a single-domain target that is
     not a usable name or is a public suffix, raises ScopeRefused. Before this,
     an empty batch fell through to a single-domain run with an empty target,
-    and a suffix target ran its full enumeration.
+    and a suffix target ran its full enumeration. An IP-mode project's
+    hostname policy is re-validated the same way (_resolve_ip_hostname_policy).
     """
     has_groups = isinstance(project.get('scopeGroups'), list)
     if settings['IP_MODE']:
+        _resolve_ip_hostname_policy(project, settings)
         settings['SCOPE_GROUPS'] = []
         settings['DOMAIN_BATCH_GROUPS'] = (
             [] if has_groups else _parse_domain_batch_groups(project.get('domainBatchGroups')))
@@ -1476,8 +1580,8 @@ def fetch_project_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
     url = f"{webapp_url.rstrip('/')}/api/projects/{project_id}"
     logger.info(f"Fetching project settings from {url}")
 
-    _internal_headers = {"X-Internal-Key": (os.environ.get("SCANNER_API_KEY") or os.environ.get("INTERNAL_API_KEY", ""))}
-    response = requests.get(url, timeout=30, headers=_internal_headers)
+    from recon.helpers.scan_auth import scan_auth_headers
+    response = requests.get(url, timeout=30, headers=scan_auth_headers())
     response.raise_for_status()
     project = response.json()
 
@@ -1496,6 +1600,14 @@ def fetch_project_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
     settings['IP_MODE'] = project.get('ipMode', DEFAULT_SETTINGS['IP_MODE'])
     raw_ips = project.get('targetIps', DEFAULT_SETTINGS['TARGET_IPS'])
     settings['TARGET_IPS'] = [ip.strip() for ip in raw_ips if ip.strip()]
+    # Read before _resolve_scope, whose IP branch re-validates them.
+    settings['IP_HOSTNAME_MODE'] = project.get('ipHostnameMode', DEFAULT_SETTINGS['IP_HOSTNAME_MODE'])
+    settings['IP_HOSTNAME_INCLUDE'] = project.get('ipHostnameInclude', DEFAULT_SETTINGS['IP_HOSTNAME_INCLUDE'])
+    settings['IP_HOSTNAME_EXCLUDE'] = project.get('ipHostnameExclude', DEFAULT_SETTINGS['IP_HOSTNAME_EXCLUDE'])
+    settings['IP_HOSTNAME_PASSIVE_EXPAND'] = project.get('ipHostnamePassiveExpand', DEFAULT_SETTINGS['IP_HOSTNAME_PASSIVE_EXPAND'])
+    settings['IP_HOSTNAME_SCAN_ALL_CONFIRMED'] = project.get('ipHostnameScanAllConfirmed', DEFAULT_SETTINGS['IP_HOSTNAME_SCAN_ALL_CONFIRMED'])
+    settings['IP_HOSTNAME_MAX_SCANNED'] = project.get('ipHostnameMaxScanned', DEFAULT_SETTINGS['IP_HOSTNAME_MAX_SCANNED'])
+    settings['IP_HOSTNAME_PASSIVE_MAX_NAMES'] = project.get('ipHostnamePassiveMaxNames', DEFAULT_SETTINGS['IP_HOSTNAME_PASSIVE_MAX_NAMES'])
     settings['DOMAIN_BATCH_MODE'] = project.get(
         'domainBatchMode', DEFAULT_SETTINGS['DOMAIN_BATCH_MODE'])
     _resolve_scope(project, settings)
@@ -1519,13 +1631,13 @@ def fetch_project_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
 
     # Naabu Port Scanner
     settings['NAABU_ENABLED'] = project.get('naabuEnabled', DEFAULT_SETTINGS['NAABU_ENABLED'])
-    settings['NAABU_DOCKER_IMAGE'] = project.get('naabuDockerImage', DEFAULT_SETTINGS['NAABU_DOCKER_IMAGE'])
     settings['NAABU_TOP_PORTS'] = project.get('naabuTopPorts', DEFAULT_SETTINGS['NAABU_TOP_PORTS'])
     settings['NAABU_CUSTOM_PORTS'] = project.get('naabuCustomPorts', DEFAULT_SETTINGS['NAABU_CUSTOM_PORTS'])
     settings['NAABU_RATE_LIMIT'] = project.get('naabuRateLimit', DEFAULT_SETTINGS['NAABU_RATE_LIMIT'])
     settings['NAABU_THREADS'] = project.get('naabuThreads', DEFAULT_SETTINGS['NAABU_THREADS'])
     settings['NAABU_TIMEOUT'] = project.get('naabuTimeout', DEFAULT_SETTINGS['NAABU_TIMEOUT'])
     settings['NAABU_RETRIES'] = project.get('naabuRetries', DEFAULT_SETTINGS['NAABU_RETRIES'])
+    settings['NAABU_RUN_TIMEOUT'] = project.get('naabuRunTimeout', DEFAULT_SETTINGS['NAABU_RUN_TIMEOUT'])
     settings['NAABU_SCAN_TYPE'] = project.get('naabuScanType', DEFAULT_SETTINGS['NAABU_SCAN_TYPE'])
     settings['NAABU_EXCLUDE_CDN'] = project.get('naabuExcludeCdn', DEFAULT_SETTINGS['NAABU_EXCLUDE_CDN'])
     settings['NAABU_DISPLAY_CDN'] = project.get('naabuDisplayCdn', DEFAULT_SETTINGS['NAABU_DISPLAY_CDN'])
@@ -1557,7 +1669,6 @@ def fetch_project_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
 
     # httpx HTTP Probing
     settings['HTTPX_ENABLED'] = project.get('httpxEnabled', DEFAULT_SETTINGS['HTTPX_ENABLED'])
-    settings['HTTPX_DOCKER_IMAGE'] = project.get('httpxDockerImage', DEFAULT_SETTINGS['HTTPX_DOCKER_IMAGE'])
     settings['HTTPX_THREADS'] = project.get('httpxThreads', DEFAULT_SETTINGS['HTTPX_THREADS'])
     settings['HTTPX_TIMEOUT'] = project.get('httpxTimeout', DEFAULT_SETTINGS['HTTPX_TIMEOUT'])
     settings['HTTPX_RETRIES'] = project.get('httpxRetries', DEFAULT_SETTINGS['HTTPX_RETRIES'])
@@ -1636,7 +1747,6 @@ def fetch_project_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
     settings['NUCLEI_MAX_REDIRECTS'] = project.get('nucleiMaxRedirects', DEFAULT_SETTINGS['NUCLEI_MAX_REDIRECTS'])
     settings['NUCLEI_SCAN_ALL_IPS'] = project.get('nucleiScanAllIps', DEFAULT_SETTINGS['NUCLEI_SCAN_ALL_IPS'])
     settings['NUCLEI_INTERACTSH'] = project.get('nucleiInteractsh', DEFAULT_SETTINGS['NUCLEI_INTERACTSH'])
-    settings['NUCLEI_DOCKER_IMAGE'] = project.get('nucleiDockerImage', DEFAULT_SETTINGS['NUCLEI_DOCKER_IMAGE'])
     settings['NUCLEI_AI_TAGS'] = project.get('nucleiAiTags', DEFAULT_SETTINGS['NUCLEI_AI_TAGS'])
     settings['NUCLEI_TAGS_AI_USE_JEV'] = project.get('nucleiTagsAiUseJev', DEFAULT_SETTINGS['NUCLEI_TAGS_AI_USE_JEV'])
     settings['NUCLEI_AI_RESPONSE_FILTER'] = project.get('nucleiAiResponseFilter', DEFAULT_SETTINGS['NUCLEI_AI_RESPONSE_FILTER'])
@@ -1661,7 +1771,6 @@ def fetch_project_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
     settings['TAKEOVER_AI_CLASSIFIER'] = project.get('takeoverAiClassifier', DEFAULT_SETTINGS['TAKEOVER_AI_CLASSIFIER'])
     settings['TAKEOVER_AI_USE_JEV'] = project.get('takeoverAiUseJev', DEFAULT_SETTINGS['TAKEOVER_AI_USE_JEV'])
     settings['BADDNS_ENABLED'] = project.get('baddnsEnabled', DEFAULT_SETTINGS['BADDNS_ENABLED'])
-    settings['BADDNS_DOCKER_IMAGE'] = project.get('baddnsDockerImage', DEFAULT_SETTINGS['BADDNS_DOCKER_IMAGE'])
     settings['BADDNS_MODULES'] = project.get('baddnsModules', DEFAULT_SETTINGS['BADDNS_MODULES'])
     settings['BADDNS_NAMESERVERS'] = project.get('baddnsNameservers', DEFAULT_SETTINGS['BADDNS_NAMESERVERS'])
     settings['BADDNS_RUN_TIMEOUT'] = project.get('baddnsRunTimeout', DEFAULT_SETTINGS['BADDNS_RUN_TIMEOUT'])
@@ -1681,7 +1790,6 @@ def fetch_project_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
 
     # tlsx TLS certificate grab
     settings['TLSX_ENABLED'] = project.get('tlsxEnabled', DEFAULT_SETTINGS['TLSX_ENABLED'])
-    settings['TLSX_DOCKER_IMAGE'] = project.get('tlsxDockerImage', DEFAULT_SETTINGS['TLSX_DOCKER_IMAGE'])
     settings['TLSX_SCAN_MODE'] = project.get('tlsxScanMode', DEFAULT_SETTINGS['TLSX_SCAN_MODE'])
     settings['TLSX_CONCURRENCY'] = project.get('tlsxConcurrency', DEFAULT_SETTINGS['TLSX_CONCURRENCY'])
     settings['TLSX_TIMEOUT'] = project.get('tlsxTimeout', DEFAULT_SETTINGS['TLSX_TIMEOUT'])
@@ -1722,12 +1830,10 @@ def fetch_project_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
     settings['AI_SURFACE_RECON_VECTOR_DB_READ_ENABLED'] = project.get('aiSurfaceReconVectorDbReadEnabled', DEFAULT_SETTINGS['AI_SURFACE_RECON_VECTOR_DB_READ_ENABLED'])
     settings['AI_SURFACE_RECON_JULIUS_PROBE_PACK_ENABLED'] = project.get('aiSurfaceReconJuliusProbePackEnabled', DEFAULT_SETTINGS['AI_SURFACE_RECON_JULIUS_PROBE_PACK_ENABLED'])
     settings['AI_SURFACE_RECON_LATENCY_BASELINE_ENABLED'] = project.get('aiSurfaceReconLatencyBaselineEnabled', DEFAULT_SETTINGS['AI_SURFACE_RECON_LATENCY_BASELINE_ENABLED'])
-    settings['AI_SURFACE_RECON_CACHE_ENABLED'] = project.get('aiSurfaceReconCacheEnabled', DEFAULT_SETTINGS['AI_SURFACE_RECON_CACHE_ENABLED'])
     settings['AI_SURFACE_RECON_PROBE_PACK_VERSION'] = project.get('aiSurfaceReconProbePackVersion', DEFAULT_SETTINGS['AI_SURFACE_RECON_PROBE_PACK_VERSION'])
 
     # Katana Web Crawler
     settings['KATANA_ENABLED'] = project.get('katanaEnabled', DEFAULT_SETTINGS['KATANA_ENABLED'])
-    settings['KATANA_DOCKER_IMAGE'] = project.get('katanaDockerImage', DEFAULT_SETTINGS['KATANA_DOCKER_IMAGE'])
     settings['KATANA_DEPTH'] = project.get('katanaDepth', DEFAULT_SETTINGS['KATANA_DEPTH'])
     settings['KATANA_MAX_URLS'] = project.get('katanaMaxUrls', DEFAULT_SETTINGS['KATANA_MAX_URLS'])
     settings['KATANA_RATE_LIMIT'] = project.get('katanaRateLimit', DEFAULT_SETTINGS['KATANA_RATE_LIMIT'])
@@ -1751,7 +1857,6 @@ def fetch_project_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
 
     # ZAP Ajax Spider Browser Crawler
     settings['ZAP_AJAX_SPIDER_ENABLED'] = project.get('zapAjaxSpiderEnabled', DEFAULT_SETTINGS['ZAP_AJAX_SPIDER_ENABLED'])
-    settings['ZAP_AJAX_SPIDER_DOCKER_IMAGE'] = project.get('zapAjaxSpiderDockerImage', DEFAULT_SETTINGS['ZAP_AJAX_SPIDER_DOCKER_IMAGE'])
     settings['ZAP_AJAX_SPIDER_SEED_MODE'] = project.get('zapAjaxSpiderSeedMode', DEFAULT_SETTINGS['ZAP_AJAX_SPIDER_SEED_MODE'])
     settings['ZAP_AJAX_SPIDER_MAX_DURATION'] = project.get('zapAjaxSpiderMaxDuration', DEFAULT_SETTINGS['ZAP_AJAX_SPIDER_MAX_DURATION'])
     settings['ZAP_AJAX_SPIDER_MAX_CRAWL_DEPTH'] = project.get('zapAjaxSpiderMaxCrawlDepth', DEFAULT_SETTINGS['ZAP_AJAX_SPIDER_MAX_CRAWL_DEPTH'])
@@ -1769,10 +1874,10 @@ def fetch_project_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
     settings['ZAP_AJAX_SPIDER_EXCLUDE_PATTERNS'] = project.get('zapAjaxSpiderExcludePatterns', DEFAULT_SETTINGS['ZAP_AJAX_SPIDER_EXCLUDE_PATTERNS'])
     settings['ZAP_AJAX_SPIDER_MAX_URLS'] = project.get('zapAjaxSpiderMaxUrls', DEFAULT_SETTINGS['ZAP_AJAX_SPIDER_MAX_URLS'])
     settings['ZAP_AJAX_SPIDER_PARALLELISM'] = project.get('zapAjaxSpiderParallelism', DEFAULT_SETTINGS['ZAP_AJAX_SPIDER_PARALLELISM'])
+    settings['ZAP_AJAX_SPIDER_MAX_SEEDS'] = project.get('zapAjaxSpiderMaxSeeds', DEFAULT_SETTINGS['ZAP_AJAX_SPIDER_MAX_SEEDS'])
 
     # Hakrawler Web Crawler
     settings['HAKRAWLER_ENABLED'] = project.get('hakrawlerEnabled', DEFAULT_SETTINGS['HAKRAWLER_ENABLED'])
-    settings['HAKRAWLER_DOCKER_IMAGE'] = project.get('hakrawlerDockerImage', DEFAULT_SETTINGS['HAKRAWLER_DOCKER_IMAGE'])
     settings['HAKRAWLER_DEPTH'] = project.get('hakrawlerDepth', DEFAULT_SETTINGS['HAKRAWLER_DEPTH'])
     settings['HAKRAWLER_THREADS'] = project.get('hakrawlerThreads', DEFAULT_SETTINGS['HAKRAWLER_THREADS'])
     settings['HAKRAWLER_TIMEOUT'] = project.get('hakrawlerTimeout', DEFAULT_SETTINGS['HAKRAWLER_TIMEOUT'])
@@ -1792,7 +1897,6 @@ def fetch_project_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
     settings['JSLUICE_CONCURRENCY'] = project.get('jsluiceConcurrency', DEFAULT_SETTINGS['JSLUICE_CONCURRENCY'])
     settings['JSLUICE_PARALLELISM'] = project.get('jsluiceParallelism', DEFAULT_SETTINGS['JSLUICE_PARALLELISM'])
     settings['JSLUICE_VERIFY_URLS'] = project.get('jsluiceVerifyUrls', DEFAULT_SETTINGS['JSLUICE_VERIFY_URLS'])
-    settings['JSLUICE_VERIFY_DOCKER_IMAGE'] = project.get('jsluiceVerifyDockerImage', DEFAULT_SETTINGS['JSLUICE_VERIFY_DOCKER_IMAGE'])
     settings['JSLUICE_VERIFY_TIMEOUT'] = project.get('jsluiceVerifyTimeout', DEFAULT_SETTINGS['JSLUICE_VERIFY_TIMEOUT'])
     settings['JSLUICE_VERIFY_RATE_LIMIT'] = project.get('jsluiceVerifyRateLimit', DEFAULT_SETTINGS['JSLUICE_VERIFY_RATE_LIMIT'])
     settings['JSLUICE_VERIFY_THREADS'] = project.get('jsluiceVerifyThreads', DEFAULT_SETTINGS['JSLUICE_VERIFY_THREADS'])
@@ -1820,6 +1924,8 @@ def fetch_project_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
     settings['JS_RECON_CONCURRENCY'] = project.get('jsReconConcurrency', DEFAULT_SETTINGS['JS_RECON_CONCURRENCY'])
     settings['JS_RECON_VALIDATE_KEYS'] = project.get('jsReconValidateKeys', DEFAULT_SETTINGS['JS_RECON_VALIDATE_KEYS'])
     settings['JS_RECON_VALIDATION_TIMEOUT'] = project.get('jsReconValidationTimeout', DEFAULT_SETTINGS['JS_RECON_VALIDATION_TIMEOUT'])
+    settings['JS_RECON_TRUFFLEHOG_ENABLED'] = project.get('jsReconTrufflehogEnabled', DEFAULT_SETTINGS['JS_RECON_TRUFFLEHOG_ENABLED'])
+    settings['JS_RECON_TRUFFLEHOG_RESULTS'] = project.get('jsReconTrufflehogResults') or DEFAULT_SETTINGS['JS_RECON_TRUFFLEHOG_RESULTS']
     settings['JS_RECON_EXTRACT_ENDPOINTS'] = project.get('jsReconExtractEndpoints', DEFAULT_SETTINGS['JS_RECON_EXTRACT_ENDPOINTS'])
     settings['JS_RECON_REGEX_PATTERNS'] = project.get('jsReconRegexPatterns', DEFAULT_SETTINGS['JS_RECON_REGEX_PATTERNS'])
     settings['JS_RECON_SOURCE_MAPS'] = project.get('jsReconSourceMaps', DEFAULT_SETTINGS['JS_RECON_SOURCE_MAPS'])
@@ -1831,8 +1937,6 @@ def fetch_project_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
     settings['JS_RECON_INCLUDE_FRAMEWORK_JS'] = project.get('jsReconIncludeFrameworkJs', DEFAULT_SETTINGS['JS_RECON_INCLUDE_FRAMEWORK_JS'])
     settings['JS_RECON_INCLUDE_ARCHIVED_JS'] = project.get('jsReconIncludeArchivedJs', DEFAULT_SETTINGS['JS_RECON_INCLUDE_ARCHIVED_JS'])
     settings['JS_RECON_MIN_CONFIDENCE'] = project.get('jsReconMinConfidence', DEFAULT_SETTINGS['JS_RECON_MIN_CONFIDENCE'])
-    settings['JS_RECON_STANDALONE_CRAWL_DEPTH'] = project.get('jsReconStandaloneCrawlDepth', DEFAULT_SETTINGS['JS_RECON_STANDALONE_CRAWL_DEPTH'])
-    settings['JS_RECON_STANDALONE_CRAWL_SCOPE'] = project.get('jsReconStandaloneCrawlScope', DEFAULT_SETTINGS['JS_RECON_STANDALONE_CRAWL_SCOPE'])
     settings['JS_RECON_UPLOADED_FILES'] = project.get('jsReconUploadedFiles', DEFAULT_SETTINGS['JS_RECON_UPLOADED_FILES'])
     settings['JS_RECON_CUSTOM_PATTERNS'] = project.get('jsReconCustomPatterns', DEFAULT_SETTINGS['JS_RECON_CUSTOM_PATTERNS'])
     settings['JS_RECON_CUSTOM_SOURCEMAP_PATHS'] = project.get('jsReconCustomSourcemapPaths', DEFAULT_SETTINGS['JS_RECON_CUSTOM_SOURCEMAP_PATHS'])
@@ -1888,7 +1992,6 @@ def fetch_project_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
 
     # GAU Passive URL Discovery
     settings['GAU_ENABLED'] = project.get('gauEnabled', DEFAULT_SETTINGS['GAU_ENABLED'])
-    settings['GAU_DOCKER_IMAGE'] = project.get('gauDockerImage', DEFAULT_SETTINGS['GAU_DOCKER_IMAGE'])
     settings['GAU_PROVIDERS'] = project.get('gauProviders', DEFAULT_SETTINGS['GAU_PROVIDERS'])
     settings['GAU_MAX_URLS'] = project.get('gauMaxUrls', DEFAULT_SETTINGS['GAU_MAX_URLS'])
     settings['GAU_TIMEOUT'] = project.get('gauTimeout', DEFAULT_SETTINGS['GAU_TIMEOUT'])
@@ -1897,7 +2000,6 @@ def fetch_project_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
     settings['GAU_YEAR_RANGE'] = project.get('gauYearRange', DEFAULT_SETTINGS['GAU_YEAR_RANGE'])
     settings['GAU_VERBOSE'] = project.get('gauVerbose', DEFAULT_SETTINGS['GAU_VERBOSE'])
     settings['GAU_VERIFY_URLS'] = project.get('gauVerifyUrls', DEFAULT_SETTINGS['GAU_VERIFY_URLS'])
-    settings['GAU_VERIFY_DOCKER_IMAGE'] = project.get('gauVerifyDockerImage', DEFAULT_SETTINGS['GAU_VERIFY_DOCKER_IMAGE'])
     settings['GAU_VERIFY_TIMEOUT'] = project.get('gauVerifyTimeout', DEFAULT_SETTINGS['GAU_VERIFY_TIMEOUT'])
     settings['GAU_VERIFY_RATE_LIMIT'] = project.get('gauVerifyRateLimit', DEFAULT_SETTINGS['GAU_VERIFY_RATE_LIMIT'])
     settings['GAU_VERIFY_THREADS'] = project.get('gauVerifyThreads', DEFAULT_SETTINGS['GAU_VERIFY_THREADS'])
@@ -1988,6 +2090,14 @@ def fetch_project_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
     settings['SECURITY_CHECK_CSP_UNSAFE_INLINE'] = project.get('securityCheckCspUnsafeInline', DEFAULT_SETTINGS['SECURITY_CHECK_CSP_UNSAFE_INLINE'])
     settings['SECURITY_CHECK_INSECURE_FORM_ACTION'] = project.get('securityCheckInsecureFormAction', DEFAULT_SETTINGS['SECURITY_CHECK_INSECURE_FORM_ACTION'])
     settings['SECURITY_CHECK_NO_RATE_LIMITING'] = project.get('securityCheckNoRateLimiting', DEFAULT_SETTINGS['SECURITY_CHECK_NO_RATE_LIMITING'])
+    settings['SECURITY_CHECK_OPEN_CONSOLES'] = project.get('securityCheckOpenConsoles', DEFAULT_SETTINGS['SECURITY_CHECK_OPEN_CONSOLES'])
+    settings['SECURITY_CHECK_DEBUG_PAGES'] = project.get('securityCheckDebugPages', DEFAULT_SETTINGS['SECURITY_CHECK_DEBUG_PAGES'])
+    settings['SECURITY_CHECK_UNFINISHED_INSTALLERS'] = project.get('securityCheckUnfinishedInstallers', DEFAULT_SETTINGS['SECURITY_CHECK_UNFINISHED_INSTALLERS'])
+    settings['SECURITY_CHECK_DEV_SERVERS'] = project.get('securityCheckDevServers', DEFAULT_SETTINGS['SECURITY_CHECK_DEV_SERVERS'])
+    settings['SECURITY_CHECK_DIRECTORY_LISTING'] = project.get('securityCheckDirectoryListing', DEFAULT_SETTINGS['SECURITY_CHECK_DIRECTORY_LISTING'])
+    settings['SECURITY_CHECK_DEFACED_PAGES'] = project.get('securityCheckDefacedPages', DEFAULT_SETTINGS['SECURITY_CHECK_DEFACED_PAGES'])
+    settings['SECURITY_CHECK_TAKEOVER_ERROR_PAGES'] = project.get('securityCheckTakeoverErrorPages', DEFAULT_SETTINGS['SECURITY_CHECK_TAKEOVER_ERROR_PAGES'])
+    settings['SECURITY_CHECK_TEST_CERTIFICATES'] = project.get('securityCheckTestCertificates', DEFAULT_SETTINGS['SECURITY_CHECK_TEST_CERTIFICATES'])
     settings['SECURITY_CHECK_TIMEOUT'] = project.get('securityCheckTimeout', DEFAULT_SETTINGS['SECURITY_CHECK_TIMEOUT'])
     settings['SECURITY_CHECK_MAX_WORKERS'] = project.get('securityCheckMaxWorkers', DEFAULT_SETTINGS['SECURITY_CHECK_MAX_WORKERS'])
 
@@ -1996,6 +2106,7 @@ def fetch_project_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
     settings['ORIGIN_DISCOVERY_KEYLESS'] = project.get('originDiscoveryKeyless', DEFAULT_SETTINGS['ORIGIN_DISCOVERY_KEYLESS'])
     settings['ORIGIN_DISCOVERY_SCANNERS'] = project.get('originDiscoveryScanners', DEFAULT_SETTINGS['ORIGIN_DISCOVERY_SCANNERS'])
     settings['ORIGIN_DISCOVERY_PASSIVE_DNS'] = project.get('originDiscoveryPassiveDns', DEFAULT_SETTINGS['ORIGIN_DISCOVERY_PASSIVE_DNS'])
+    settings['ORIGIN_DISCOVERY_URLSCAN'] = project.get('originDiscoveryUrlscan', DEFAULT_SETTINGS['ORIGIN_DISCOVERY_URLSCAN'])
     settings['ORIGIN_DISCOVERY_MAX_CANDIDATES'] = project.get('originDiscoveryMaxCandidates', DEFAULT_SETTINGS['ORIGIN_DISCOVERY_MAX_CANDIDATES'])
     settings['ORIGIN_DISCOVERY_MAX_SEARCH_CALLS'] = project.get('originDiscoveryMaxSearchCalls', DEFAULT_SETTINGS['ORIGIN_DISCOVERY_MAX_SEARCH_CALLS'])
     settings['ORIGIN_DISCOVERY_THRESHOLD'] = project.get('originDiscoveryThreshold', DEFAULT_SETTINGS['ORIGIN_DISCOVERY_THRESHOLD'])
@@ -2013,6 +2124,16 @@ def fetch_project_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
     # URLScan.io Passive Enrichment
     settings['URLSCAN_ENABLED'] = project.get('urlscanEnabled', DEFAULT_SETTINGS['URLSCAN_ENABLED'])
     settings['URLSCAN_MAX_RESULTS'] = project.get('urlscanMaxResults', DEFAULT_SETTINGS['URLSCAN_MAX_RESULTS'])
+    settings['URLSCAN_MAX_SEARCHES'] = project.get('urlscanMaxSearches', DEFAULT_SETTINGS['URLSCAN_MAX_SEARCHES'])
+    settings['URLSCAN_INJECT_MAX_AGE_DAYS'] = project.get('urlscanInjectMaxAgeDays', DEFAULT_SETTINGS['URLSCAN_INJECT_MAX_AGE_DAYS'])
+    settings['URLSCAN_MAX_INJECTED_HOSTS'] = project.get('urlscanMaxInjectedHosts', DEFAULT_SETTINGS['URLSCAN_MAX_INJECTED_HOSTS'])
+    settings['URLSCAN_LEAKED_LINKS'] = project.get('urlscanLeakedLinks', DEFAULT_SETTINGS['URLSCAN_LEAKED_LINKS'])
+    settings['URLSCAN_SECRETS_IN_URLS'] = project.get('urlscanSecretsInUrls', DEFAULT_SETTINGS['URLSCAN_SECRETS_IN_URLS'])
+    settings['URLSCAN_SENSITIVE_FILES'] = project.get('urlscanSensitiveFiles', DEFAULT_SETTINGS['URLSCAN_SENSITIVE_FILES'])
+    settings['URLSCAN_DOCUMENT_LINKS'] = project.get('urlscanDocumentLinks', DEFAULT_SETTINGS['URLSCAN_DOCUMENT_LINKS'])
+    settings['URLSCAN_REDIRECT_SEARCH'] = project.get('urlscanRedirectSearch', DEFAULT_SETTINGS['URLSCAN_REDIRECT_SEARCH'])
+    settings['URLSCAN_TAKEOVER_PAGES'] = project.get('urlscanTakeoverPages', DEFAULT_SETTINGS['URLSCAN_TAKEOVER_PAGES'])
+    settings['URLSCAN_PROBLEM_PAGES'] = project.get('urlscanProblemPages', DEFAULT_SETTINGS['URLSCAN_PROBLEM_PAGES'])
 
     # OSINT & Threat Intelligence Enrichment
     settings['OSINT_ENRICHMENT_ENABLED'] = project.get('osintEnrichmentEnabled', DEFAULT_SETTINGS['OSINT_ENRICHMENT_ENABLED'])
@@ -2034,7 +2155,6 @@ def fetch_project_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
     settings['ZOOMEYE_WORKERS'] = project.get('zoomEyeWorkers', DEFAULT_SETTINGS['ZOOMEYE_WORKERS'])
     settings['UNCOVER_ENABLED'] = project.get('uncoverEnabled', DEFAULT_SETTINGS['UNCOVER_ENABLED'])
     settings['UNCOVER_MAX_RESULTS'] = int(project.get('uncoverMaxResults', DEFAULT_SETTINGS['UNCOVER_MAX_RESULTS']) or DEFAULT_SETTINGS['UNCOVER_MAX_RESULTS'])
-    settings['UNCOVER_DOCKER_IMAGE'] = project.get('uncoverDockerImage', DEFAULT_SETTINGS['UNCOVER_DOCKER_IMAGE'])
 
     # Subdomain Discovery Tool Toggles
     settings['SUBDOMAIN_DISCOVERY_ENABLED'] = project.get('subdomainDiscoveryEnabled', DEFAULT_SETTINGS['SUBDOMAIN_DISCOVERY_ENABLED'])
@@ -2061,18 +2181,15 @@ def fetch_project_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
     settings['KNOCKPY_RECON_MAX_RESULTS'] = project.get('knockpyReconMaxResults', DEFAULT_SETTINGS['KNOCKPY_RECON_MAX_RESULTS'])
     settings['SUBFINDER_ENABLED'] = project.get('subfinderEnabled', DEFAULT_SETTINGS['SUBFINDER_ENABLED'])
     settings['SUBFINDER_MAX_RESULTS'] = project.get('subfinderMaxResults', DEFAULT_SETTINGS['SUBFINDER_MAX_RESULTS'])
-    settings['SUBFINDER_DOCKER_IMAGE'] = project.get('subfinderDockerImage', DEFAULT_SETTINGS['SUBFINDER_DOCKER_IMAGE'])
     settings['AMASS_ENABLED'] = project.get('amassEnabled', DEFAULT_SETTINGS['AMASS_ENABLED'])
     settings['AMASS_MAX_RESULTS'] = project.get('amassMaxResults', DEFAULT_SETTINGS['AMASS_MAX_RESULTS'])
     settings['AMASS_TIMEOUT'] = project.get('amassTimeout', DEFAULT_SETTINGS['AMASS_TIMEOUT'])
     settings['AMASS_ACTIVE'] = project.get('amassActive', DEFAULT_SETTINGS['AMASS_ACTIVE'])
     settings['AMASS_BRUTE'] = project.get('amassBrute', DEFAULT_SETTINGS['AMASS_BRUTE'])
     settings['AMASS_BRUTE_WORDLISTS'] = project.get('amassBruteWordlists', DEFAULT_SETTINGS['AMASS_BRUTE_WORDLISTS'])
-    settings['AMASS_DOCKER_IMAGE'] = project.get('amassDockerImage', DEFAULT_SETTINGS['AMASS_DOCKER_IMAGE'])
 
     # Puredns (wildcard filtering)
     settings['PUREDNS_ENABLED'] = project.get('purednsEnabled', DEFAULT_SETTINGS['PUREDNS_ENABLED'])
-    settings['PUREDNS_DOCKER_IMAGE'] = project.get('purednsDockerImage', DEFAULT_SETTINGS['PUREDNS_DOCKER_IMAGE'])
     settings['PUREDNS_THREADS'] = project.get('purednsThreads', DEFAULT_SETTINGS['PUREDNS_THREADS'])
     settings['PUREDNS_RATE_LIMIT'] = project.get('purednsRateLimit', DEFAULT_SETTINGS['PUREDNS_RATE_LIMIT'])
     settings['PUREDNS_WILDCARD_BATCH'] = project.get('purednsWildcardBatch', DEFAULT_SETTINGS['PUREDNS_WILDCARD_BATCH'])
@@ -2234,7 +2351,6 @@ def fetch_project_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
 
     # GraphQL Cop (external scanner) - Phase 2 §17
     settings['GRAPHQL_COP_ENABLED'] = project.get('graphqlCopEnabled', DEFAULT_SETTINGS['GRAPHQL_COP_ENABLED'])
-    settings['GRAPHQL_COP_DOCKER_IMAGE'] = project.get('graphqlCopDockerImage', DEFAULT_SETTINGS['GRAPHQL_COP_DOCKER_IMAGE'])
     settings['GRAPHQL_COP_TIMEOUT'] = project.get('graphqlCopTimeout', DEFAULT_SETTINGS['GRAPHQL_COP_TIMEOUT'])
     settings['GRAPHQL_COP_FORCE_SCAN'] = project.get('graphqlCopForceScan', DEFAULT_SETTINGS['GRAPHQL_COP_FORCE_SCAN'])
     settings['GRAPHQL_COP_DEBUG'] = project.get('graphqlCopDebug', DEFAULT_SETTINGS['GRAPHQL_COP_DEBUG'])
@@ -2253,7 +2369,6 @@ def fetch_project_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
 
     # Web Cache Poisoning
     settings['WEB_CACHE_POISON_ENABLED'] = project.get('webCachePoisonEnabled', DEFAULT_SETTINGS['WEB_CACHE_POISON_ENABLED'])
-    settings['WEB_CACHE_POISON_DOCKER_IMAGE'] = project.get('webCachePoisonDockerImage', DEFAULT_SETTINGS['WEB_CACHE_POISON_DOCKER_IMAGE'])
     settings['WEB_CACHE_POISON_SCAN_PROFILE'] = project.get('webCachePoisonScanProfile', DEFAULT_SETTINGS['WEB_CACHE_POISON_SCAN_PROFILE'])
     settings['WEB_CACHE_POISON_TIMEOUT'] = project.get('webCachePoisonTimeout', DEFAULT_SETTINGS['WEB_CACHE_POISON_TIMEOUT'])
     settings['WEB_CACHE_POISON_TIMEOUT_PER_REQ'] = project.get('webCachePoisonTimeoutPerReq', DEFAULT_SETTINGS['WEB_CACHE_POISON_TIMEOUT_PER_REQ'])
@@ -2299,7 +2414,7 @@ def fetch_project_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
     # RoE: cap every rate the engagement ceiling applies to.
     apply_roe_rate_cap(settings)
 
-    # V3: reject any attacker-influenced tool Docker image before it can reach
+    # V3: every tool Docker image is the shipped one before it can reach
     # `docker run` on the host daemon.
     sanitize_image_settings(settings)
 
@@ -2387,8 +2502,10 @@ def fetch_node_filters(project_id: str, webapp_url: str | None = None) -> dict |
     scan start, so it never applies rules older than the operator's latest save:
     a long partial recon must not undo an apply made while it ran.
 
-    Returns None when the project has no filters. Raises on a failed request,
-    and the caller treats that as "filter nothing", never as "no exemptions".
+    Returns None when the project has no filters. Raises on a failed request, a
+    refused job credential included (a scan resumed after its credential expired):
+    the sweep records that as its error and leaves every mute state as it was,
+    never reading it as "no filters" or "no exemptions".
     """
     import requests
 
@@ -2396,8 +2513,8 @@ def fetch_node_filters(project_id: str, webapp_url: str | None = None) -> dict |
     if not project_id or not webapp_url:
         return None
     url = f"{webapp_url.rstrip('/')}/api/projects/{project_id}"
-    headers = {"X-Internal-Key": (os.environ.get("SCANNER_API_KEY") or os.environ.get("INTERNAL_API_KEY", ""))}
-    response = requests.get(url, timeout=30, headers=headers)
+    from recon.helpers.scan_auth import scan_auth_headers
+    response = requests.get(url, timeout=30, headers=scan_auth_headers())
     response.raise_for_status()
     node_filter = response.json().get('nodeFilter')
     if node_filter is None:
@@ -2438,6 +2555,7 @@ def get_settings() -> dict[str, Any]:
     # stealth makes FFUF_AI_EXTENSIONS moot). Both functions are pure and
     # idempotent.
     settings = apply_stealth_overrides(settings)
+    settings = apply_ip_hostname_overrides(settings)
     settings = apply_ai_pipeline_overrides(settings)
     # The RoE ceiling again, after stealth: the stealth profile `set`s some
     # roe_capped rates (naabu 10, nuclei 5), which would otherwise overwrite the
@@ -2475,6 +2593,59 @@ def reload_settings() -> dict[str, Any]:
     global _settings
     _settings = get_settings()
     return _settings
+
+
+# =============================================================================
+# HOSTNAMES ON TARGET IPS: THE SETTINGS THE MODE FORCES
+# =============================================================================
+
+#: Per mode, the settings that would look up or send a name the mode does not
+#: allow, with the value forced. tlsx -rps sends each IP's PTR answer as SNI,
+#: which no mode allows: a name reaches a tool only after the selection rule
+#: admitted it. ip_only sends nothing name-related at all (I-7), so it also stops
+#: Shodan's reverse DNS and the graph names vhost/SNI would try on target IPs.
+#: An unknown mode gets the ip_only row. The webapp's copy
+#: (webapp/src/lib/ipHostnameOverrides.ts) is pinned to this table by
+#: recon/tests/test_ip_hostname_overrides.py.
+_IP_HOSTNAME_FORCED: dict[str, dict[str, Any]] = {
+    'ip_only': {
+        'TLSX_REV_PTR_SNI': False,
+        'SHODAN_REVERSE_DNS': False,
+        'VHOST_SNI_USE_GRAPH_CANDIDATES': False,
+    },
+    'record_only': {'TLSX_REV_PTR_SNI': False},
+    'record_filter': {'TLSX_REV_PTR_SNI': False},
+    'scan_all': {'TLSX_REV_PTR_SNI': False},
+}
+
+
+def ip_hostname_overrides(settings: dict[str, Any]) -> dict[str, Any]:
+    """{runtime key: forced value} for this run's hostname mode; empty outside
+    IP mode. The one answer both apply_ip_hostname_overrides and the
+    "(forced by ...)" marker of print_effective_settings use."""
+    if not settings.get('IP_MODE'):
+        return {}
+    mode = settings.get('IP_HOSTNAME_MODE')
+    return dict(_IP_HOSTNAME_FORCED.get(mode, _IP_HOSTNAME_FORCED['ip_only']))
+
+
+def apply_ip_hostname_overrides(settings: dict[str, Any]) -> dict[str, Any]:
+    """Force the settings the hostname mode does not allow (pure: a new dict).
+
+    Applied after the stealth profile, so neither stealth nor a stored toggle
+    can turn back on what the mode forbids; every forced value only removes a
+    name lookup or a name sent to a target, so the later passes (RoE cap,
+    memory governor) have nothing to undo.
+    """
+    forced = ip_hostname_overrides(settings)
+    if not forced:
+        return settings
+    out = dict(settings)
+    for key, value in forced.items():
+        if out.get(key) != value:
+            logger.info(f"Hostnames on target IPs ({settings.get('IP_HOSTNAME_MODE')}) forces {key}={value}")
+        out[key] = value
+    return out
 
 
 # =============================================================================

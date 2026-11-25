@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { guardProject } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
 import { withRouteErrors } from '@/lib/routeErrors'
 import { agentErrorResponse, callAgent } from '../../../../agentProxy'
 
@@ -11,8 +11,8 @@ export const POST = withRouteErrors(FAILED, async (
 ) => {
   const { jobId } = await params
   const projectId = request.nextUrl.searchParams.get('projectId')
-  const __denied = await guardProject(projectId || '')
-  if (__denied) return __denied
+  const auth = await requirePermission(request, 'workspace:write', { projectId: projectId || '' })
+  if (auth instanceof NextResponse) return auth
 
   if (!projectId) {
     return NextResponse.json({ error: 'projectId required' }, { status: 400 })
@@ -21,8 +21,9 @@ export const POST = withRouteErrors(FAILED, async (
     return NextResponse.json({ error: 'jobId required' }, { status: 400 })
   }
 
+  // The viewer: another person's job is the agent's "unknown job" (G-10).
   const call = await callAgent(
-    `/workspace/jobs/${encodeURIComponent(jobId)}/cancel?projectId=${encodeURIComponent(projectId)}`,
+    `/workspace/jobs/${encodeURIComponent(jobId)}/cancel?projectId=${encodeURIComponent(projectId)}&userId=${encodeURIComponent(auth.effective.userId)}`,
     { method: 'POST' },
     FAILED,
   )

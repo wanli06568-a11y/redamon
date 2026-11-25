@@ -6,7 +6,7 @@
   <b><i><big><big>Unmask the hidden before the world does</big></big></i></b>
 </p>
 <p align="center" style="font-size: 120%;">
-  <b>RedAmon is an open-source, self-hosted AI penetration testing framework</b> that maps your attack surface into a graph, autonomously exploits it from a Kali sandbox with human approval gates, and opens pull requests that fix what it finds. From first packet to merged patch, with human oversight at every critical step.
+  <b>RedAmon is a next-generation, enterprise-grade platform for AI-driven penetration testing, at the forefront of agentic offensive security.</b> It is self-hosted and supports multiple users and tenants, with role-based access control, Rules of Engagement enforcement and append-only audit trails. Security teams can run full-scope assessments on infrastructure they control: the attack surface mapped as a graph, exploitation driven by an agent behind human approval gates, and fixes delivered as pull requests. Local models are supported when data must not leave your environment.
 </p>
 
 <br/>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="https://github.com/samugit83/redamon/stargazers"><img height="24" src="https://img.shields.io/github/stars/samugit83/redamon?style=flat&color=2E8B57&label=Stars" alt="GitHub Stars"/></a>
-  <img height="24" src="https://img.shields.io/badge/v7.5.0-release-2E8B57?style=flat" alt="Version 7.5.0"/>
+  <img height="24" src="https://img.shields.io/badge/v7.10.0-release-2E8B57?style=flat" alt="Version 7.10.0"/>
   <img height="24" src="https://img.shields.io/badge/WARNING-SECURITY%20TOOL-B22222?style=flat" alt="Security Tool Warning"/>
   <img height="24" src="https://img.shields.io/badge/LICENSE-MIT-4169A1?style=flat" alt="MIT License"/>
   <img height="24" src="https://img.shields.io/badge/AI-AUTONOMOUS%20AGENT-6A5ACD?style=flat&logo=openai&logoColor=white" alt="AI Powered"/>
@@ -147,9 +147,9 @@ That's it. No Node.js, Python, or security tools needed on your host.
 | **RAM** | 7 GB | 10 GB (16 GB recommended) |
 | **Disk** | 80 GB free | 110 GB free |
 
-> **RAM is checked at start.** `./redamon.sh` refuses to start when the memory Docker can use does not cover the minimum of every service the profile runs (the memory allocator's per-service floors, see [README.MEMORY_GOVERNOR.md](docs/readmes/README.MEMORY_GOVERNOR.md)). With the default reserves that is about 6.5 GB for the core stack and about 9.6 GB with OpenVAS. `REDAMON_SKIP_RAM_GATE=1` skips the check.
+> **RAM is checked at start.** `./redamon.sh` refuses to start when the memory Docker can use does not cover the minimum of every service the profile runs (the memory allocator's per-service floors, see [README.MEMORY_GOVERNOR.md](docs/readmes/README.MEMORY_GOVERNOR.md)). With the default reserves that is about 6.1 GB for the core stack and about 9.4 GB with OpenVAS, including room in the scan pool for one Kali sandbox. `REDAMON_SKIP_RAM_GATE=1` skips the check.
 
-> **Without OpenVAS** runs 9 containers: webapp, postgres, neo4j, agent, kali-sandbox, recon-orchestrator, docker-broker (a filtering Docker-socket proxy that the recon orchestrator's spawned scan containers go through, so they can only launch the known tool images), and the plugin platform's plugin-runner and plugin-gateway.
+> **Without OpenVAS** runs 8 containers: webapp, postgres, neo4j, agent, recon-orchestrator, docker-broker (a filtering Docker-socket proxy that the recon orchestrator's spawned scan containers go through, so they can only launch the known tool images), and the plugin platform's plugin-runner and plugin-gateway. The Kali tools run in one sandbox container per person, which the recon orchestrator starts on first need and stops after 20 idle minutes, each admitted by the memory governor with a 1 GiB envelope ([README.KALI_SANDBOX.md](docs/readmes/README.KALI_SANDBOX.md)).
 > **With OpenVAS** adds 4 more runtime containers (gvmd, ospd-openvas, gvm-postgres, gvm-redis) plus ~8 one-shot data-init containers for vulnerability feeds (~170K+ NVTs). First launch takes ~30 minutes for GVM feed synchronization.
 > Dynamic recon and scan containers are spawned on-demand during operations and require additional resources.
 
@@ -158,8 +158,10 @@ That's it. No Node.js, Python, or security tools needed on your host.
 ### 1. Clone & Install
 
 ```bash
-git clone https://github.com/samugit83/redamon.git
+git clone --recurse-submodules https://github.com/samugit83/redamon.git
 cd redamon
+# Cloned without --recurse-submodules? `./redamon.sh install` fetches the docs AI Navigator
+# answers from (redamon.wiki); or by hand: git submodule update --init redamon.wiki
 
 # Without GVM (lighter, faster startup):
 ./redamon.sh install
@@ -185,7 +187,7 @@ At the end of the install (and on every `./redamon.sh up` or `./redamon.sh updat
 
 - **Admin name** -- display name shown in the UI (e.g. `Admin`, your name, anything you want).
 - **Admin email** -- used to log in at `http://localhost:3000/login`.
-- **Admin password** -- minimum 12 characters.
+- **Admin password** -- 12 characters to 72 bytes (bcrypt reads no further); the installer asks again for one outside that range.
 
 After creation, open **http://localhost:3000** and sign in with the email and password you just set.
 
@@ -195,7 +197,7 @@ After creation, open **http://localhost:3000** and sign in with the email and pa
 > ./redamon.sh create-admin
 > ```
 >
-> It waits for the webapp, then prompts for the same details. It is safe to re-run: reusing an existing admin's email resets that password, a new email adds another admin.
+> It waits for the webapp, then prompts for the same details. It is safe to re-run: reusing an existing admin's email resets that password and revokes that admin's MCP tokens (re-entering the same password changes nothing), a new email adds another admin. A member's email is refused: to promote that member on purpose, run `FORCE_PROMOTE=1 ./redamon.sh create-admin`.
 
 **What the admin can do:**
 - Switch between all users via the user dropdown in the header (including users without a password).
@@ -213,7 +215,17 @@ If you forget the admin password, reset it from the terminal:
 ./redamon.sh create-admin     # create the first admin, or reset an admin by re-entering its email
 ```
 
-Use `create-admin` when no admin exists yet (it upserts on email); `reset-password` only updates a user that already exists.
+Use `create-admin` when no admin exists yet; `reset-password` only updates a user that already exists, never changes its role, and revokes its MCP tokens. Both resets also sign that account out everywhere and re-enable it if it was disabled.
+
+**Root.** The first admin is the instance's Root: the one account no other admin can demote, disable, reset or act as, and the only one that manages other admins (with `RBAC_IDENTITY_ENABLED=true` in `.env`, the default; set it to `false` to turn it off). An install that already had admins gets one at the update (the oldest admin with a password), and `./redamon.sh update` confirms it. To make another account Root, or to get back in when Root's account is lost:
+
+```bash
+./redamon.sh set-root you@example.com
+```
+
+See [Identity & Access Management](https://github.com/samugit83/redamon/wiki/Identity-and-Access-Management) for Root, invites, account status and sessions.
+
+The lists above are the behaviour with the default permission sets. Identity (`RBAC_IDENTITY_ENABLED`), permission sets (`RBAC_PERMISSIONS_ENABLED`), project sharing (`RBAC_SHARING_ENABLED`, `RBAC_SHARING_WRITE_ENABLED`) and the IAM console (`RBAC_GOVERNANCE_ENABLED`) are on by default: `./redamon.sh` writes all five `true` into `.env` when they are missing and keeps any value you set, so `false` turns one off for good. Sharing also needs Root to turn on the sharing policy in the IAM console (**Instance**), which is off until then: see [Sharing Projects](https://github.com/samugit83/redamon/wiki/Sharing-Projects) and [IAM Console](https://github.com/samugit83/redamon/wiki/Identity-and-Access-Management#the-iam-console), and the [Changelog](CHANGELOG.md) for the order to turn them on.
 
 ### 3. Configure
 
@@ -221,7 +233,7 @@ Open **http://localhost:3000/settings** (gear icon in the header) to configure e
 
 - **LLM Providers** -- add API keys for OpenAI, Anthropic, OpenRouter, AWS Bedrock, or any OpenAI-compatible endpoint (Ollama, vLLM, Groq, etc.). Each provider can be tested before saving. The model selector in project settings **dynamically fetches** available models from configured providers.
 - **API Keys** -- Tavily, Shodan, SerpAPI, NVD, Vulners, URLScan, and threat intelligence keys (Censys, FOFA, OTX, Netlas, VirusTotal, ZoomEye, CriminalIP) to enable extended agent capabilities (web search, OSINT, CVE lookups, passive threat intel). **Uncover multi-engine search** keys (Quake, Hunter, PublicWWW, HunterHow, Google, Onyphe, Driftnet) expand target discovery across 13 search engines -- shared keys (Shodan, Censys, FOFA, etc.) are automatically reused. Supports **key rotation** -- configure multiple keys per tool with automatic round-robin rotation to avoid rate limits.
-- **Tunneling** -- configure ngrok or chisel for reverse shell tunneling. Changes apply immediately without container restarts.
+- **Tunneling** -- configure your own ngrok or chisel tunnel for reverse shells. It runs in your own Kali sandbox, so turning it on or changing it takes the Tunnels permission (`platform:tunnels`); turning it off does not. Changes apply without a container restart, and a sandbox that restarts comes back with the tunnel off. A chat uses it only when the project's Tunnel Provider names it too; it delivers to port 4444 inside your sandbox, and a chisel server serves one person.
 
 All settings are stored per-user in the database. See the **[AI Model Providers](https://github.com/samugit83/redamon/wiki/AI-Model-Providers)** wiki page for detailed setup instructions.
 
@@ -249,16 +261,18 @@ All lifecycle management is handled by a single script:
 
 | Command | Description |
 |---------|-------------|
-| **`./redamon.sh update`** | **Pull latest version, smart-rebuild only changed services (preserves your install-time GVM/KB choice)** |
+| **`./redamon.sh update`** | **Pull latest version, smart-rebuild only changed services (preserves your install-time GVM/KB choice), and apply a changed `.env` to the running services** |
 | `./redamon.sh up` | Start services (auto-detects GVM and KB mode from install) |
 | `./redamon.sh up dev` | Start in dev mode with hot-reload (auto-detects GVM and KB mode) |
-| `./redamon.sh down` | Stop services (preserves data) |
-| `./redamon.sh status` | Show running services, version, GVM mode, KB state, plugin platform state (and why it cannot run on this host, when it cannot) |
-| `./redamon.sh clean` | Remove containers + images, keep data |
+| `./redamon.sh down` | Stop services and this stack's Kali sandboxes, keeping their reverse-shell port holds (preserves data) |
+| `./redamon.sh status` | Show running services, version, GVM mode, KB state, plugin platform state (and why it cannot run on this host, when it cannot), and this stack's Kali sandboxes |
+| `./redamon.sh clean` | Remove containers + images (Kali sandboxes are stopped, keeping their port holds), keep data |
 | `./redamon.sh create-admin` | Create the admin login (or reset it) -- use if no prompt appeared at install |
 | `./redamon.sh reset-password` | Reset an existing user's password from the terminal |
+| `./redamon.sh set-root <email>` | Make that account the instance's Root, or confirm it (break-glass; moving Root signs both accounts out) |
+| `./redamon.sh update --preview` | Pull and build like `update`, print what it changes for the accounts, and restart nothing |
 | `./redamon.sh supply-chain-sync [ecosystems]` | Populate the offline OSV database for the supply-chain feature (default: `npm`; e.g. `npm PyPI Go`) |
-| `./redamon.sh purge` | Remove everything including all data |
+| `./redamon.sh purge` | Remove everything including all data, the Kali sandboxes' networks and their nuclei templates volume, every person's Kali output and template copies (`mcp/output/users`, `mcp/output/templates`) and the reverse-shell port holds |
 
 
 ### Updating to a New Version
@@ -317,10 +331,10 @@ Tool images are built automatically on first run if they don't exist yet. The de
 | `webapp/src/` (frontend code) | Nothing -- Next.js hot-reload handles it in dev mode |
 | `agentic/*.py` (agent Python code) | `docker compose build agent && docker compose up -d agent` (source is baked into the image, so `restart` alone won't pick up `.py` changes) |
 | `recon_orchestrator/*.py` | `docker compose restart recon-orchestrator` |
-| `mcp/servers/*.py` (MCP servers) | `docker compose restart kali-sandbox` |
+| `mcp/servers/*.py` (MCP servers) | Nothing -- each Kali sandbox mounts them read-only; within a minute a running sandbox on older server code is marked for replacement, stops once its current work ends, and the next use starts one on the new code |
 | `agentic/Dockerfile` or `agentic/requirements.txt` | `docker compose build agent && docker compose up -d agent` |
 | `recon_orchestrator/Dockerfile` or its `requirements.txt` | `docker compose build recon-orchestrator && docker compose up -d recon-orchestrator` |
-| `mcp/kali-sandbox/Dockerfile` | `docker compose build kali-sandbox && docker compose up -d kali-sandbox` |
+| `mcp/kali-sandbox/Dockerfile` | `docker compose --profile tools build kali-sandbox` (running sandboxes move to the new image the same way) |
 | `webapp/Dockerfile` or `webapp/package.json` | `docker compose build webapp && docker compose up -d webapp` |
 | `recon/Dockerfile` | `docker compose --profile tools build recon` |
 | `scanners/gvm_scan/Dockerfile` | `docker compose --profile tools build vuln-scanner` |
@@ -540,6 +554,7 @@ Everything runs on a **fan-out / fan-in** architecture: each phase fires as many
 | | **Endpoint AI Classifier** | Path + parameter classifier — tags `Endpoint.ai_interface_type` (`llm-chat`, `llm-completion`, `llm-embedding`, `llm-tool-call`, `sse-stream`, `mcp`, `llm-graphql`), `is_ai_rag_ingest`, `Parameter.is_ai_prompt_injectable` against catalogued AI signatures | Passive | Sequential (post-crawl) |
 | **JS Recon** | **JS Secret Detection** | 100 regex patterns + custom uploads | Passive | Parallel per file |
 | | **Key Validation** | 21 service validators (AWS, GitHub, Stripe, etc.) | Active | Rate-limited (1/sec/svc) |
+| | **TruffleHog Engine** | TruffleHog in a hardened sidecar over local copies of the JS, keys merged one per key (on by default for new projects; no network unless keys are validated) | Passive (Active with key validation) | Own worker, own budget |
 | | **Source Map Discovery** | Comment, header, path probing | Active | Per JS file |
 | | **Dependency Confusion** | npm registry check | Passive | Per scoped package |
 | | **Endpoint Extraction** | REST, GraphQL, WebSocket, router patterns | Passive | Per JS file |
@@ -616,7 +631,9 @@ A **LangGraph-based autonomous agent** implementing the ReAct pattern. It progre
 | **Intelligence** | **query_graph** | Neo4j graph queries -- primary source of truth for recon data | All | -- |
 | | **web_search** | Internet search via Tavily for CVE details, exploit PoCs, advisories | All | -- |
 | | **cve_intel** | ProjectDiscovery `vulnx` -- structured CVE intelligence aggregating NVD + CISA KEV + EPSS + HackerOne + GitHub PoCs + Nuclei template availability. 69 lucene-filterable fields. Optional PDCP key (per-user, anonymous mode = 10 req/min) | All | network_recon :8000 |
-| | **tradecraft_lookup** | User-curated catalog of trusted security knowledge URLs (HackTricks, PayloadsAllTheThings, CVE PoC repos, vendor blogs) -- 6 auto-detected resource types, sitemap-driven section pick, sqlite+disk cache | Exploit, Post | -- |
+| | **tradecraft_search** | Searches your Tradecraft library (the knowledge sites you added: HackTricks, PayloadsAllTheThings, CVE PoC archives, vendor docs, PDFs) by technique, CVE, product or tool, or browses a resource's tree -- no model call | All | -- |
+| | **tradecraft_lookup** | Reads one section of a library page by its page ID: the stored copy of a Stored resource, or the page live from its site | All | -- |
+| | **tradecraft_ask** | The Tradecraft librarian: for a vague need ("the WAF blocks SLEEP"), searches, reads the promising sections and answers up to three checked pages with exact excerpts, on your *Tradecraft librarian* model | All | -- |
 | | **shodan** | Shodan OSINT -- host details, reverse DNS, device search | Info, Exploit | -- |
 | | **google_dork** | Google dorking via SerpAPI -- exposed files, admin panels, directory listings | Info | -- |
 | **Recon & OSINT** | **execute_subfinder** | Passive subdomain enumeration via OSINT (CT logs, DNS datasets). No traffic to target | Info, Exploit | network_recon :8000 |
@@ -654,7 +671,7 @@ A **LangGraph-based autonomous agent** implementing the ReAct pattern. It progre
 | | **fs_mkdir** | Create directory, idempotent | All | -- (in-process) |
 | | **fs_chmod** | Change permission bits (octal `0o755` or symbolic `+x`) | All | -- (in-process) |
 | | **fs_symlink_create** | Create symlink, refuses endpoints that would escape the workspace | All | -- (in-process) |
-| | **fs_grep** | Ripgrep over workspace with regex, 30s timeout, 1000-match cap, works on in-flight job logs | All | -- (in-process) |
+| | **fs_grep** | Regex search over the workspace (Python `re` syntax, `{a,b}` globs, hidden and binary files skipped) in an isolated child process, 25s per search, 1000 matches per file, works on in-flight job logs | All | -- (in-process) |
 | | **fs_glob** | Glob pattern search sorted newest-first, capped 500 results | All | -- (in-process) |
 | | **fs_find** | Metadata search (name + mtime + size + type filters), 30s walk timeout, 5000-result ceiling | All | -- (in-process) |
 | | **fs_list** | Single-directory listing with type / size / mtime, capped 200 entries | All | -- (in-process) |
@@ -671,7 +688,7 @@ A **LangGraph-based autonomous agent** implementing the ReAct pattern. It progre
 | | **job_cancel** | Cancel a running job, status flips to `cancelled`, no-op on terminal jobs | All | -- (in-process) |
 | | **job_list** | List background jobs for the project, filter by `active=true` / `false` / omit for all | All | -- (in-process) |
 
-<sub>All MCP tools run inside a Kali Linux sandbox container. **Workspace FS** and **Background Jobs** tools run **in-process inside the agent container** and operate exclusively on the per-project workspace at `/workspace/<projectId>/` -- path validation rejects every traversal trick (project-id injection, symlink escape, zip-slip, tar-slip). See **[Agent Workspace wiki page](https://github.com/samugit83/redamon/wiki/Agent-Workspace)** for the full reference. Tools marked as dangerous require manual confirmation before execution. Stealth mode restricts active tools to passive-only or single-target operations. **Note:** WPScan is licensed under the [WPScan Public Source License](https://github.com/wpscanteam/wpscan/blob/master/LICENSE) (not MIT). Free for pentesting assessments and personal use; commercial use may require a separate license from [wpscan.com](https://wpscan.com).</sub>
+<sub>All MCP tools run inside the Kali Linux sandbox container of the person running the agent ([README.KALI_SANDBOX.md](docs/readmes/README.KALI_SANDBOX.md)). **Workspace FS** and **Background Jobs** tools run **in-process inside the agent container** and operate exclusively on the per-project workspace at `/workspace/<projectId>/` -- path validation rejects every traversal trick (project-id injection, symlink escape, zip-slip, tar-slip). See **[Agent Workspace wiki page](https://github.com/samugit83/redamon/wiki/Agent-Workspace)** for the full reference. Tools marked as dangerous require manual confirmation before execution. Stealth mode restricts active tools to passive-only or single-target operations. **Note:** WPScan is licensed under the [WPScan Public Source License](https://github.com/wpscanteam/wpscan/blob/master/LICENSE) (not MIT). Free for pentesting assessments and personal use; commercial use may require a separate license from [wpscan.com](https://wpscan.com).</sub>
 
 #### MCP Tool Plugins (extending the agent's tool arsenal)
 
@@ -683,17 +700,23 @@ Two paths: pick one of the **prefilled Quick-Add presets** (OSINT, threat-intel,
 
 ### MCP Server: Your Own Agent Connecting *Into* RedAmon
 
-The mirror image of the plugins above. Instead of RedAmon's agent reaching *out* to tools, **your** agent connects *in* and drives RedAmon: your Claude Code session, an internal triage assistant, a nightly CI job, anything that speaks the Model Context Protocol. Mint an access token in **Global Settings → MCP Server** and it gets **48 tools** behind **17 permissions**: list projects, read scan status and settings, query the attack-surface graph in plain English or raw Cypher, read findings / suppressed findings / remediations, see why a finding ranks where it does and read its evidence, submit a quoted evidence review (RedAmon recomputes the score; the agent never sets one), record a triage verdict, start or stop a Priority Board run (spaced and capped per project), mute and unmute findings behind their own opt-in permission, run saved graph views, compare saved scan versions, get an attack-surface overview, exploit paths and blast radius, start / stop / queue a recon run, open an engagement, manage recon presets, and (off by default, behind three independent switches) run a command in the Kali sandbox.
+The mirror image of the plugins above. Instead of RedAmon's agent reaching *out* to tools, **your** agent connects *in* and drives RedAmon: your Claude Code session, an internal triage assistant, a nightly CI job, anything that speaks the Model Context Protocol. Mint an access token in **Global Settings → MCP Server** and it gets **51 tools** behind **18 permissions**: list projects, read scan status and settings, query the attack-surface graph in plain English or raw Cypher, read findings / suppressed findings / remediations, see why a finding ranks where it does and read its evidence, submit a quoted evidence review (RedAmon recomputes the score; the agent never sets one), record a triage verdict, start or stop a Priority Board run (spaced and capped per project), mute and unmute findings behind their own opt-in permission, run saved graph views, compare saved scan versions, get an attack-surface overview, exploit paths and blast radius, start / stop / queue a recon run, open an engagement, manage recon presets, (off by default, behind three independent switches) run a command in the Kali sandbox, and (off by default) be the brain of a RedAmon chat with Agent in the Loop.
 
-The token acts as **you**, inside **your own projects**. It is re-checked on every call, so a revoke takes effect on the agent's next call rather than its next reconnect; every graph read is rewritten to match only your tenant's nodes and runs in a read-only Neo4j session; and every write is a positive allowlist. Deliberately not exposed: the agent chat, deleting projects, your API keys, re-pointing a project's target, the engagement record, Mute Rules, setting a finding's score directly, changing a verdict a person made in the app, and any graph write beyond verdicts, reviews, triage runs and (opt-in) mutes. `MCP_SERVER_ENABLED` is off after a normal install and refused over plain HTTP on a server deploy, and `MCP_DISABLED_TOOLS` withdraws a single misbehaving tool without taking the whole surface down.
+The token acts as **you**, inside **your own projects**. It is re-checked on every call, so a revoke takes effect on the agent's next call rather than its next reconnect; every graph read is rewritten to match only your tenant's nodes and runs in a read-only Neo4j session; and every write is a positive allowlist. Deliberately not exposed: the agent chat, deleting projects, your API keys, re-pointing a project's target, the engagement record, Mute Rules, setting a finding's score directly, changing a verdict a person made in the app, and any graph write beyond verdicts, reviews, triage runs and (opt-in) mutes. `./redamon.sh` turns `MCP_SERVER_ENABLED` on for a local install (nothing connects until you mint a token) and leaves it off on a single-host server deploy, where it is refused over plain HTTP. `MCP_DISABLED_TOOLS` withdraws a single misbehaving tool without taking the whole surface down.
 
 #### Agent Onboarding (teaching *your* agent how to use RedAmon)
 
-Connecting an agent tells it *that* the tools exist. It does not tell it what RedAmon is, what the recon pipeline produces, or which of the 48 tools to reach for first. **Agent Onboarding writes those instructions for you.** Pick one of **14 Agent Profiles** (bug bounty, penetration testing, continuous attack-surface monitoring, vulnerability management, triage assistance, asset inventory / CMDB, compliance evidence, DevSecOps CI gating, reporting, M&A and third-party risk, threat-intel correlation, SOC enrichment, research and training, or custom) and RedAmon ticks the permissions that job needs and generates a pack tailored to it: a `SKILL.md` plus reference files covering the operating model, the graph's shape, the tool sequence for that job, the traps specific to it, and tool by tool exactly what *this* token can and cannot do. The tool facts are read from the server's own live tool list at export time, so a pack can never describe a tool differently from how the server serves it. Clients that never load a skill file (Cursor, Windsurf, Cline, Goose, Gemini CLI, Codex CLI) receive a shorter version of the same guidance inline the moment they connect.
+Connecting an agent tells it *that* the tools exist. It does not tell it what RedAmon is, what the recon pipeline produces, or which of the 51 tools to reach for first. **Agent Onboarding writes those instructions for you.** Pick one of **15 Agent Profiles** (bug bounty, penetration testing, continuous attack-surface monitoring, vulnerability management, triage assistance, asset inventory / CMDB, compliance evidence, DevSecOps CI gating, reporting, M&A and third-party risk, threat-intel correlation, SOC enrichment, research and training, Agent in the Loop, or custom) and RedAmon ticks the permissions that job needs and generates a pack tailored to it: a `SKILL.md` plus reference files covering the operating model, the graph's shape, the tool sequence for that job, the traps specific to it, and tool by tool exactly what *this* token can and cannot do. The tool facts are read from the server's own live tool list at export time, so a pack can never describe a tool differently from how the server serves it. Clients that never load a skill file (Cursor, Windsurf, Cline, Goose, Gemini CLI) receive a shorter version of the same guidance inline the moment they connect.
 
 No profile ever ticks `kali:exec` or `recon:overwrite` for you, not even the ones that recommend them: a shell on a target-facing box and an irreversible graph wipe should never arrive as the side effect of choosing an item from a dropdown.
 
 > **Agent Skills teach RedAmon's agent. Agent Onboarding teaches yours.**
+
+#### Agent in the Loop (your Claude Code or Codex as RedAmon's brain)
+
+Pick **Agent in the Loop** as a chat's model and every reasoning step of that run goes to *your* agent instead of a provider: Claude Code or Codex claims each step over the MCP server, writes the decision, and RedAmon runs it with its own tools, graph and gates. No provider key is needed, your agent's own subscription does the thinking, and **every approval stays with you**: phase changes, questions and dangerous tools are answered in the RedAmon drawer, never over MCP, and dangerous tools ask you while the project's *Require Tool Confirmation* is on (turn it off for an unattended run, which the chat marks with a red risk icon). The token that drives it holds `agent:loop` and read permissions only. On by default with the MCP server (`./redamon.sh` writes both switches into `.env`); the onboarding pack for the *Agent in the Loop* profile ships the skill and the client settings for both clients.
+
+> **[Wiki: Agent in the Loop](https://github.com/samugit83/redamon/wiki/Agent-in-the-Loop)** | **[Technical: README.MCP.SERVER.md §9](docs/readmes/README.MCP.SERVER.md#9-agent-in-the-loop)**
 
 > **[Wiki: MCP Server](https://github.com/samugit83/redamon/wiki/MCP-Server)** | **[Wiki: MCP API Reference](https://github.com/samugit83/redamon/wiki/MCP-API-Reference)** | **[Technical: README.MCP.SERVER.md](docs/readmes/README.MCP.SERVER.md)**
 
@@ -701,7 +724,7 @@ No profile ever ticks `kali:exec` or `recon:overwrite` for you, not even the one
 
 > **Watch the demo:** [RedAmon Agent Workspace: AI Runs 4 Parallel Pentests and Writes Its Own Report (YouTube)](https://youtu.be/dkgIk78T7Hw)
 
-Every project gets a persistent `/workspace/<projectId>/` directory that the agent, the kali-sandbox, and you (through the **FileSystem Drawer** in the Red Zone) all see at the same time. Four purpose-built folders are auto-created and protected from rename/delete: `notes/` for the agent's scratch work and draft reports, `tool-outputs/` for auto-offloaded huge outputs, `jobs/` for background-job logs, and `uploads/` for files you drop in for the agent to read. The agent is taught the layout on every think step via a `WORKSPACE_LAYOUT_BLOCK`, and when you drop files into `uploads/` the block surfaces them under a `CHECK THESE NOW` directive so the agent reads them before continuing whatever else it was doing.
+Every project gets a persistent `/workspace/<projectId>/` directory that the agent, the Kali sandbox of every person who may run the agent on the project, and you (through the **FileSystem Drawer** in the Red Zone) all see at the same time. Four purpose-built folders are auto-created and protected from rename/delete: `notes/` for the agent's scratch work and draft reports, `tool-outputs/` for auto-offloaded huge outputs, `jobs/` for background-job logs, and `uploads/` for files you drop in for the agent to read. The agent is taught the layout on every think step via a `WORKSPACE_LAYOUT_BLOCK`, and when you drop files into `uploads/` the block surfaces them under a `CHECK THESE NOW` directive so the agent reads them before continuing whatever else it was doing.
 
 The agent gets **24 filesystem tools** (`fs_read`, `fs_write`, `fs_edit`, `fs_multi_edit`, `fs_undo_edit`, `fs_grep`, `fs_glob`, `fs_find`, `fs_diff`, `fs_symbols`, `fs_archive`, `fs_extract`, and more) plus **5 background-job tools** (`job_spawn`, `job_status`, `job_wait`, `job_cancel`, `job_list`). Long scans like `nuclei` or `hydra` detach as asyncio tasks and stream output to `jobs/<id>.log`, so the agent can `fs_grep` for hits mid-flight without blocking the next reasoning step. Outputs over 20 KB automatically offload to `tool-outputs/<utc-iso>-<tool>.txt` and the LLM receives a head/tail stub plus the file path, so a 5 MB Playwright DOM dump never derails the context window. The drawer surfaces all of this with breadcrumb navigation, drag-and-drop upload, inline preview, SHA-256 properties, per-folder tar.gz download, and a Jobs tab with live status badges and cancel.
 
@@ -719,7 +742,9 @@ Every safety guarantee that applies to the root agent also applies to every memb
 
 ### AI Model Providers
 
-Supports **5 providers** and **400+ models**: OpenAI (GPT-5.2, GPT-5, GPT-4.1), Anthropic (Claude Opus 4.6, Sonnet 4.5), OpenRouter (300+ models), AWS Bedrock, and any **OpenAI-compatible endpoint** (Ollama, vLLM, LM Studio, Groq, etc.). Models are dynamically fetched, no hardcoded lists.
+Supports **12 providers** and **400+ models**: OpenAI, Anthropic, Google Gemini, DeepSeek, GLM (Zhipu AI), Kimi (Moonshot), Qwen (Alibaba), xAI (Grok), Mistral AI, OpenRouter, AWS Bedrock, and any **OpenAI-compatible endpoint** (Ollama, vLLM, LM Studio, Groq, etc.). Models are dynamically fetched, no hardcoded lists.
+
+**Agent in the Loop** is not a provider and needs no key: it hands a chat's reasoning to your own Claude Code or Codex over the MCP server (see above).
 
 OpenAI-compatible provider settings include a **reasoning effort** control. Enable it to send `reasoning_effort` with `low`, `medium`, `high`, or `max`; leave it disabled to send nothing and use the model's default. Enable it only for thinking-capable models: a model without the thinking capability rejects a level, and the agent transparently retries without it. The available effort levels are model-dependent. Canonical OpenAI providers and unrelated OpenAI-compatible endpoints keep their existing behavior.
 
@@ -749,19 +774,19 @@ RedAmon's built-in, engagement-scoped **proxy history**: a credential-free man-i
 
 Capture is **off by default** and gated at two levels (a global master switch that runs the proxy, plus a per-project routing toggle). Eight recon tools and eight agent HTTP tools (`execute_curl`, `execute_httpx`, `execute_playwright`, `execute_nuclei`, `execute_katana`, `execute_ffuf`, `execute_arjun`, `execute_wpscan`) are routed, so both the pipeline's and the agent's own crawl/fuzz/scan traffic is captured, searchable, and replayable. The proxy holds no secrets, an SSRF egress guard with a DNS-rebinding IP pin keeps it from pivoting into internal infrastructure, sensitive headers are redacted, and passive signals (reflected params, missing security headers, cookie-flag issues) are computed for free on every response. A **TrafficMind** view in the top navigation exposes the corpus as a paginated, filterable, proxy-style table with a request/response detail drawer, CSV/JSON export, and reference-counted body cleanup.
 
-The agent works the corpus through a single code-native tool, **`proxy_brain`**: it writes Python against a pre-imported `redamon` SDK and composes the attack itself (loops, conditionals, crypto, oracles) rather than picking from a fixed menu. The SDK's read calls (`search`, `get`, `sitemap`, `params`, `grep`, `diff`, `to_curl`, `query`) run in any phase; its active calls (`replay`, `batch`, `fuzz`) send live traffic and are gated to the exploitation phases, as is `browser(id)`, which drives a real Chromium to confirm bugs that only surface after JavaScript runs (DOM-based XSS, SPA-only routes, JS-minted CSRF). `proxy_brain` runs in the Kali sandbox but holds no database credential: it reaches the corpus only through the agent's `/traffic/exec` (read), `/traffic/replay` (active) and `/traffic/browser` (browser) endpoints, tenant-scoped by a signed tag the sandbox cannot forge, host-pinned to the origin on every send, budget-capped, stealth-restricted, and re-captured. The agent reads its own on-demand cookbook with `redamon.manual()`. See [`docs/readmes/README.TRAFFIC.md`](docs/readmes/README.TRAFFIC.md) for the architecture.
+The agent works the corpus through a single code-native tool, **`proxy_brain`**: it writes Python against a pre-imported `redamon` SDK and composes the attack itself (loops, conditionals, crypto, oracles) rather than picking from a fixed menu. The SDK's read calls (`search`, `get`, `sitemap`, `params`, `grep`, `diff`, `to_curl`, `query`) run in any phase; its active calls (`replay`, `batch`, `fuzz`) send live traffic and are gated to the exploitation phases, as is `browser(id)`, which drives a real Chromium to confirm bugs that only surface after JavaScript runs (DOM-based XSS, SPA-only routes, JS-minted CSRF). `proxy_brain` runs in the Kali sandbox of the person running the agent but holds no database credential: it reaches the corpus only through the agent's `/traffic/exec` (read), `/traffic/replay` (active) and `/traffic/browser` (browser) endpoints, tenant-scoped by a signed tag the sandbox cannot forge, host-pinned to the origin on every send, budget-capped, stealth-restricted, and re-captured. The agent reads its own on-demand cookbook with `redamon.manual()`. See [`docs/readmes/README.TRAFFIC.md`](docs/readmes/README.TRAFFIC.md) for the architecture.
 
 > **[Wiki: TrafficMind](https://github.com/samugit83/redamon/wiki/TrafficMind)** | **[Technical: README.TRAFFIC.md](docs/readmes/README.TRAFFIC.md)**
 
 ### Reverse Shells
 
-Unified view of active sessions: meterpreter, reverse/bind shells, and listeners. Built-in terminal with a **Command Whisperer** that translates plain English into shell commands.
+Unified view of active sessions: meterpreter, reverse/bind shells, and listeners. Built-in terminal with a **Command Whisperer** that translates plain English into shell commands. The panel shows your reverse-shell port (LPORT): your sandbox's port from the operator's port pool, shared by all of your chats, or none, when a reverse shell needs your tunnel. You see and stop the Metasploit handlers (jobs) of your own sandbox.
 
 > **[Wiki: Reverse Shells](https://github.com/samugit83/redamon/wiki/Reverse-Shells)**
 
 ### RedAmon Terminal
 
-Full interactive **PTY shell access** to the Kali sandbox container directly from the graph page via **xterm.js**. Access all pre-installed pentesting tools (Metasploit, Nmap, Nuclei, Hydra, sqlmap) without leaving the browser. Features dark terminal theme, connection status indicator, auto-reconnect with exponential backoff, fullscreen mode, and browser-side keepalive.
+Full interactive **PTY shell access** to your own Kali sandbox container (started on first use) directly from the graph page via **xterm.js**. Access all pre-installed pentesting tools (Metasploit, Nmap, Nuclei, Hydra, sqlmap) without leaving the browser. Features dark terminal theme, connection status indicator, auto-reconnect with exponential backoff, fullscreen mode, and browser-side keepalive.
 
 > **[Wiki: Red Zone (RedAmon Terminal)](https://github.com/samugit83/redamon/wiki/Red-Zone#redamon-terminal)**
 
@@ -782,6 +807,12 @@ An **LLM-powered Intent Router** classifies user requests into agent skills: CVE
 **On-demand reference injection** via `/skill` command in the agent chat. Chat Skills are tactical reference docs -- tool playbooks, vulnerability guides, framework-specific notes -- that you inject into the agent's context exactly when you need them. Type `/skill ssrf` to load SSRF expertise, or click the skill picker button for a browsable list. **46 reference skills** ship with RedAmon covering vulnerabilities (JWT, OAuth/OIDC, CSRF, race conditions, business logic, prototype pollution, ReDoS, 2FA bypass, LDAP/XPath injection, web cache poisoning, CORS, host header injection, clickjacking, CRLF, and more), tooling (sqlmap, nuclei, ffuf, nmap, httpx, naabu, katana, subfinder, semgrep), protocols (GraphQL, WebSocket, SOAP/WS-Security, SAML), technologies (Firebase, Supabase), frameworks (Next.js, FastAPI, NestJS), Active Directory (kill chain, Kerberoasting/ASREPRoast, AD-CS ESC1-15, BloodHound path-to-DA), cloud (AWS, Azure, GCP), and post-exploitation (Docker escape, Linux / Windows privesc). Unlike Agent Skills (which drive classification and phase-aware workflows), Chat Skills are supplementary context that persists until you change or remove them.
 
 > **[Wiki: Chat Skills](https://github.com/samugit83/redamon/wiki/Chat-Skills)** | **[Community Chat Skills](agentic/skills/)**
+
+### Tradecraft: Your Own Knowledge Library
+
+Add the sites you trust for attack techniques, payloads and PoCs -- wikis, docs sites, GitBooks, GitHub repositories, CVE PoC archives, PDFs, blogs -- in **Global Settings > Tradecraft**, from curated presets or any URL. RedAmon ingests each one in the background: it maps the pages, cards and tags them by topic, content kind and technology, and, for a **Stored** resource, keeps a copy of every page in your database (**Live** resources are read from their site at each read). During an engagement the agent searches the library and reads pages one section at a time with no model call, asks its **librarian** when the need is vague, and sees **Library now**, the library's best pages for the step in progress and the next one, whenever a page fits. You choose what each resource keeps (an ingestion focus by topic and content kind), curate its map (pin, block, rename), give a private site its login (used only in your own chats, never shown back), and turn resources off per project.
+
+> **[Wiki: Tradecraft Lookup](https://github.com/samugit83/redamon/wiki/Tradecraft-Lookup)** | **[Technical reference](docs/readmes/README.TRADECRAFT.md)**
 
 ### Plugins: Extend RedAmon Without Forking It
 
@@ -818,6 +849,12 @@ Detects known-malicious (`MAL-`) and known-vulnerable (`CVE`/`GHSA`) packages **
 <p align="center">
   <img src="docs/assets/settings.gif" alt="RedAmon Project Settings" width="100%"/>
 </p>
+
+### Identity & Access Management
+
+One instance for the whole team: a protected Root account, administrators and members, invited by link and disabled, reset or signed out everywhere when needed. Permission sets, per-account overrides and admin profiles decide what each person may do, and projects are shared at Read or Read + Write, with the owner's consent before anyone spends their credentials. Administrators run it all from **IAM** in the header, with every action in the audit log.
+
+> **[Wiki: Identity & Access Management](https://github.com/samugit83/redamon/wiki/Identity-and-Access-Management)**
 
 ### Rules of Engagement (RoE)
 
@@ -973,6 +1010,7 @@ flowchart TB
 | **Docker Socket Broker** | Filtering reverse-proxy for the Docker socket: spawned scan containers reach the daemon through it, so they can only create the known tool images (allowlisted, no host mounts / privileged / arbitrary images) | n/a |
 | **Graph Database** | Neo4j attack surface mapping with multi-tenant support | [README.GRAPH_DB.md](docs/readmes/README.GRAPH_DB.md) · [GRAPH.SCHEMA.md](docs/readmes/GRAPH.SCHEMA.md) |
 | **MCP Tool Servers** | Security tools via Model Context Protocol (Kali sandbox) | [README.MCP.md](docs/readmes/README.MCP.md) |
+| **Kali Sandboxes** | One Kali container per person, started by the recon orchestrator on first need and stopped when unused: it mounts only the projects that person may run the agent on, on its own network with its own tokens | [README.KALI_SANDBOX.md](docs/readmes/README.KALI_SANDBOX.md) |
 | **AI Agent Orchestrator** | LangGraph-based autonomous agent with ReAct pattern | [README.AGENTIC_SYSTEM.md](docs/readmes/README.AGENTIC_SYSTEM.md) |
 | **CypherFix Agents** | Automated triage + code fix + GitHub PR | [README.CYPHERFIX_AGENTS.md](docs/readmes/README.CYPHERFIX_AGENTS.md) |
 | **Web Application** | Next.js dashboard for visualization and AI interaction | [README.WEBAPP.md](docs/readmes/README.WEBAPP.md) |

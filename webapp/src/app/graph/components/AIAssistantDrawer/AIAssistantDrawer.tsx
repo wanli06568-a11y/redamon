@@ -7,7 +7,7 @@
 
 'use client'
 
-import { useState, useRef, useEffect, useCallback } from 'react'
+import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react'
 import type { ActiveSkill } from './hooks/useSendHandlers'
 import styles from './AIAssistantDrawer.module.css'
 
@@ -22,6 +22,7 @@ import { useModelPicker } from './hooks/useModelPicker'
 import { useSettingsModal } from './hooks/useSettingsModal'
 import { useWebSocketHandler } from './hooks/useWebSocketHandler'
 import { useConversationRestoration } from './hooks/useConversationRestoration'
+import { useSessionChangeReset } from './hooks/useSessionChangeReset'
 import { clearProjectSession } from './sessionMemory'
 import { useSendHandlers } from './hooks/useSendHandlers'
 import { useDownloadMarkdown } from './hooks/useDownloadMarkdown'
@@ -31,7 +32,17 @@ import { usePendingNodeQuery } from './hooks/usePendingNodeQuery'
 import { useAgentWebSocket } from '@/hooks/useAgentWebSocket'
 import { useAgentHealth } from '@/hooks/useAgentHealth'
 import { ConnectionStatus, type ConnectedPayload } from '@/lib/websocket-types'
-import { useConversations } from '@/hooks/useConversations'
+import { useOptionalAuth } from '@/providers/AuthProvider'
+import { useOptionalProject } from '@/providers/ProjectProvider'
+import { loopDisplay, stampLoopStatus, type LoopStatusView } from './hooks/loopStatus'
+import { useRateLimitWait } from './hooks/rateLimitWait'
+import { SANDBOX_RETRY_NOT_SENT, useSandboxStatus } from './hooks/sandboxStatus'
+import { useSandboxUnavailable } from '@/hooks/useSandboxUnavailable'
+import { useConversationPolicy, useConversations } from '@/hooks/useConversations'
+import { useProjectAccess, useRefusal } from '@/hooks/useRefusal'
+import { useNavigatorObstacle } from '@/components/navigator/obstacles'
+import type { ConversationSharingControls } from './ConversationHistory'
+import { ReadOnlyConversationNotice } from './ReadOnlyConversationNotice'
 import { useChatPersistence } from '@/hooks/useChatPersistence'
 import { useToast } from '@/components/ui'
 import { CONVERSATION_FAILURE_TITLE, DECISION_NOT_SENT, deleteWarningsText } from './drawerNotices'
@@ -53,7 +64,7 @@ import { ApiKeyModal } from './ApiKeyModal'
 import { SkillDataNotice } from './SkillDataNotice'
 
 // Types
-import type { AIAssistantDrawerProps } from './types'
+import type { AIAssistantDrawerProps, Message } from './types'
 
 // Persisted drawer width (per-user via localStorage)
 const WIDTH_STORAGE_KEY = 'redamon-ai-assistant-drawer-width'
@@ -87,6 +98,18 @@ export function AIAssistantDrawer({
   // ─── State hooks ─────────────────────────────────────────────────────────────
   const [activeSkill, setActiveSkill] = useState<ActiveSkill | null>(null)
   const statusWord = useLoadingWord()
+  // Agent in the Loop: the live status of this session's run (null otherwise).
+  const [loopStatus, setLoopStatus] = useState<LoopStatusView | null>(null)
+  const [loopStatusSession, setLoopStatusSession] = useState(sessionId)
+  if (loopStatusSession !== sessionId) {
+    setLoopStatusSession(sessionId)
+    setLoopStatus(null)
+  }
+  // Under act-as the run is driven by the impersonated user's own token.
+  const effectiveUserId = useOptionalProject()?.userId ?? null
+  const signedInId = useOptionalAuth()?.user?.id
+  const actingAs = Boolean(effectiveUserId && signedInId && effectiveUserId !== signedInId)
+  const loop = useMemo(() => loopDisplay(loopStatus, { actingAs }), [loopStatus, actingAs])
   const toast = useToast()
 
   const {
@@ -104,15 +127,17 @@ export function AIAssistantDrawer({
     groupedChatItems,
     resetChatState,
   } = useChatState()
+  // A model call waiting for the provider's rate limit, with its countdown.
+  const { setRateLimitWait, rateLimitWord } = useRateLimitWait(isLoading, sessionId)
   const isLoadingRef = useRef(isLoading)
-  isLoadingRef.current = isLoading
+  useLayoutEffect(() => { isLoadingRef.current = isLoading }, [isLoading])
 
   const {
     awaitingApproval, setAwaitingApproval,
     approvalRequest, setApprovalRequest,
     modificationText, setModificationText,
     awaitingToolConfirmation, setAwaitingToolConfirmation,
-    setToolConfirmationRequest,
+    toolConfirmationRequest, setToolConfirmationRequest,
     awaitingQuestion, setAwaitingQuestion,
     questionRequest, setQuestionRequest,
     answerText, setAnswerText,
@@ -120,9 +145,22 @@ export function AIAssistantDrawer({
     isProcessingApproval, awaitingApprovalRef,
     isProcessingQuestion, awaitingQuestionRef,
     isProcessingToolConfirmation, awaitingToolConfirmationRef,
-    pendingApprovalToolId, pendingApprovalWaveId,
+    pendingApprovalToolId, pendingApprovalWaveId, answerUndo,
     resetInteractionState,
   } = useInteractionState()
+
+  // The run's Kali sandbox: the "starting" line, and its modal once per run. Retry
+  // goes through resendRunRef, set below once the socket can send.
+  const showSandboxUnavailable = useSandboxUnavailable()
+  const resendRunRef = useRef<(query: string, shown: string) => void>(() => {})
+  const { sandboxWord, onSandboxStatus, noteRunStart } = useSandboxStatus({
+    isLoading,
+    sessionId,
+    projectId,
+    showUnavailable: showSandboxUnavailable,
+    runEnded: () => !isLoadingRef.current && !awaitingApprovalRef.current && !awaitingQuestionRef.current && !awaitingToolConfirmationRef.current,
+    resend: (query, shown) => resendRunRef.current(query, shown),
+  })
 
   const {
     messagesEndRef, messagesContainerRef,
@@ -134,6 +172,7 @@ export function AIAssistantDrawer({
 
   const {
     missingApiKeys,
+    apiKeysReadOnly,
     apiKeyModal,
     apiKeyValue, setApiKeyValue,
     apiKeyVisible, setApiKeyVisible,
@@ -183,6 +222,7 @@ export function AIAssistantDrawer({
     createConversation,
     deleteConversation,
     loadConversation,
+    shareConversation,
   } = useConversations(projectId, userId, {
     // The list is polled while the history is open: its failure is shown there, not toasted every 5s.
     onError: (action, err) => {
@@ -194,7 +234,7 @@ export function AIAssistantDrawer({
   // ─── handleNewChat (cross-cutting - touches state from multiple hooks) ─────
   // Defined before useConversationRestoration via a stable ref pattern
   const handleNewChatRef = useRef<() => void>(() => {})
-  const updateConvMetaRef = useRef<(updates: Record<string, any>) => Promise<void>>(async () => {})
+  const updateConvMetaRef = useRef<(updates: Record<string, unknown>) => Promise<void>>(async () => {})
 
   // ─── Conversation restoration ──────────────────────────────────────────────
   const {
@@ -205,6 +245,8 @@ export function AIAssistantDrawer({
     handleHistoryNewChat,
     handleDeleteConversation,
     restoreForProject,
+    readOnlyView,
+    clearReadOnlyView,
   } = useConversationRestoration({
     loadConversation,
     deleteConversation,
@@ -235,7 +277,7 @@ export function AIAssistantDrawer({
     pendingApprovalToolId,
     pendingApprovalWaveId,
     setActiveSkill,
-    updateConvMeta: useCallback((updates: Record<string, any>) => updateConvMetaRef.current(updates), []),
+    updateConvMeta: useCallback((updates: Record<string, unknown>) => updateConvMetaRef.current(updates), []),
     handleNewChat: useCallback(() => handleNewChatRef.current(), []),
     notifyError: useCallback((message: string) => toast.error(message), [toast]),
   })
@@ -250,6 +292,7 @@ export function AIAssistantDrawer({
     resetChatState()
     resetInteractionState()
     resetScrollState()
+    clearReadOnlyView()
     setConversationId(null)
     setShowHistory(false)
     setActiveSkill(null)
@@ -257,7 +300,27 @@ export function AIAssistantDrawer({
     // switch back starts fresh rather than reopening the abandoned chat.
     clearProjectSession(projectId)
     onResetSession?.()
-  }, [resetChatState, resetInteractionState, resetScrollState, setConversationId, setShowHistory, setActiveSkill, onResetSession, projectId])
+  }, [resetChatState, resetInteractionState, resetScrollState, clearReadOnlyView, setConversationId, setShowHistory, setActiveSkill, onResetSession, projectId])
+
+  // ─── Conversation sharing (step 5.8): write sharing in force only ─────────
+  const sharingState = useOptionalAuth()?.user?.sharing
+  const conversationSharing = sharingState?.enabled === true && sharingState.maxLevel === 'write'
+  const shareRefusal = useRefusal('agent:conversations_share', projectId || null)
+  const myAccess = useProjectAccess(projectId || null)
+  const { managersSeeAll, setManagersSeeAll } = useConversationPolicy(projectId, conversationSharing && showHistory, (err) =>
+    toast.error(err.message, 'Could not change who reads the sessions'))
+  const historySharing = useMemo<ConversationSharingControls | null>(() => {
+    if (!conversationSharing) return null
+    return {
+      canShare: shareRefusal === null,
+      onShare: (id, shared) => { void shareConversation(id, shared) },
+      policy: managersSeeAll === null ? null : {
+        managersSeeAll,
+        editable: myAccess?.level === 'owner',
+        onChange: (value) => { void setManagersSeeAll(value) },
+      },
+    }
+  }, [conversationSharing, managersSeeAll, setManagersSeeAll, shareRefusal, shareConversation, myAccess?.level])
 
   // Keep ref up-to-date
   useEffect(() => { handleNewChatRef.current = handleNewChat }, [handleNewChat])
@@ -273,8 +336,11 @@ export function AIAssistantDrawer({
     awaitingApprovalRef, isProcessingApproval,
     awaitingQuestionRef, isProcessingQuestion,
     awaitingToolConfirmationRef, isProcessingToolConfirmation,
-    pendingApprovalToolId, pendingApprovalWaveId,
+    pendingApprovalToolId, pendingApprovalWaveId, answerUndo, setAnswerText, setSelectedOptions,
     onGraphMutation: onRefetchGraph,
+    setLoopStatus,
+    setRateLimitWait,
+    onSandboxStatus,
   })
 
   const {
@@ -298,6 +364,7 @@ export function AIAssistantDrawer({
     // believed to be going, and take the spinner state from the server's live
     // agent_running instead of trusting events that may have been lost.
     onConnect: useCallback((payload: ConnectedPayload) => {
+      setLoopStatus(stampLoopStatus(payload?.loop_state, Date.now()))
       resyncActiveConversation(sessionId, {
         agentRunning: payload?.agent_running,
         clientRunning: isLoadingRef.current,
@@ -308,6 +375,16 @@ export function AIAssistantDrawer({
 
   // The agent's own health answer (container down vs. refusing) once the socket gave up.
   const agentHealth = useAgentHealth({ enabled: status === ConnectionStatus.FAILED })
+
+  // Every query and every resume starts a run: the sandbox modal shows once per run.
+  const sendQueryForRun = useCallback((question: string, shown?: string) => {
+    noteRunStart(question, shown)
+    sendQuery(question)
+  }, [noteRunStart, sendQuery])
+  const sendResumeForRun = useCallback(() => {
+    noteRunStart()
+    sendResume()
+  }, [noteRunStart, sendResume])
 
   // ─── Send handlers ────────────────────────────────────────────────────────
   const {
@@ -329,15 +406,16 @@ export function AIAssistantDrawer({
     isLoading, setIsLoading, setIsStopped, setIsStopping,
     setChatItems, chatItems,
     activeSkill, setActiveSkill,
-    awaitingApproval, setAwaitingApproval, setApprovalRequest, modificationText, setModificationText,
+    awaitingApproval, setAwaitingApproval, approvalRequest, setApprovalRequest, modificationText, setModificationText,
     awaitingQuestion, setAwaitingQuestion, questionRequest, setQuestionRequest,
     answerText, setAnswerText, selectedOptions, setSelectedOptions,
-    awaitingToolConfirmation, setAwaitingToolConfirmation, setToolConfirmationRequest,
+    awaitingToolConfirmation, setAwaitingToolConfirmation, toolConfirmationRequest, setToolConfirmationRequest,
     isProcessingApproval, awaitingApprovalRef,
     isProcessingQuestion, awaitingQuestionRef,
     isProcessingToolConfirmation, awaitingToolConfirmationRef,
-    pendingApprovalToolId, pendingApprovalWaveId,
-    sendQuery, sendGuidance, sendSkillInject, sendApproval, sendToolConfirmation, sendFireteamMemberConfirmation, sendAnswer, sendStop, sendResume, sendToolStop,
+    pendingApprovalToolId, pendingApprovalWaveId, answerUndo,
+    sendQuery: sendQueryForRun, sendGuidance, sendSkillInject, sendApproval, sendToolConfirmation,
+    sendFireteamMemberConfirmation, sendAnswer, sendStop, sendResume: sendResumeForRun, sendToolStop,
     conversationId, setConversationId, projectId, userId, sessionId,
     createConversation, saveMessage, updateConvMeta,
   })
@@ -345,7 +423,7 @@ export function AIAssistantDrawer({
   // A decision made while the socket is down would be shown as sent and never
   // reach the agent; the pending request stays open until the connection is back.
   const isConnectedRef = useRef(isConnected)
-  isConnectedRef.current = isConnected
+  useLayoutEffect(() => { isConnectedRef.current = isConnected }, [isConnected])
   const guardedApproval = useCallback((decision: 'approve' | 'modify' | 'abort') => {
     if (!isConnectedRef.current) { toast.error(DECISION_NOT_SENT, 'Not connected'); return }
     handleApproval(decision)
@@ -358,6 +436,24 @@ export function AIAssistantDrawer({
     if (!isConnectedRef.current) { toast.error(DECISION_NOT_SENT, 'Not connected'); return }
     handleTimelineToolConfirmation(itemId, decision)
   }, [handleTimelineToolConfirmation, toast])
+
+  // Retry from the sandbox modal: the run's query again, as a new run, under the
+  // text the chat showed when the run started (a chat skill's context is sent, not shown).
+  useEffect(() => {
+    resendRunRef.current = (query: string, shown: string) => {
+      if (!isConnectedRef.current) { toast.error(SANDBOX_RETRY_NOT_SENT, 'Not connected'); return }
+      const message: Message = {
+        type: 'message',
+        id: `user-${Date.now()}`,
+        role: 'user',
+        content: shown,
+        timestamp: new Date(),
+      }
+      setChatItems(prev => [...prev, message])
+      setIsLoading(true)
+      sendQueryForRun(query, shown)
+    }
+  }, [sendQueryForRun, setChatItems, setIsLoading, toast])
 
   // ─── Markdown download ────────────────────────────────────────────────────
   const { handleDownloadMarkdown } = useDownloadMarkdown({
@@ -396,19 +492,13 @@ export function AIAssistantDrawer({
     onArmed: useCallback(() => setShowHistory(false), [setShowHistory]),
   })
 
-  // Reset state when session changes (skip when restoring a conversation)
-  useEffect(() => {
-    if (isRestoringConversation.current) {
-      isRestoringConversation.current = false
-      return
-    }
+  useSessionChangeReset(sessionId, isRestoringConversation, () => {
     resetChatState()
     resetInteractionState()
     resetScrollState()
     setConversationId(null)
     setActiveSkill(null)
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId])
+  })
 
   // Per-project session memory: when the current project actually changes,
   // restore THAT project's last-open session (or a fresh chat), so the previous
@@ -433,6 +523,9 @@ export function AIAssistantDrawer({
   })
   const [isResizing, setIsResizing] = useState(false)
   const lastWidthRef = useRef<number>(drawerWidth)
+  // AI Navigator never covers this drawer's input while it is open (components/navigator/obstacles.ts).
+  const navigatorObstacleRef = useRef<HTMLDivElement>(null)
+  useNavigatorObstacle(navigatorObstacleRef, isOpen)
 
   const handleResizeStart = useCallback((e: React.MouseEvent) => {
     e.preventDefault()
@@ -472,6 +565,7 @@ export function AIAssistantDrawer({
   // ─── Render ───────────────────────────────────────────────────────────────
   return (
     <div
+      ref={navigatorObstacleRef}
       className={`${styles.drawer} ${isOpen ? styles.drawerOpen : ''} ${isResizing ? styles.drawerResizing : ''}`}
       style={{ width: `${drawerWidth}px` }}
       aria-hidden={!isOpen}
@@ -510,6 +604,7 @@ export function AIAssistantDrawer({
         socketUrl={socketUrl}
         agentHealthError={agentHealth.status === 'offline' ? agentHealth.error : null}
         conversationsError={conversationsError}
+        historySharing={historySharing}
       />
 
       <PhaseIndicatorBar
@@ -595,9 +690,12 @@ export function AIAssistantDrawer({
         isConnected={isConnected}
         setInputValue={setInputValue}
         missingApiKeys={missingApiKeys}
-        openApiKeyModal={openApiKeyModal}
+        openApiKeyModal={apiKeysReadOnly ? undefined : openApiKeyModal}
         handleTimelineToolConfirmation={guardedToolConfirmation}
         handleToolStop={handleToolStop}
+        loop={loop}
+        rateLimitWord={rateLimitWord}
+        sandboxWord={sandboxWord}
       />
 
       <ApprovalDialog
@@ -622,28 +720,32 @@ export function AIAssistantDrawer({
         isConnected={isConnected}
       />
 
-      <InputArea
-        inputRef={inputRef}
-        inputValue={inputValue}
-        handleInputChange={handleInputChange}
-        handleKeyDown={handleKeyDown}
-        handleSend={handleSend}
-        handleStop={handleStop}
-        handleResume={handleResume}
-        isConnected={isConnected}
-        isLoading={isLoading}
-        isStopped={isStopped}
-        isStopping={isStopping}
-        awaitingApproval={awaitingApproval}
-        awaitingQuestion={awaitingQuestion}
-        awaitingToolConfirmation={awaitingToolConfirmation}
-        userId={userId}
-        setInputValue={setInputValue}
-        activeSkill={activeSkill}
-        setActiveSkill={setActiveSkill}
-        onSkillActivate={activateSkill}
-        userResizedRef={userResizedRef}
-      />
+      {readOnlyView ? (
+        <ReadOnlyConversationNotice view={readOnlyView} onNewChat={handleNewChat} />
+      ) : (
+        <InputArea
+          inputRef={inputRef}
+          inputValue={inputValue}
+          handleInputChange={handleInputChange}
+          handleKeyDown={handleKeyDown}
+          handleSend={handleSend}
+          handleStop={handleStop}
+          handleResume={handleResume}
+          isConnected={isConnected}
+          isLoading={isLoading}
+          isStopped={isStopped}
+          isStopping={isStopping}
+          awaitingApproval={awaitingApproval}
+          awaitingQuestion={awaitingQuestion}
+          awaitingToolConfirmation={awaitingToolConfirmation}
+          userId={userId}
+          setInputValue={setInputValue}
+          activeSkill={activeSkill}
+          setActiveSkill={setActiveSkill}
+          onSkillActivate={activateSkill}
+          userResizedRef={userResizedRef}
+        />
+      )}
 
       <ApiKeyModal
         apiKeyModal={apiKeyModal}

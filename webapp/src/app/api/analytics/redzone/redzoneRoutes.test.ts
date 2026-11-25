@@ -9,6 +9,7 @@
  * @vitest-environment node
  */
 import { describe, test, expect, vi, beforeEach } from 'vitest'
+vi.mock('@/lib/authz/guards', () => import('@/lib/authz/__testing__/routeGuardDoubles').then(m => m.overGuardProject()))
 vi.mock('@/lib/access', () => ({ guardProject: vi.fn().mockResolvedValue(null) }))
 
 // --- Mock neo4j module BEFORE importing route modules ---
@@ -116,7 +117,7 @@ describe('/api/analytics/redzone/killChain', () => {
     expect(runCalls).toHaveLength(1)
     const c = runCalls[0].cypher
     expect(c).toMatch(/MATCH \(s:Subdomain \{project_id: \$pid\}\)/)
-    expect(c).toMatch(/-\[:RESOLVES_TO\]->\(ip:IP\)/)
+    expect(c).toMatch(/-\[dnsr:RESOLVES_TO\]->\(ip:IP\)\s+WHERE dnsr\.source IS NULL/)
     expect(c).toMatch(/-\[:HAS_PORT\]->\(p:Port\)/)
     expect(c).toMatch(/-\[:RUNS_SERVICE\]->\(svc:Service\)/)
     expect(c).toMatch(/-\[:USES_TECHNOLOGY\]->\(t:Technology\)/)
@@ -234,11 +235,28 @@ describe('/api/analytics/redzone/blastRadius', () => {
 // takeover: source filter + summary
 // ---------------------------------------------------------------------------
 describe('/api/analytics/redzone/takeover', () => {
-  test("Cypher filters Vulnerability by source='takeover_scan'", async () => {
+  test("Cypher reads the takeover scan and item 5's two deleted-service page types", async () => {
     runReturn = []
     await takeoverRoute.GET(makeRequest('p1'))
     const c = runCalls[0].cypher
-    expect(c).toMatch(/MATCH \(v:Vulnerability \{project_id: \$pid, source: 'takeover_scan'\}\)/)
+    expect(c).toMatch(/MATCH \(v:Vulnerability \{project_id: \$pid\}\)/)
+    expect(c).toContain("v.source = 'takeover_scan'")
+    expect(c).toContain("(v.source = 'urlscan_leak' AND v.type = 'takeover_page_seen')")
+    expect(c).toContain("(v.source = 'security_check' AND v.type = 'takeover_error_page')")
+  })
+
+  test('labels who found each row and maps a problem-page outcome onto the verdict scale', async () => {
+    runReturn = [
+      { id: 'a', source: 'takeover_scan', hostname: 'a.example.test', verdict: 'confirmed', provider: 'heroku' },
+      { id: 'b', source: 'urlscan_leak', hostname: 'b.example.test', outcome: 'likely_takeover', provider: 'surge', method: 'live_page' },
+      { id: 'c', source: 'security_check', hostname: 'c.example.test', outcome: 'dangling_dns', provider: 'netlify' },
+    ]
+    const res = await takeoverRoute.GET(makeRequest('p1'))
+    const body = await res.json()
+    expect(body.rows.map((r: { foundBy: string }) => r.foundBy))
+      .toEqual(['takeover scan', 'urlscan history', 'live check'])
+    expect(body.rows.map((r: { verdict: string }) => r.verdict)).toEqual(['confirmed', 'likely', 'manual_review'])
+    expect(body.meta.likely).toBe(1)
   })
 
   test('orders by verdict then confidence DESC', async () => {
@@ -602,6 +620,25 @@ describe('/api/analytics/redzone/secrets', () => {
     const js = body.rows.find((r: any) => r.id === 's-js')
     expect(direct.origin).toBe('Secret')
     expect(js.origin).toBe('JsReconFinding')
+  })
+
+  test('a js_recon Secret only TruffleHog found is labelled TruffleHog (JS Recon)', async () => {
+    // A key both engines found keeps js_recon's row and label; only the
+    // TruffleHog-only one changes, and its detection stays machine-readable.
+    runReturnFor = [{ match: /MATCH \(s:Secret/, rows: [
+      { id: 'th', secretType: 'GitHub Token Classic', sourceModule: 'js_recon', detectionMethod: 'trufflehog',
+        validationStatus: 'unknown', origin: 'JsReconFinding' },
+      { id: 'rx', secretType: 'GitHub Token Classic', sourceModule: 'js_recon', detectionMethod: 'regex',
+        validationStatus: 'unknown', origin: 'JsReconFinding' },
+      { id: 'old', secretType: 'GitHub Token Classic', sourceModule: 'js_recon', detectionMethod: null,
+        validationStatus: 'unknown', origin: 'JsReconFinding' },
+    ] }]
+    const body = await (await secretsRoute.GET(makeRequest('p1'))).json()
+    const byId = Object.fromEntries(body.rows.map((r: any) => [r.id, r]))
+    expect(byId.th.sourceModule).toBe('TruffleHog (JS Recon)')
+    expect(byId.th.detectionMethod).toBe('trufflehog')
+    expect(byId.rx.sourceModule).toBe('js_recon')
+    expect(byId.old.sourceModule).toBe('js_recon')
   })
 })
 

@@ -54,7 +54,8 @@ describe('describe_recon_settings covers exactly the settable surface', () => {
     // Not merely useless: advertising a field the caller will then be refused
     // for is the exact surprise describe_recon_settings exists to prevent. The
     // SET changed with the registry - the scope and the Rules of Engagement are
-    // still refused, and a docker image or a rate limit no longer is.
+    // still refused, a rate limit no longer is, and a container image is no
+    // setting at all.
     const described = new Set(allSettings().map(s => s.key))
     for (const refused of [
       'targetDomain', 'targetIps', 'ipMode',        // scope: create_project owns it
@@ -63,6 +64,7 @@ describe('describe_recon_settings covers exactly the settable surface', () => {
       'updateGraphDb',                              // a debug switch, not tuning
       'cypherfixGithubToken', 'activationState',    // never a pipeline parameter
       'jsReconUploadedFiles',                       // upload-managed
+      'nucleiDockerImage',                          // images are fixed, not settings
     ]) {
       expect(described.has(refused), `${refused} must not be advertised`).toBe(false)
     }
@@ -73,7 +75,6 @@ describe('describe_recon_settings covers exactly the settable surface', () => {
     const described = new Set(allSettings().map(s => s.key))
     for (const opened of [
       'naabuRateLimit', 'takeoverRateLimit', 'ffufRate',   // every rate, not 3 of 15
-      'nucleiDockerImage',                                  // open; the runtime pins it
       'httpxCustomHeaders',                                 // open; the validator checks it
       'ffufWordlist',                                       // open; the path is validated
       'stealthMode', 'nucleiTags', 'arjunTimeout',
@@ -219,6 +220,25 @@ describe('describe_recon_settings teaches the two-level model', () => {
 
   test('it needs recon:read', async () => {
     await expect(describeReconSettings(ctx([]))).rejects.toBeInstanceOf(McpScopeError)
+  })
+
+  test('it lists the hostname-policy caps among the scope fields update_project_scope changes', async () => {
+    const r = await describeReconSettings(ctx())
+    const byKey = Object.fromEntries(r.scopeFields.map(s => [s.key, s]))
+    expect(byKey.ipHostnameMaxScanned).toMatchObject({ min: 1, max: 2000, unit: 'count', default: 100,
+      changedBy: 'update_project_scope' })
+    expect(byKey.ipHostnamePassiveMaxNames).toMatchObject({ min: 1, max: 10000, default: 500 })
+    expect(byKey.ipHostnameMode.values).toEqual(['ip_only', 'record_only', 'record_filter', 'scan_all'])
+    // Not advertised as settable through update_recon_settings.
+    expect(allSettings().map(s => s.key)).not.toContain('ipHostnameMaxScanned')
+  })
+
+  test('a group filter reaches the scope fields too', async () => {
+    const r = await describeReconSettings(ctx(), { group: 'ipHostname' })
+    expect(r.scopeFields.map(s => s.key).sort()).toEqual([
+      'ipHostnameExclude', 'ipHostnameInclude', 'ipHostnameMaxScanned', 'ipHostnameMode',
+      'ipHostnamePassiveExpand', 'ipHostnamePassiveMaxNames', 'ipHostnameScanAllConfirmed',
+    ])
   })
 
   test('it reads no tenant data at all', async () => {

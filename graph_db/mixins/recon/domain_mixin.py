@@ -2,6 +2,7 @@
 
 Part of the recon_mixin.py split. Methods pasted unchanged.
 """
+import ipaddress
 import json
 import hashlib
 from datetime import datetime
@@ -9,6 +10,16 @@ from urllib.parse import urlparse, parse_qs
 
 from graph_db.cpe_resolver import _is_ip_address
 from graph_db.mixins.recon.scope import home_domain, org_for_scan_root, project_orgs
+
+
+def _canonical_address(value) -> str:
+    """One spelling per address (``2001:DB8::1`` is ``2001:db8::1``); any other
+    text comes back trimmed."""
+    text = str(value).strip().strip("[]")
+    try:
+        return str(ipaddress.ip_address(text))
+    except ValueError:
+        return text
 
 # The first clause of every read-modify-write on an org Domain (GDB-11). Several
 # scan roots share one org Domain and up to twelve partial recons run at once,
@@ -20,6 +31,22 @@ ORG_DOMAIN_LOCK = "SET d._scope_lock = true REMOVE d._scope_lock"
 # a node several scan roots share means nothing (§4.11.3). scan_timestamp stays.
 RETIRED_DOMAIN_RUN_PROPS = ("target", "filtered_mode", "wildcard_mode", "subdomain_filter",
                             "modules_executed", "anonymous_mode", "bruteforce_mode", "scan_type")
+
+
+def _unrecognized_quiet_session(driver):
+    """A session that does not log UNRECOGNIZED notifications (01N52).
+
+    `ip_mode` is written only by an IP-mode scan, so on a database that never
+    ran one Neo4j does not know the key and warns on every read of it, though
+    `coalesce(d.ip_mode, false)` handles the absence on purpose. Scoped to the
+    one query that reads it, so a real typo elsewhere still warns.
+    """
+    try:
+        from neo4j import NotificationDisabledClassification
+    except ImportError:  # pragma: no cover - an older driver logs the warning
+        return driver.session()
+    return driver.session(notifications_disabled_classifications=[
+        NotificationDisabledClassification.UNRECOGNIZED])
 
 
 def _merge_unique(existing: list, new: list) -> list:
@@ -176,7 +203,7 @@ class DomainMixin:
         related = sorted({str(n).strip().lower() for n in related or [] if str(n).strip()})
         if not related:
             return []
-        with self.driver.session() as session:
+        with _unrecognized_quiet_session(self.driver) as session:
             record = session.run(
                 """
                 MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -326,10 +353,14 @@ class DomainMixin:
                     # A scan root below its org is a Subdomain of the org, marked
                     # as the root it is (D-16); the org apex keeps today's shape.
                     is_scan_root = subdomain == root_domain and root_domain != org_domain
+                    # A name another source found (urlscan, a certificate SAN,
+                    # uncover, JS Recon) keeps it: first writer only.
+                    source = subdomain_info.get("source") if isinstance(subdomain_info.get("source"), str) else None
                     session.run(
                         """
                         MERGE (s:Subdomain {name: $name, user_id: $user_id, project_id: $project_id})
                         SET s.is_scan_root = CASE WHEN $is_scan_root THEN true ELSE s.is_scan_root END,
+                            s.source = coalesce(s.source, $source),
                             s.has_dns_records = $has_records,
                             s.status = coalesce(s.status, $status),
                             s.discovered_at = coalesce(s.discovered_at, datetime()),
@@ -344,6 +375,7 @@ class DomainMixin:
                         name=subdomain, user_id=user_id, project_id=project_id,
                         has_records=has_records, status=status,
                         ai_service_hint=ai_service_hint, is_scan_root=is_scan_root,
+                        source=source,
                     )
                     stats["subdomains_created"] += 1
                     if ai_service_hint:
@@ -513,6 +545,11 @@ class DomainMixin:
         - IP nodes and RESOLVES_TO relationships
         - BELONGS_TO relationships from subdomains to mock domain
         - Per-IP WHOIS data on IP nodes
+
+        Every target IP gets its node from its placeholder's ``actual_ip`` (R-4),
+        and when the dict declares ``metadata.expanded_ips`` no IP outside that
+        list is ever written: a PTR name's forward answer need not be a target
+        (B-01).
         """
         stats = {
             "domain_created": False,
@@ -565,6 +602,11 @@ class DomainMixin:
 
             # 2. Create Subdomain nodes, IP nodes, and relationships
             subdomains_dns = dns_data.get("subdomains", {})
+            # Every IP-mode builder declares the target list, so an IP-mode
+            # dict without one writes no IP (fail closed); only a dict that
+            # does not say IP mode is written as is.
+            targets = ({_canonical_address(ip) for ip in metadata.get("expanded_ips") or [] if ip}
+                       if "expanded_ips" in metadata or metadata.get("ip_mode") else None)
 
             for subdomain_name in subdomains:
                 try:
@@ -616,6 +658,10 @@ class DomainMixin:
                     # Create IP nodes and RESOLVES_TO relationships
                     ips = sub_dns.get("ips", {})
                     all_ips = (ips.get("ipv4", []) or []) + (ips.get("ipv6", []) or [])
+                    if is_mock and actual_ip:
+                        all_ips = [actual_ip]
+                    if targets is not None:
+                        all_ips = [ip for ip in all_ips if _canonical_address(ip) in targets]
 
                     for ip in all_ips:
                         # Get WHOIS info for this IP if available

@@ -42,7 +42,7 @@ const UNCLASSIFIED = ['name', 'description', 'vhostSniCustomWordlist', 'supplyCh
  * so these are the columns a preset used to lose.
  */
 const ABSENT_FROM_BACKEND_DEFAULTS = [
-  'katanaScope', 'sqliLevel', 'sqliRisk', 'sqliTamperScripts', 'ssrfCloudProviders',
+  'sqliLevel', 'sqliRisk', 'sqliTamperScripts', 'ssrfCloudProviders',
   'rceAggressivePayloads', 'pathTraversalRequestTimeout', 'trufflehogEnabled',
   'trufflehogConcurrency', 'cypherfixDefaultBranch', 'cypherfixRequireApproval',
   'supplyChainEcosystems', 'supplyChainOrgMaxRepos', 'triageReviewBudget',
@@ -54,6 +54,14 @@ const ABSENT_FROM_BACKEND_DEFAULTS = [
 // ============================================================
 
 describe('PRESET_EXCLUDED_FIELDS', () => {
+  test('Jev provider selections never travel or overwrite the receiving selection', () => {
+    expect(PRESET_EXCLUDED_FIELDS.has('jevProviderId')).toBe(true)
+    expect(extractPresetSettings({ jevProviderId: 'owner-provider' })).not.toHaveProperty('jevProviderId')
+    const applied = applyPresetSettings(
+      { jevProviderId: 'receiving-provider' }, { jevProviderId: 'foreign-provider' }, {})
+    expect(applied.jevProviderId).toBe('receiving-provider')
+  })
+
   test('is a Set', () => {
     expect(PRESET_EXCLUDED_FIELDS).toBeInstanceOf(Set)
   })
@@ -74,6 +82,7 @@ describe('PRESET_EXCLUDED_FIELDS', () => {
       ...fieldsWhere(f => f.tool === 'engagement').map(f => f.key),
       ...fieldsWhere(f => f.deny_reason === 'upload-managed').map(f => f.key),
       ...fieldsWhere(f => f.read_deny_reason === 'credential').map(f => f.key),
+      ...fieldsWhere(f => f.validator === 'provider_reference').map(f => f.key),
       ...fieldsWhere(f => f.deny_reason === 'escalation' || f.deny_reason === 'not-tuning').map(f => f.key),
       ...bookkeeping.map(f => f.key),
       ...fieldsWhere(f => f.deny_reason === 'secret').map(f => f.key),
@@ -209,7 +218,6 @@ describe('extractPresetSettings', () => {
     // The create form only holds what /defaults returned.
     const result = extractPresetSettings({ naabuEnabled: false })
     expect(result.naabuEnabled).toBe(false)
-    expect(result.katanaScope).toBe('dn')
     expect(result.sqliLevel).toBe(1)
     expect(result.triageReviewBudget).toBe(150)
     expect(result.agentLport).toBeNull()
@@ -791,7 +799,8 @@ describe('ProjectForm: both preset kinds go through loadPreset', () => {
 
   test('it saves only the preset fields, not the whole form, as a compare-and-swap', () => {
     expect(loadPreset).toMatch(/pickPresetFields\(next/)
-    expect(loadPreset).toMatch(/const versioned = savedVersionRef\.current \? \{ \.\.\.saved, updatedAt: savedVersionRef\.current \} : saved/)
+    // withoutOwnerSecrets (step 5.2): a collaborator's save leaves the owner's secret columns out.
+    expect(loadPreset).toMatch(/const versioned = withoutOwnerSecrets\(savedVersionRef\.current \? \{ \.\.\.saved, updatedAt: savedVersionRef\.current \} : saved\)/)
     expect(loadPreset).toMatch(/mutateAsync\(\{ projectId, data: versioned/)
   })
 

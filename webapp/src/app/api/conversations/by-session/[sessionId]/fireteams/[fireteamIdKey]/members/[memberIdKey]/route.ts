@@ -3,6 +3,7 @@ import { internalError } from '@/lib/routeErrors'
 import prisma from '@/lib/prisma'
 import { isInternalRequest } from '@/lib/session'
 import { requireEffectiveUser, requireConversationAccessBySession } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
 
 // PATCH /api/conversations/by-session/[sessionId]/fireteams/[fireteamIdKey]/members/[memberIdKey]
 // Update a fireteam member's final state. Called by the agent (carve-out); browser
@@ -19,6 +20,8 @@ export async function PATCH(
       if (eff instanceof NextResponse) return eff
       const guard = await requireConversationAccessBySession(eff, sessionId)
       if (guard instanceof NextResponse) return guard
+      const auth = await requirePermission(request, 'agent:chat', { projectId: guard.conversation.projectId })
+      if (auth instanceof NextResponse) return auth
     }
 
     const body = await request.json()
@@ -42,8 +45,8 @@ export async function PATCH(
       data: updates,
     })
     return NextResponse.json({ id: member.id, status: member.status })
-  } catch (error: any) {
-    if (error?.code === 'P2025') {
+  } catch (error) {
+    if (!!error && typeof error === 'object' && 'code' in error && error.code === 'P2025') {
       return NextResponse.json({ error: 'Member not found' }, { status: 404 })
     }
     return internalError(error, 'Failed to patch fireteam member')

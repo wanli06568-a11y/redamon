@@ -25,14 +25,16 @@ from orchestrator_helpers.parsing import try_parse_llm_decision
 from orchestrator_helpers.json_utils import normalize_content, json_dumps_safe
 from orchestrator_helpers.llm_retry import retry_llm_call
 from orchestrator_helpers.llm_retry import llm_error_reason
+from agent_in_the_loop.purpose import llm_purpose
 import orchestrator_helpers.chain_graph_writer as chain_graph
 from orchestrator_helpers.productivity import (
     audit_productivity_claim,
     build_productivity_audit_section,
     downgrade_verdict_to_no_progress,
 )
-from project_settings import get_setting, get_allowed_tools_for_phase, DANGEROUS_TOOLS
+from project_settings import get_setting, get_allowed_tools_for_phase, is_dangerous_call
 from tools import set_tenant_context, set_phase_context, set_graph_view_context
+from sandbox_router import model_note
 
 logger = logging.getLogger(__name__)
 
@@ -275,7 +277,7 @@ def _plan_has_dangerous_tool(decision: LLMDecision) -> bool:
     plan = decision.tool_plan
     if not plan or not plan.steps:
         return False
-    return any((s.tool_name or "") in DANGEROUS_TOOLS for s in plan.steps)
+    return any(is_dangerous_call(s.tool_name, s.tool_args) for s in plan.steps)
 
 
 def _build_pending_confirmation(decision: LLMDecision, state: FireteamMemberState) -> dict:
@@ -364,8 +366,7 @@ Tools fall into FOUR shape buckets — pick the right one per tool name:
     google_dork        -> {{"query": "..."}}
     shodan             -> {{"action": "host"|"search"|"dns_reverse"|"dns_domain"|"count", "query": "...", "ip": "...", "domain": "..."}}
     execute_code       -> {{"code": "...", "language": "python", "filename": "exploit"}}
-    execute_playwright -> {{"url": "...", "selector": "...", "format": "text"|"html"}}  OR  {{"script": "..."}}
-    tradecraft_lookup  -> {{"resource_id": "...", "query": "..."}}
+    execute_playwright -> {{"url": "...", "selector": "...", "format": "text"|"html"}}  OR  {{"script": "..."}}{tradecraft_args}
 
   Shape D — no args: msf_restart -> {{}}
 
@@ -588,7 +589,7 @@ def _build_pending_output_section(state: FireteamMemberState) -> str:
             parts.append(
                 f"### Tool {i+1}: {s.get('tool_name', 'unknown')} ({status})\n"
                 f"Args: {json_dumps_safe(s.get('tool_args', {}))}\n"
-                f"Output:\n{wrap_untrusted(output)}"
+                f"Output:\n{model_note(s)}{wrap_untrusted(output)}"
             )
         return _MEMBER_PENDING_PLAN_OUTPUTS_SECTION.format(
             n_tools=len(plan_steps),
@@ -605,7 +606,7 @@ def _build_pending_output_section(state: FireteamMemberState) -> str:
             tool_name=prev_step.get("tool_name", ""),
             tool_args=str(prev_step.get("tool_args", {}))[:500],
             success=bool(prev_step.get("success", True)),
-            tool_output=wrap_untrusted(str(prev_step.get("tool_output", ""))[:max_chars]),
+            tool_output=model_note(prev_step) + wrap_untrusted(str(prev_step.get("tool_output", ""))[:max_chars]),
         )
 
     return ""
@@ -614,6 +615,7 @@ def _build_pending_output_section(state: FireteamMemberState) -> str:
 def _build_member_prompt(state: FireteamMemberState) -> str:
     from prompts import get_phase_tools
     from prompts.base import build_tool_args_section, build_compact_tool_list
+    from tradecraft.overlay import args_examples
 
     phase = state.get("current_phase", "informational")
 
@@ -797,6 +799,9 @@ def _build_member_prompt(state: FireteamMemberState) -> str:
         tool_list=tool_list,
         tool_args_section=tool_args_section,
         pending_output_section=pending_output_section,
+        # Tradecraft's examples only in a run with an active resource (the run's binding, which
+        # the members inherit).
+        tradecraft_args=args_examples(),
     )
     # Prepend the budget prefix (if any). Sits ABOVE the mission header so the
     # LLM reads it before anything else.
@@ -834,7 +839,9 @@ async def fireteam_member_think_node(
     member_id = state.get("member_id") or "unknown"
     member_name = state.get("member_name") or member_id
     session_id = state.get("session_id") or ""
-    user_id = state.get("user_id") or ""
+    # The graph tenant (the project's owner) every chain write below carries; a member
+    # state from before step 5.3 has none, and its user_id was the owner.
+    tenant_id = state.get("tenant_user_id") or state.get("user_id") or ""
     project_id = state.get("project_id") or ""
     fireteam_id = state.get("fireteam_id") or None
     prev_step_id = state.get("_last_chain_step_id")
@@ -872,7 +879,7 @@ async def fireteam_member_think_node(
                 step_id=chain_step_id,
                 chain_id=session_id,
                 prev_step_id=prev_step_id,
-                user_id=user_id,
+                user_id=tenant_id,
                 project_id=project_id,
                 iteration=int(prev_step.get("iteration") or 0),
                 phase=state.get("current_phase", "informational"),
@@ -899,7 +906,7 @@ async def fireteam_member_think_node(
                         neo4j_uri, neo4j_user, neo4j_password,
                         chain_id=session_id,
                         step_id=chain_step_id,
-                        user_id=user_id,
+                        user_id=tenant_id,
                         project_id=project_id,
                         failure_type="tool_error",
                         tool_name=prev_step.get("tool_name", ""),
@@ -911,8 +918,9 @@ async def fireteam_member_think_node(
         except Exception as e:
             logger.warning("member chain_step write failed: %s", e)
 
-    # Propagate tenant context so tools called downstream know who we are.
-    set_tenant_context(state.get("user_id", ""), state.get("project_id", ""))
+    # Propagate tenant context so tools called downstream know whose graph it is, and
+    # which chat: the member state carries the parent's session id (_build_member_state).
+    set_tenant_context(tenant_id, project_id, session_id)
     set_phase_context(state.get("current_phase", "informational"))
     if graph_view_cyphers:
         set_graph_view_context(graph_view_cyphers.get(session_id))
@@ -1005,9 +1013,11 @@ async def fireteam_member_think_node(
                 ))
 
         try:
-            response = await retry_llm_call(
-                llm, llm_messages, label=f"{session_id} member {member_id}",
-            )
+            with llm_purpose("fireteam_member", member_id=member_id, member_name=member_name,
+                             iteration=current_iter + 1, attempt=attempt):
+                response = await retry_llm_call(
+                    llm, llm_messages, label=f"{session_id} member {member_id}",
+                )
         except Exception as exc:
             logger.error(
                 "[%s] member %s LLM call failed: %s", session_id, member_id, exc,
@@ -1091,7 +1101,7 @@ async def fireteam_member_think_node(
     tool_confirmation_enabled = get_setting("REQUIRE_TOOL_CONFIRMATION", True)
     is_dangerous = False
     if tool_confirmation_enabled:
-        if decision.action == "use_tool" and (decision.tool_name or "") in DANGEROUS_TOOLS:
+        if decision.action == "use_tool" and is_dangerous_call(decision.tool_name, decision.tool_args):
             is_dangerous = True
         elif decision.action == "plan_tools" and _plan_has_dangerous_tool(decision):
             is_dangerous = True
@@ -1232,7 +1242,7 @@ async def fireteam_member_think_node(
                         neo4j_uri, neo4j_user, neo4j_password,
                         step_id=prev_chain_step_id,
                         extracted_info=extracted_info,
-                        user_id=user_id,
+                        user_id=tenant_id,
                         project_id=project_id,
                         tool_name=prev_step.get("tool_name") or "" if prev_step else "",
                     )
@@ -1248,7 +1258,7 @@ async def fireteam_member_think_node(
                         neo4j_uri, neo4j_user, neo4j_password,
                         chain_id=session_id,
                         step_id=prev_chain_step_id,
-                        user_id=user_id,
+                        user_id=tenant_id,
                         project_id=project_id,
                         attack_type=details.get("attack_type", state.get("attack_path_type", "cve_exploit")),
                         target_ip=details.get("target_ip", ""),
@@ -1273,7 +1283,7 @@ async def fireteam_member_think_node(
                         neo4j_uri, neo4j_user, neo4j_password,
                         chain_id=session_id,
                         step_id=prev_chain_step_id,
-                        user_id=user_id,
+                        user_id=tenant_id,
                         project_id=project_id,
                         finding_type=cf.finding_type,
                         severity=cf.severity,
@@ -1487,7 +1497,7 @@ async def fireteam_member_think_node(
                                 step_id=_sid,
                                 chain_id=session_id,
                                 prev_step_id=_prev,
-                                user_id=user_id,
+                                user_id=tenant_id,
                                 project_id=project_id,
                                 iteration=plan_iteration,
                                 phase=current_phase,
@@ -1518,7 +1528,7 @@ async def fireteam_member_think_node(
                             neo4j_uri, neo4j_user, neo4j_password,
                             chain_id=session_id,
                             step_id=step_id,
-                            user_id=user_id,
+                            user_id=tenant_id,
                             project_id=project_id,
                             failure_type="tool_error",
                             tool_name=plan_step.get("tool_name", ""),
@@ -1543,7 +1553,7 @@ async def fireteam_member_think_node(
                         neo4j_uri, neo4j_user, neo4j_password,
                         chain_id=session_id,
                         step_id=last_written_step_id,
-                        user_id=user_id,
+                        user_id=tenant_id,
                         project_id=project_id,
                         attack_type=details.get("attack_type", state.get("attack_path_type", "cve_exploit")),
                         target_ip=details.get("target_ip", ""),
@@ -1564,7 +1574,7 @@ async def fireteam_member_think_node(
                         neo4j_uri, neo4j_user, neo4j_password,
                         chain_id=session_id,
                         step_id=last_written_step_id,
-                        user_id=user_id,
+                        user_id=tenant_id,
                         project_id=project_id,
                         finding_type=cf.finding_type,
                         severity=cf.severity,
