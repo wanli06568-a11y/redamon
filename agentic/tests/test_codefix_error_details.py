@@ -56,8 +56,12 @@ def _run(orch, remediation_loader):
     async def no_update(*_a, **_k):
         return None
 
+    async def claimed(_rid):
+        return "claimed", {}
+
     orch._load_remediation = remediation_loader
-    orch._update_remediation = no_update
+    orch._claim = claimed
+    orch._release = no_update
     with mock.patch.object(module, "load_cypherfix_settings", settings):
         asyncio.run(orch.run("rem-1"))
     return orch.callback.errors
@@ -276,13 +280,18 @@ async def _drive_loop(orch):
     async def llm():
         return object()
 
+    async def claimed(_rid):
+        return "claimed", {}
+
     orch._load_remediation = found
-    orch._update_remediation = nothing
+    orch._claim = claimed
+    orch._release = nothing
     orch._init_llm = llm
     orch._finalize = nothing
     with mock.patch.object(module, "load_cypherfix_settings", settings), \
          mock.patch.object(module, "GitHubRepoManager", _Repo), \
          mock.patch.object(module.sandbox_client, "spawn", nothing), \
+         mock.patch.object(module.sandbox_client, "read_runtimes", nothing), \
          mock.patch.object(module, "github_list_dir", listing), \
-         mock.patch.object(module, "build_codefix_system_prompt", lambda *a: "prompt"):
+         mock.patch.object(module, "build_codefix_system_prompt", lambda *a, **k: "prompt"):
         await orch.run("rem-1")

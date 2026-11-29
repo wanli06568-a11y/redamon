@@ -26,6 +26,7 @@
  * row through `McpToolError`'s `audit` argument.
  */
 import { requireScope, assertMcpProjectAccess, mcpProjectAccess } from '@/lib/mcpAuth'
+import { codeLocationList, readEvidenceBasis } from '@/lib/codeLocations'
 import { McpToolError } from '@/lib/mcp/errors'
 import { enforceRate, type McpContext } from '@/lib/mcp/tools'
 import {
@@ -71,9 +72,38 @@ function num(value: unknown): number | null {
 
 const str = (value: unknown): string => (typeof value === 'string' ? value : '')
 
+/**
+ * The RedAmon agent's own proof of a finding it recorded, from the detail's
+ * `agent` block (present only on an agent finding). Counts and enums only: the
+ * sessions' chat titles and ids stay off this surface, so no session can be
+ * addressed from a triage:read token.
+ */
+function agentProof(block: unknown): { agent?: Record<string, unknown> } {
+  if (!block || typeof block !== 'object') return {}
+  const a = block as Record<string, unknown>
+  return {
+    agent: {
+      proven: a.proven === true,
+      proofType: str(a.proof_type) || null,
+      provenAt: str(a.proven_at) || null,
+      observations: num(a.observations) ?? 0,
+      liveSessions: num(a.session_count) ?? 0,
+      anchorState: str(a.anchor_state) || null,
+      possibleDuplicateOf: Array.isArray(a.possible_duplicate_of)
+        ? (a.possible_duplicate_of as unknown[]).filter((id): id is string => typeof id === 'string')
+        : [],
+      // White-box only, so a black-box finding's block keeps its shape: where in the
+      // project's attached source the agent placed it, and what it rests on.
+      ...(codeLocationList(a.code_locations).length ? { codeLocations: codeLocationList(a.code_locations) } : {}),
+      ...(readEvidenceBasis(a.evidence_basis) ? { evidenceBasis: readEvidenceBasis(a.evidence_basis) } : {}),
+    },
+  }
+}
+
 function personDecided(row: Record<string, unknown>): boolean {
   return row.triage_source === 'human' &&
-    (row.triage_status === 'confirmed' || row.triage_status === 'likely_noise')
+    (row.triage_status === 'confirmed' || row.triage_status === 'likely_noise' ||
+      row.triage_status === 'duplicate')
 }
 
 // ---------------------------------------------------------------------------
@@ -169,6 +199,11 @@ export async function getFindingTriage(
           token: str(row.triage_verdict_token) || null,
           at: row.triage_verdict_at ?? null,
           reason: str(row.triage_reason) || null,
+          // The app's "Same as" on an agent finding: the recon finding it names.
+          ...(row.triage_status === 'duplicate'
+            ? { duplicateOf: { id: str(row.triage_duplicate_of) || null,
+                               label: str(row.triage_duplicate_of_label) || null } }
+            : {}),
         }
       : null,
     detector: {
@@ -182,7 +217,8 @@ export async function getFindingTriage(
     // `count` is proof of THIS finding. `triage_proof` records proof on its
     // host, which says the host is compromised, not that this finding is real.
     proof: { count: proofTypes.length, labels: proofTypes,
-             provenNow: row.proven_now === true, onProvenHost: Boolean(row.triage_proof) },
+             provenNow: row.proven_now === true, onProvenHost: Boolean(row.triage_proof),
+             ...agentProof(detail.agent) },
     run: {
       runId: str(row.triage_run_id) || null,
       triagedAt: row.triaged_at ?? null,
@@ -349,6 +385,9 @@ export async function getTriageStatus(ctx: McpContext, projectId: string) {
       mcpRunsPerDay: MCP_RUNS_PER_DAY,
     },
     decidedByCounts: (facets?.decided_by as Record<string, number> | undefined) ?? null,
+    // The RedAmon agent's own findings against everyone else's; an agent older
+    // than the facet sends none.
+    foundByCounts: (facets?.found_by as Record<string, number> | undefined) ?? null,
     blocking: preflight.liveRun ? RUN_BLOCKS : [],
     notes: [
       'A live run holds up version activation, Recon Delta on the current graph, Mute Rules ' +

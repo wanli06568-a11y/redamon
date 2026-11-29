@@ -5,8 +5,10 @@ Single source of truth for tool metadata used by dynamic prompt builders.
 Dict insertion order defines tool priority (first = highest).
 """
 
-import threading
 import contextvars
+import json
+import os
+import threading
 from typing import Optional
 
 # Tracks which TOOL_REGISTRY keys were injected by the most recent MCP manifest
@@ -28,6 +30,51 @@ _tradecraft_v2_overlay: contextvars.ContextVar[Optional[dict]] = contextvars.Con
 # tolerate either pre- or post-mutation state (insertion order is preserved
 # across mutations and dict access is GIL-protected at the Python level).
 _registry_lock = threading.RLock()
+
+
+def _wordlists_description() -> str:
+    """The `wordlists` entry's description: how to use the tool, then the map of the catalog.
+
+    The map's numbers and start paths are generated from the Kali image's catalog into
+    wordlists_map.json (tooling/scripts/wordlists/gen_prompt_map.py; a test runs its --check).
+    The map rides in this description so it reaches the prompt exactly when the tool is offered,
+    and the other descriptions name no wordlist paths of their own."""
+    head = (
+        '**wordlists** (wordlist catalog; read-only, no target traffic, no approval; not the Kali `wordlists` command)\n'
+        '   - Never guess a wordlist path. `action="search"` + `category` ranks lists (start, recommended, then '
+        'smallest); narrow with `tech` (tomcat, ssh, jwt...), `query`, `max_lines`, or `format="combos"` for '
+        '`hydra -C`. `action="info"` + `id` or `path`: size, format, warnings, first lines. `action="tree"`: all categories.\n'
+    )
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wordlists_map.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cats = json.load(fh)["categories"]
+    except (OSError, ValueError, KeyError):
+        return head + '   - Map unavailable: start with `action="tree"`.'
+    rows = []
+    for c in cats:
+        line = f'     {c["category"]:<16}{c["lists"]:>4}'
+        if c.get("hint"):
+            line += f'  {c["hint"]}'
+        if c["category"] == "creds/passwords":
+            line += f'  online start: `{c["start"]}`  offline (cracking): `{c.get("offline_start")}`'
+        elif c["category"] == "creds/combos":
+            # A search hint, not a default: the all-products list is the wrong first try
+            # against one service.
+            line += f'; generic: `{c["start"]}`'
+        elif c.get("start"):
+            line += f'  start: `{c["start"]}`'
+        rows.append(line)
+    return head + (
+        '   - Map (category, lists, start):\n' + "\n".join(rows) + "\n"
+        '   - Metasploit\'s `*_userpass.txt` are space-separated: `hydra -C` takes their `<id>-colon` copy '
+        '(`/opt/wordlists/derived/`), Metasploit `USERPASS_FILE` the original.\n'
+        '   - This project\'s lists: workspace `wordlists/<category>/` and `uploads/*.txt` (ids `project:...`). '
+        'Later runs take them as this project\'s own: put there only words harvested from this target '
+        '(cewl, OSINT names); a copy, merge or filtered cut of catalog lists, and any payload file, goes in `notes/`.\n'
+        '   - Smallest list that fits first. Stealth mode: search defaults to `max_lines=5000`. '
+        'In `kali_shell`: `$(wl path <id>)`.'
+    )
 
 
 TOOL_REGISTRY = {
@@ -306,7 +353,7 @@ TOOL_REGISTRY = {
     },
     "fs_mkdir": {
         "purpose": "Create a workspace directory",
-        "when_to_use": "Pre-create an output subtree before writing many files into it. Default subdirs (notes/, tool-outputs/, jobs/, uploads/) are auto-created on first access; you only need fs_mkdir for custom layouts.",
+        "when_to_use": "Pre-create an output subtree before writing many files into it. Default subdirs (notes/, tool-outputs/, jobs/, uploads/, wordlists/) are auto-created on first access; you only need fs_mkdir for custom layouts.",
         "args_format": '"path": "relative directory path", "parents": bool (optional, default true)',
         "description": (
             '**fs_mkdir** (workspace mkdir)\n'
@@ -524,6 +571,107 @@ TOOL_REGISTRY = {
             '**job_list** (project job inventory)\n'
             '   - Returns rows sorted by `started_at` descending.\n'
             '   - Augments with on-disk meta files so jobs that survived agent restart still appear (with `interrupted` status).'
+        ),
+    },
+
+    # =========================================================================
+    # WHITE-BOX CODE TOOLS (code_intel/). Offered only in a session a person switched to
+    # white-box: they read the source snapshot attached to the project, pinned for the
+    # session, and nothing else. Read-only, no target traffic. Their output is the target's
+    # own code, so it is untrusted data like any tool output.
+    # =========================================================================
+
+    "code_analyst": {
+        "purpose": "Answer ONE focused question about the attached source code, with verified file:line citations",
+        "when_to_use": "White-box sessions: before testing a route x vulnerability class (trace_flow / authz_check / explain_defense), to map entrypoints or sinks, to find the code behind a live error, or to explain why the live target disagrees with the code (explain_divergence). Prefer it to reading files yourself.",
+        "args_format": '"intent": "map_entrypoints|trace_flow|explain_defense|authz_check|find_sinks|locate|explain_divergence|free", "question": "one focused question", "entrypoint": "METHOD /path this is about (optional, keeps the coverage ledger)", "vuln_class": "sqli|cmd|ssrf|file|authz|authn|xss|ssti|deser|xxe|redirect|secret (optional)", "focus": ["files or folders to start from"] (optional), "live_context": "the live request/response/error this is about (optional; never cached)", "depth": "quick|standard|deep (optional, default standard)"',
+        "description": (
+            '**code_analyst** (white-box evaluation sub-agent)\n'
+            '   - A bounded, read-only sub-agent reads the snapshot for you (quick 4 / standard 10 / deep 20 steps) and returns a structured answer: verdict, confidence, code_locations (each checked against the snapshot: verified true/false), data_flow, slot_or_context, defenses (and the inputs they FAIL to cover), witness_payloads tailored to the sink, and a live_prediction ("if vulnerable: ...; if safe: ...").\n'
+            '   - It is a HYPOTHESIS from code, never proof: send the smallest live request that tests the live_prediction next. Live decides the verdict.\n'
+            '   - Pass `entrypoint` and `vuln_class` when the question is about a route x class pair, so WHITE-BOX COVERAGE records the verdict.\n'
+            '   - Ask one thing per call ("What exactly does blocked() in /preview reject, and what does it miss?"), not "audit the app".'
+        ),
+    },
+    "code_brief": {
+        "purpose": "Read the Code Intelligence Brief of the attached source, or one section of it",
+        "when_to_use": "White-box: when the CODE BRIEF block in your prompt is not enough. Sections: stack, entrypoints, auth, sinks, filters, enablers, deployment, blind_spots, leads (regex sink/secret hits to verify), deps (dependency purls for execute_osv_scanner).",
+        "args_format": '"section": "stack|entrypoints|auth|sinks|filters|enablers|deployment|blind_spots|leads|deps (optional; empty = whole brief)"',
+        "description": (
+            '**code_brief** (white-box map of the code)\n'
+            '   - The brief is a model-written summary of the snapshot built once per snapshot; every entry keeps the file:line it came from. Verify a claim before relying on it.\n'
+            '   - `leads` are regex hits (dangerous sinks, hardcoded secrets with values redacted): places to look, never findings.\n'
+            '   - `deps` lists the dependencies as purls you can pass to execute_osv_scanner, then ask code_analyst whether the vulnerable function is reachable.'
+        ),
+    },
+    "code_routes": {
+        "purpose": "List the application's routes from the code: METHOD /path -> handler file:line, guards, parameters",
+        "when_to_use": "White-box: to see every entrypoint, including routes recon never found (hidden admin, debug, internal APIs), and which ones carry no authentication guard.",
+        "args_format": '"filter": "substring of a path, method, handler or file (optional)"',
+        "description": (
+            '**code_routes** (white-box route table)\n'
+            '   - Extracted per framework (Flask, FastAPI, Django, Express, Next.js, Go, Spring, Laravel, Rails/Sinatra, plain PHP). `[none seen]` means no guard decorator or middleware was found on the route: check it with code_analyst(intent="authz_check").\n'
+            '   - A route in the code that recon never saw is often the best white-box finding; a live route absent here is another service, a proxy, or a different version.'
+        ),
+    },
+    "code_locate": {
+        "purpose": "Map a live observation to the code: a path, a parameter, an error string or a stack trace",
+        "when_to_use": "White-box, every time the target shows something new: a 500 with a stack trace, an error message, an unexpected endpoint or parameter. One call usually lands on the exact handler.",
+        "args_format": '"method": "GET (optional)", "path": "/api/x/42 (optional)", "param": "parameter name (optional)", "error_text": "the error or stack trace text (optional)"',
+        "description": (
+            '**code_locate** (white-box live -> code jump)\n'
+            '   - `path` matches route patterns (`/api/x/:id` matches `/api/x/42`); `param` lists the routes that read it and its first uses; `error_text` maps stack frames to snapshot files and finds where the message is written.'
+        ),
+    },
+    "code_tree": {
+        "purpose": "Folder layout of the attached source snapshot",
+        "when_to_use": "White-box: first orientation in an unfamiliar repository.",
+        "args_format": '"path": "folder relative to the snapshot root (optional, default .)", "depth": int (optional, default 3)',
+        "description": '**code_tree** (white-box layout)\n   - Folders and files with sizes, at most 500 entries; folders past `depth` show their file count. Narrow `path` for big repositories.',
+    },
+    "code_find": {
+        "purpose": "Find files in the attached source snapshot by glob",
+        "when_to_use": "White-box: locate a file by name or pattern (e.g. '*auth*', '**/*.sql', 'config/*').",
+        "args_format": '"glob": "pattern", "path": "folder to search under (optional)"',
+        "description": '**code_find** (white-box file search)\n   - Matches the full relative path or the file name; at most 300 results.',
+    },
+    "code_grep": {
+        "purpose": "Regex search across the attached source snapshot (ripgrep)",
+        "when_to_use": "White-box: find where a sink, a parameter, a string or a call appears.",
+        "args_format": '"pattern": "regex", "path": "folder or file (optional)", "glob": "file glob filter (optional)", "context": int 0-10 (optional), "literal": bool (optional), "case_insensitive": bool (optional)',
+        "description": '**code_grep** (white-box search)\n   - At most 200 matching lines and 64 KB; narrow `path` or `glob` for big repositories.',
+    },
+    "code_read": {
+        "purpose": "Read up to 300 numbered lines of one file of the attached source snapshot",
+        "when_to_use": "White-box: a short, targeted look-up after code_analyst or code_grep pointed at a place. Do not read whole files in bulk: ask code_analyst instead.",
+        "args_format": '"path": "file relative to the snapshot root", "start_line": int (optional, default 1), "end_line": int (optional)',
+        "description": '**code_read** (white-box read)\n   - Lines are numbered; cite them as file:line. At most 300 lines per call: for a question about behaviour, ask code_analyst.',
+    },
+    "code_symbols": {
+        "purpose": "Definitions (functions, classes, methods) in one file of the attached source",
+        "when_to_use": "White-box: see a file's structure before reading it.",
+        "args_format": '"path": "file relative to the snapshot root"',
+        "description": '**code_symbols** (white-box outline)\n   - From the tree-sitter index built when the snapshot was taken.',
+    },
+    "code_definition": {
+        "purpose": "Where a function or class of the attached source is defined, with its body",
+        "when_to_use": "White-box: follow a call to its implementation.",
+        "args_format": '"symbol": "function or class name"',
+        "description": '**code_definition** (white-box go-to-definition)\n   - Up to 5 definitions, each with up to 80 lines of body.',
+    },
+    "code_references": {
+        "purpose": "Where an identifier of the attached source is used",
+        "when_to_use": "White-box: find every caller of a function or every use of a variable.",
+        "args_format": '"symbol": "identifier"',
+        "description": '**code_references** (white-box find-usages)\n   - A word-boundary search for the identifier across the snapshot.',
+    },
+    "code_coverage": {
+        "purpose": "Record a white-box ledger outcome for a route x vulnerability class",
+        "when_to_use": "White-box, after a live test of a code hypothesis that did NOT become a finding: refuted after the bypass attempts (live_refuted), stopped by a live defense (live_blocked), not testable here (untestable: RoE, approval, precondition), or contradicting the code (divergent). A confirmed vulnerability is recorded as a finding as usual.",
+        "args_format": '"entrypoint": "METHOD /path", "vuln_class": "sqli|cmd|ssrf|...", "status": "live_refuted|live_blocked|untestable|divergent|code_safe|code_suspect", "note": "one line why (optional)"',
+        "description": (
+            '**code_coverage** (white-box ledger)\n'
+            '   - Keeps WHITE-BOX COVERAGE true, so you do not re-test what is settled and the report lists what was covered. It writes nothing outside this session.'
         ),
     },
 
@@ -778,8 +926,11 @@ TOOL_REGISTRY = {
             'dalfox (XSS scanner: `dalfox url URL --silence --waf-evasion --deep-domxss --mining-dom`), '
             'kxss (per-param XSS filter probe: `echo "URL?p=v" | kxss` -> reports unfiltered chars), '
             'interactsh-client (blind/OOB callback server for SSRF/XXE/RCE testing)\n'
-            '   - **Password cracking:** '
-            'hashcat (GPU/CPU: `hashcat -m 18200 asrep.hash rockyou.txt -r /usr/share/hashcat/rules/best66.rule --force`, '
+            '   - **Password cracking:** in the sandbox only: never submit a target\'s hashes or '
+            'credentials to an online lookup or cracking site, which hands the client\'s secrets to a '
+            'third party. '
+            'hashcat (GPU/CPU: `hashcat -m 18200 asrep.hash /usr/share/wordlists/rockyou.txt -r /usr/share/hashcat/rules/best66.rule --force`; '
+            'other lists and rules: the `wordlists` tool, categories creds/passwords and cracking/rules; '
             'modes 18200=AS-REP, 13100=Kerberoast, 1000=NTLM, 22=bcrypt), '
             'john (`--wordlist=... --rules=KoreLogic /tmp/hashes.txt`), '
             'hashid (identify hash types: `hashid HASH`), '
@@ -867,14 +1018,8 @@ TOOL_REGISTRY = {
             'tracked by nothing. A forward/OUTBOUND pivot through a foothold you already control (e.g. an '
             'operator-supplied chisel endpoint, or `chisel client ... <local>:<host:port>` to reach a service '
             'inside the target network) is fine — that reaches out, it does not open an inbound port.\n'
-            '   - **Wordlists:**\n'
-            '     - `/usr/share/seclists/Discovery/Web-Content/common.txt` (4750) -- standard web content discovery\n'
-            '     - `/usr/share/seclists/Discovery/Web-Content/big.txt` (20481) -- comprehensive directory list\n'
-            '     - `/usr/share/seclists/Discovery/Web-Content/raft-medium-directories.txt` (29999) -- raft-based enumeration\n'
-            '     - `/usr/share/wordlists/rockyou.txt` (~14M) -- password cracking (also symlinked to `/usr/share/seclists/Passwords/Leaked-Databases/rockyou.txt`)\n'
-            '     - `/usr/share/seclists/Passwords/Common-Credentials/10k-most-common.txt` (10k) -- quick-tier spray / crack\n'
-            '     - `/usr/share/seclists/Usernames/xato-net-10-million-usernames.txt` (~9M) -- kerbrute / user enum\n'
-            '     - `/usr/share/hashcat/rules/best66.rule` -- hashcat rule set; `/usr/share/john/rules/` for john rules\n'
+            '   - **Wordlists:** find one with the `wordlists` tool (search, info) and pass its path; '
+            'in a command, `$(wl path <id>)` expands to it\n'
             '   - **Python libs** (for one-liners via `python3 -c`): '
             'requests, beautifulsoup4, pycryptodome, PyJWT, paramiko, impacket, pwntools, '
             'websockets (CSWSH/per-message auth probes), zeep (SOAP/WS-Security), '
@@ -1000,16 +1145,21 @@ TOOL_REGISTRY = {
         "description": (
             '**execute_ffuf** (Web fuzzing -- directory/vhost/parameter discovery)\n'
             '   - Fast web fuzzer. Place `FUZZ` keyword at the mutation point in URL, header, or body\n'
-            '   - **Wordlists** (pre-installed at `/usr/share/seclists/Discovery/Web-Content/`):\n'
-            '     - `common.txt` (4750 entries -- standard, start here)\n'
-            '     - `big.txt` (20481 entries -- comprehensive)\n'
-            '     - `raft-medium-directories.txt` (29999 entries -- raft-based)\n'
+            '   - **Wordlists:** pick one with the `wordlists` tool (web/dirs, web/files, web/params, web/vhosts) '
+            'and pass its path to `-w`\n'
             '   - Key flags: `-mc` match codes, `-fc` filter codes, `-fs` filter size, '
             '`-ac` auto-calibrate, `-t` threads, `-rate` req/sec, `-noninteractive` (always include)\n'
-            '   - Dir: `-w .../common.txt -u http://target/FUZZ -mc 200,301,302,403 -ac -noninteractive`\n'
+            '   - Dir: `-w /usr/share/seclists/Discovery/Web-Content/common.txt -u http://target/FUZZ -mc 200,301,302,403 -ac -noninteractive`\n'
+            '   - A list with `%EXT%` placeholders (dirsearch syntax): add `-D -e php,html`\n'
             '   - Vhost: `-w wordlist -u http://target -H "Host: FUZZ.domain" -fs 0 -ac -noninteractive`\n'
             '   - Param: `-w wordlist -u "http://target/page?p=FUZZ" -mc all -fs 0 -ac -noninteractive`'
         ),
+    },
+    "wordlists": {
+        "purpose": "Find the right wordlist (read-only catalog)",
+        "when_to_use": "Before any tool that reads a wordlist (ffuf -w, hydra -L/-P/-C, arjun -w, hashcat, john, dnsx, nmap userdb/passdb, Metasploit USER_FILE): search instead of guessing a path",
+        "args_format": '"action": "search", "category": "web/dirs", "tech": "tomcat", "query": "words", "max_lines": 5000, "format": "combos", "id": "list id (info)", "limit": 8',
+        "description": _wordlists_description(),
     },
     "msf_restart": {
         "purpose": "Restart msfconsole",

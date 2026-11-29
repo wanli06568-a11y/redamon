@@ -26,7 +26,8 @@
 
 <p align="center">
   <a href="https://github.com/samugit83/redamon/stargazers"><img height="24" src="https://img.shields.io/github/stars/samugit83/redamon?style=flat&color=2E8B57&label=Stars" alt="GitHub Stars"/></a>
-  <img height="24" src="https://img.shields.io/badge/v7.10.1-release-2E8B57?style=flat" alt="Version 7.10.1"/>
+  <img height="24" src="https://img.shields.io/badge/v8.0.0-release-2E8B57?style=flat" alt="Version 8.0.0"/>
+  <a href="https://github.com/samugit83/redamon/wiki/White-Box-Mode"><img height="24" src="https://img.shields.io/badge/BLACK--BOX-WHITE--BOX-FFFFFF?style=flat&labelColor=000000" alt="Black-box and White-box testing"/></a>
   <img height="24" src="https://img.shields.io/badge/WARNING-SECURITY%20TOOL-B22222?style=flat" alt="Security Tool Warning"/>
   <img height="24" src="https://img.shields.io/badge/LICENSE-MIT-4169A1?style=flat" alt="MIT License"/>
   <img height="24" src="https://img.shields.io/badge/AI-AUTONOMOUS%20AGENT-6A5ACD?style=flat&logo=openai&logoColor=white" alt="AI Powered"/>
@@ -732,6 +733,14 @@ Path validation rejects every traversal trick (project-id injection, symlink esc
 
 > **Full operator manual** (every drawer feature, all 29 workspace tools, the auto-offload policy map, the four protected folders, fireteam coordination patterns via `fs_diff vs_last_read`, and the path-validation safety model): **[Agent Workspace wiki page](https://github.com/samugit83/redamon/wiki/Agent-Workspace)**.
 
+### White-Box Mode: The Agent Reads the Source Code
+
+Conversations are black-box by default: the agent knows only what it observes. Attach the target's source code to a project (**Project Settings → AI Agent → Source Code**: a folder of the project's workspace, or a github.com repository at a branch, tag or commit) and switch a conversation to **White-box** with the drawer's chip. RedAmon freezes the code into a read-only, signed snapshot, your agent model writes a **Code Intelligence Brief** (stack, routes, authentication, sinks, blind spots), and the agent gets twelve read-only code tools plus `code_analyst`, a sub-agent that answers one focused question with verified `file:line` citations.
+
+**Code is evidence, the live target is proof.** The agent reads the code to decide what to test, sends the smallest live request that checks it, and reports only what the target confirms; when the two disagree, the target wins and the agent investigates the divergence. White-box findings carry their **root cause in code** (file and line) to the Priority Board, the report and CypherFix, whose CodeFix agent starts its fix there. The snapshot sits outside every project folder, no sandbox or file tool reaches it, and a black-box conversation's prompt and tools stay byte-identical whether or not code is attached. A conversation switched after it has run is reported as **Grey-box**, and the switch never goes back. GitHub Enterprise Server repositories are not supported yet.
+
+> **[Wiki: White-Box Mode](https://github.com/samugit83/redamon/wiki/White-Box-Mode)**
+
 ### Fireteam: Parallel Specialist Sub-Agents
 
 The agent's most powerful execution mode. When an objective decomposes into **independent investigation angles** (auth surface, route map, header policy; or 5 candidate CVEs to triage in parallel), the root agent fans out into N **specialist sub-agents** that work concurrently inside the same backend, each running its own multi-step ReAct loop with a focused mission. This is RedAmon's implementation of the **Scatter-Gather ReAct (SG-ReAct)** architectural pattern: a root agent that decides when to fan out, a bounded fireteam of specialists that work in parallel, and a fan-in step that merges their findings back into a single consolidated worldview.
@@ -760,7 +769,9 @@ A **Neo4j knowledge graph**, the single source of truth for the target's attack 
 
 A persistent, evolutionary graph tracking everything the AI agent does: tool executions, discoveries, failures, and strategic decisions. Structured chain context replaces flat execution traces, improving agent efficiency by 25%+. Cross-session memory means the agent never starts from zero.
 
-> **[Wiki: EvoGraph](https://github.com/samugit83/redamon/wiki/EvoGraph-Attack-Chain-Evolution)** | **[Technical: README.AGENTIC_SYSTEM.md](docs/readmes/README.AGENTIC_SYSTEM.md#evograph-evolutive-attack-chain-graph)**
+What the agent confirms or exploits on a host recon already mapped does not stay in the chat: it becomes a finding of its own on the Priority Board, ranked beside the scanners' findings, fixed through CypherFix and counted in Insights and the report. Each flaw is one finding however many sessions see it, and it counts as proven only when the exploit or access actually succeeded.
+
+> **[Wiki: EvoGraph](https://github.com/samugit83/redamon/wiki/EvoGraph-Attack-Chain-Evolution)** | **[Wiki: Agent findings](https://github.com/samugit83/redamon/wiki/Priority-Board#findings-the-redamon-agent-found)** | **[Technical: README.AGENTIC_SYSTEM.md](docs/readmes/README.AGENTIC_SYSTEM.md#evograph-evolutive-attack-chain-graph)**
 
 ### Multi-Session Parallel Attack Chains
 
@@ -842,7 +853,7 @@ Detects known-malicious (`MAL-`) and known-vulnerable (`CVE`/`GHSA`) packages **
 
 ### Project Settings
 
-**Hundreds of configurable parameters** across 16 tabs controlling every tool's behavior, from scan modules to agent approval gates. Managed through the webapp UI; the generated **[Project Settings Registry](https://github.com/samugit83/redamon/wiki/Project-Settings-Registry)** lists every one with its meaning and the values it accepts.
+**Hundreds of configurable parameters** across 17 tabs controlling every tool's behavior, from scan modules to agent approval gates. Managed through the webapp UI; the generated **[Project Settings Registry](https://github.com/samugit83/redamon/wiki/Project-Settings-Registry)** lists every one with its meaning and the values it accepts.
 
 > **[Wiki: Project Settings Reference](https://github.com/samugit83/redamon/wiki/Project-Settings-Reference)**
 
@@ -900,104 +911,11 @@ Full project backup and restore through the web interface: settings, conversatio
 
 ## System Architecture
 
-```mermaid
-flowchart TB
-    subgraph User["👤 User Layer"]
-        Browser[Web Browser]
-        CLI[Terminal/CLI]
-    end
+<p align="center">
+  <a href="https://www.redamon.org/how-redamon-is-built"><img height="34" src="https://img.shields.io/badge/%E2%96%B6_Interactive_Walkthrough-How_RedAmon_Is_Built-A01025?style=for-the-badge&labelColor=000000" alt="Interactive walkthrough: How RedAmon Is Built"/></a>
+</p>
 
-    subgraph Frontend["🖥️ Frontend Layer"]
-        Webapp[Next.js Webapp<br/>:3000]
-    end
-
-    subgraph Backend["⚙️ Backend Layer"]
-        Agent[AI Agent Orchestrator<br/>FastAPI + LangGraph<br/>:8090]
-        ReconOrch[Recon Orchestrator<br/>FastAPI + Docker SDK<br/>:8010]
-        PluginRunner[Plugin Runner<br/>isolated network, no internet]
-    end
-
-    subgraph Tools["🔧 MCP Tools Layer"]
-        NetworkRecon[Network Recon Server<br/>Curl + Naabu<br/>:8000]
-        Nuclei[Nuclei Server<br/>:8002]
-        Metasploit[Metasploit Server<br/>:8003]
-        Nmap[Nmap Server<br/>:8004]
-    end
-
-    subgraph Scanning["🔍 Scanning Layer"]
-        Recon[Recon Pipeline<br/>Docker Container]
-        GVM[GVM/OpenVAS Scanner<br/>Network Vuln Assessment]
-        GHHunt[GitHub Secret Hunter<br/>Credential Scanning]
-        Multiscanner[Secret Multiscanner<br/>14 Sources · 1060 Detectors]
-    end
-
-    subgraph Data["💾 Data Layer"]
-        Neo4j[(Neo4j Graph DB<br/>:7474/:7687)]
-        Postgres[(PostgreSQL<br/>Project Settings<br/>:5432)]
-    end
-
-    subgraph LLMProviders["🧠 LLM Providers"]
-        OpenAI[OpenAI]
-        Anthropic[Anthropic]
-        LocalLLM[Local Models<br/>Ollama · vLLM · LM Studio]
-        OpenRouter[OpenRouter<br/>300+ Models]
-        Bedrock[AWS Bedrock]
-    end
-
-    subgraph External["🌐 External APIs"]
-        GitHubAPI[GitHub API<br/>Repos & Code Search]
-        SourceAPIs[Secret Sources<br/>GitLab · Docker · S3 · GCS<br/>Hugging Face · CI · ...]
-    end
-
-    subgraph Targets["🎯 Target Layer"]
-        Target[Target Systems]
-        GuineaPigs[Guinea Pigs<br/>Test VMs]
-    end
-
-    Browser --> Webapp
-    CLI --> Recon
-    Webapp <-->|WebSocket| Agent
-    Webapp -->|REST + SSE| ReconOrch
-    PluginRunner <-->|Gateway, via plugin-gateway proxy| Webapp
-    Webapp --> Neo4j
-    Webapp --> Postgres
-    ReconOrch -->|Docker SDK| Recon
-    ReconOrch -->|Docker SDK| GVM
-    ReconOrch -->|Docker SDK| GHHunt
-    ReconOrch -->|Docker SDK, one per source| Multiscanner
-    ReconOrch -->|Multiscanner ingest| Neo4j
-    Recon -->|Fetch Settings| Webapp
-    GHHunt -->|GitHub API| GitHubAPI
-    Multiscanner -->|GitHub API| GitHubAPI
-    Multiscanner --> SourceAPIs
-    Agent -->|API| OpenAI
-    Agent -->|API| Anthropic
-    Agent -->|API| LocalLLM
-    Agent -->|API| OpenRouter
-    Agent -->|API| Bedrock
-    Agent --> Neo4j
-    Agent -->|MCP Protocol| NetworkRecon
-    Agent -->|MCP Protocol| Nuclei
-    Agent -->|MCP Protocol| Metasploit
-    Agent -->|MCP Protocol| Nmap
-    Recon --> Neo4j
-    GVM -->|Reads Recon Output| Recon
-    GVM --> Neo4j
-    GVM --> Target
-    GVM --> GuineaPigs
-    NetworkRecon --> Target
-    Nuclei --> Target
-    Metasploit --> Target
-    Nmap --> Target
-    NetworkRecon --> GuineaPigs
-    Nuclei --> GuineaPigs
-    Metasploit --> GuineaPigs
-    Nmap --> GuineaPigs
-```
-
-> **Full architecture diagrams** (data flow, Docker containers, recon pipeline, agent workflow, MCP integration): **[ARCHITECTURE.md](docs/readmes/ARCHITECTURE.md)**
->
-> **Technology stack** (70+ technologies across frontend, backend, AI, databases, security tools): **[TECH_STACK.md](docs/readmes/TECH_STACK.md)**
+How RedAmon's services fit together: the Next.js webapp, the LangGraph agent, the recon orchestrator and the scan containers it spawns, the MCP tool servers, the plugin runner, and the Neo4j and PostgreSQL data layer. The full walkthrough is on redamon.org: **[How RedAmon Is Built](https://www.redamon.org/how-redamon-is-built)**.
 
 ---
 

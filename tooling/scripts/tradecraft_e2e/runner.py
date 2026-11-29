@@ -51,7 +51,10 @@ HERE = Path(__file__).resolve().parent
 SCENARIOS = HERE / "scenarios.yaml"
 RUNS_DIR = REPO / "_local" / "tradecraft-e2e" / "runs"
 SNAPSHOT_DIR = REPO / "_local" / "tradecraft-e2e" / "library"
-LOGS_DIR = REPO / "agentic" / "logs"
+# The agent's logs root (./logs, mounted at /redamon-logs), the only place it writes a
+# log: a session's log is projects/<pid>/agent/<route key>/session.log there.
+LOGS_DIR = REPO / "logs"
+AGENT_LOG_MOUNT = "/redamon-logs"
 POSTGRES_CONTAINER = "redamon-postgres"
 WEBAPP_CONTAINER = "redamon-webapp"
 AGENT_CONTAINER = "redamon-agent"
@@ -1146,16 +1149,61 @@ def drive_loop(driver: LoopDriver, ask_args: Mapping, *, target_ip: str, timeout
 # The trace of a run
 # --------------------------------------------------------------------------------------
 
+def route_key(raw: str) -> str:
+    """The name the agent gives a session's log folder (CONTRACTS.md §1; the agent's
+    logging_config.route_key): the id itself when it is a safe name, else a hash of it,
+    so two session ids never share a folder."""
+    if re.fullmatch(r"[A-Za-z0-9_-]{1,120}", raw) and not raw.startswith("h--"):
+        return raw
+    return "h--" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:40]
+
+
+def _listed(folder: Path, name: str) -> bool:
+    """Whether ``folder`` lists ``name`` with exactly this spelling. On a case-insensitive
+    disk (Docker Desktop on macOS) a path lookup of `session_x` finds `SESSION_X`, another
+    session's log (CONTRACTS.md §1)."""
+    try:
+        return name in os.listdir(folder)
+    except OSError:
+        return False
+
+
+def session_folder(session_id: str, logs_dir: Path) -> Optional[Path]:
+    """The session's folder in the logs root (projects/<pid>/agent/<key>/), or None when
+    ``logs_dir`` has none for it."""
+    key = route_key(session_id)
+    found = [agent / key for agent in logs_dir.glob("projects/*/agent")
+             if _listed(agent, key) and (agent / key).is_dir()]
+    if not found:
+        return None
+
+    def written(folder: Path) -> float:
+        try:
+            return (folder / "session.log").stat().st_mtime
+        except OSError:
+            return 0.0
+
+    return max(found, key=written)
+
+
 def session_log_path(session_id: str, logs_dir: Path) -> Path:
-    safe = re.sub(r"[^A-Za-z0-9_-]", "_", session_id)[:120]
-    return logs_dir / f"agent.{safe}.log"
+    """The session's session.log; with no folder for it, the pattern it would be found
+    under (what the report names as not found)."""
+    folder = session_folder(session_id, logs_dir)
+    if folder is not None:
+        return folder / "session.log"
+    return logs_dir / "projects" / "*" / "agent" / route_key(session_id) / "session.log"
 
 
 def session_log_text(session_id: str, logs_dir: Path = LOGS_DIR) -> str:
-    base = session_log_path(session_id, logs_dir)
-    rotated = sorted(logs_dir.glob(f"{base.name}.*"), key=lambda p: -int(p.suffix[1:]) if p.suffix[1:].isdigit() else 0)
+    folder = session_folder(session_id, logs_dir)
+    if folder is None:
+        return ""
+    base = folder / "session.log"
+    # glob lists the folder and matches the spelling; the base is read only when listed.
+    rotated = sorted(base.parent.glob(f"{base.name}.*"), key=lambda p: -int(p.suffix[1:]) if p.suffix[1:].isdigit() else 0)
     text = ""
-    for path in [*rotated, base]:
+    for path in [*rotated, *([base] if _listed(base.parent, base.name) else [])]:
         try:
             text += path.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -1164,10 +1212,13 @@ def session_log_text(session_id: str, logs_dir: Path = LOGS_DIR) -> str:
 
 
 def session_events(session_id: str, logs_dir: Path = LOGS_DIR) -> dict:
-    safe = re.sub(r"[^A-Za-z0-9_-]", "_", session_id)[:120]
+    folder = session_folder(session_id, logs_dir)
+    if folder is None or not _listed(folder, "events.jsonl"):
+        return {}
+    path = folder / "events.jsonl"
     iterations, tokens_in, tokens_out = 0, 0, 0
     try:
-        lines = (logs_dir / f"agent.{safe}.events.jsonl").read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return {}
     for line in lines:
@@ -1183,18 +1234,18 @@ def session_events(session_id: str, logs_dir: Path = LOGS_DIR) -> dict:
 
 
 def agent_logs_dir(run: Exec = subprocess.run, container: str = AGENT_CONTAINER) -> Optional[Path]:
-    """The host folder the agent writes its session logs to: the source of its ``/app/logs``
-    mount, which is the checkout the stack runs from, not necessarily the runner's."""
+    """The host folder the agent writes its session logs to: the source of its
+    ``/redamon-logs`` mount (the logs root), in the checkout the stack runs from, not
+    necessarily the runner's. Its ``/app/logs`` is the MCP presets' data, never logs."""
     done = run(["docker", "inspect", "--format", "{{json .Mounts}}", container], capture_output=True, text=True,
                check=False, timeout=30)
     try:
         mounts = json.loads(done.stdout or "[]")
     except ValueError:
         return None
-    for mount in mounts or []:
-        if isinstance(mount, dict) and mount.get("Destination") == "/app/logs" and mount.get("Source"):
-            return Path(mount["Source"])
-    return None
+    sources = {m.get("Destination"): m.get("Source") for m in mounts or []
+               if isinstance(m, dict) and m.get("Source")}
+    return Path(sources[AGENT_LOG_MOUNT]) if sources.get(AGENT_LOG_MOUNT) else None
 
 
 def conversation_rows(db: Db, session_id: str) -> list[dict]:
@@ -1904,8 +1955,9 @@ def logs_dir_problem(logs_dir: Path) -> Optional[str]:
     be a run error, so the matrix does not start."""
     if not logs_dir.is_dir():
         return f"the agent's log folder {logs_dir} does not exist (pass --agent-logs)"
-    if not any(logs_dir.glob("agent.*.log")):
-        return f"the agent's log folder {logs_dir} holds no session log: it is not the one the agent writes to"
+    # The logs root: the agent writes system/agent/ from its first start, sessions under projects/.
+    if not ((logs_dir / "system" / "agent").is_dir() or any(logs_dir.glob("projects/*/agent/*/session.log"))):
+        return f"the agent's log folder {logs_dir} holds no session log: it is not the logs root the agent writes to"
     return None
 
 
@@ -2069,7 +2121,7 @@ _NOT_BAKED = re.compile(
     r"\.venv|venv|env|[^/]*-env|[^/]*-venv)/"
     r"|\.(pyc|pyo|pyd)$|(^|/)\.coverage$|(^|/)coverage\.xml$|(^|/)Dockerfile$|(^|/)docker-compose[^/]*\.yml$"
     r"|(^|/)\.dockerignore$|\.(test|spec)\.py$")
-_AGENT_NOT_BAKED = re.compile(r"^agentic/(tests|logs|knowledge_base)/")
+_AGENT_NOT_BAKED = re.compile(r"^agentic/(tests|logs|mcp-data|knowledge_base)/")
 
 
 def baked_path(repo_path: str) -> Optional[str]:
@@ -2398,8 +2450,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="print the plan and exit; starts nothing")
     ap.add_argument("--model", default="", help="the agent model of every run's project (required for a run): "
                     "one the e2e owner's provider serves")
-    ap.add_argument("--agent-logs", default="", help="the host folder of the agent's session logs "
-                    "(default: the source of the agent container's /app/logs mount)")
+    ap.add_argument("--agent-logs", default="", help="the host folder of the agent's session logs, the logs root "
+                    "(default: the source of the agent container's /redamon-logs mount, else this checkout's ./logs)")
     ap.add_argument("--no-restore", action="store_true", help="do not restore the library snapshot first")
     ap.add_argument("--no-build", action="store_true", help="do not build the lab images in the preflight")
     ap.add_argument("--no-layer1", action="store_true", help="skip the layer-1 checks")

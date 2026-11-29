@@ -113,6 +113,14 @@ KALI_SANDBOX_PORT_POOL KALI_SANDBOX_PORT_HOLD_HOURS"
 # Not a new variable (group 1, S21): the agent's environment blanks the shared Kali
 # container's old tunnel token, which its env_file (.env) would otherwise hand it.
 AGENT_BASE="$AGENT_BASE TUNNEL_AUTH_TOKEN"
+# Logs Management keys (phase 1, plan LOGS_MANAGEMENT.md §5.3, §12.5): the agent's logs
+# root, set in docker-compose.yml and never in .env, and the orchestrator's two optional
+# limits, documented commented out.
+AGENT_BASE="$AGENT_BASE REDAMON_LOGS_DIR"
+ENV_EXAMPLE_BASE="$ENV_EXAMPLE_BASE LOGS_QUOTA_GB LOGS_MAX_FILE_MB"
+# Phase 4 (plan §5.2): the caps on a scan run's Verbose/Debug detail, optional variables of
+# the orchestrator, documented commented out.
+ENV_EXAMPLE_BASE="$ENV_EXAMPLE_BASE LOGS_DETAIL_MAX_FILE_MB LOGS_DETAIL_MAX_RUN_MB"
 
 check() {  # <name> <base list> <current list>
     local added

@@ -234,3 +234,125 @@ describe('re-pointing a fix item across a regrouping', () => {
     expect(h.rows[0]).toMatchObject({ id: 'old', groupKey: 'secret:cloud:https-app.example.com' })
   })
 })
+
+describe('the affected-asset total (CypherFix bug 2)', () => {
+  const FIVE = ['a.example.test', 'b.example.test', 'c.example.test', 'd.example.test', 'e.example.test']
+
+  function withAssets(groupKey: string, affectedAssets: string[], affectedAssetCount: unknown) {
+    return { ...incoming(groupKey, ['s1', 's2']), affectedAssets, affectedAssetCount }
+  }
+
+  test('a new row stores the total beside the hosts it lists', async () => {
+    await publish([withAssets('cve:cve-2021-0001', FIVE, 40)])
+    expect(h.rows).toHaveLength(1)
+    expect(h.rows[0]).toMatchObject({ affectedAssets: FIVE, affectedAssetCount: 40 })
+  })
+
+  test('a protected row gets the new total, and keeps its own list and words', async () => {
+    h.rows.push(existing({
+      groupKey: 'cve:cve-2021-0001', status: 'in_progress', agentSessionId: 'sess-1',
+      affectedAssets: ['old.example.test'], affectedAssetCount: 1,
+    }))
+    await publish([withAssets('cve:cve-2021-0001', FIVE, 40)])
+    expect(h.rows[0]).toMatchObject({
+      id: 'old', title: 'Old title', affectedAssets: ['old.example.test'], affectedAssetCount: 40,
+    })
+  })
+
+  test('an unprotected row is refreshed whole', async () => {
+    h.rows.push(existing({
+      groupKey: 'cve:cve-2021-0001', affectedAssets: ['old.example.test'], affectedAssetCount: 1,
+    }))
+    await publish([withAssets('cve:cve-2021-0001', FIVE, 40)])
+    expect(h.rows[0]).toMatchObject({ id: 'old', affectedAssets: FIVE, affectedAssetCount: 40 })
+  })
+
+  test('a protected row this run produced no group for has its total zeroed, and keeps its list', async () => {
+    h.rows.push(existing({
+      groupKey: 'cve:cve-2021-0001', status: 'in_progress', agentSessionId: 'sess-1',
+      affectedAssets: FIVE, affectedAssetCount: 40, liveMemberCount: 2,
+    }))
+    // No shared finding, so the old row is not re-pointed to the new key.
+    const { stats } = await publish([{
+      ...incoming('cve:cve-2021-9999', ['s8', 's9']), affectedAssets: ['z.example.test'], affectedAssetCount: 1,
+    }])
+    const orphan = h.rows.find((r) => r.id === 'old')
+    expect(orphan).toMatchObject({
+      groupKey: 'cve:cve-2021-0001', affectedAssets: FIVE, affectedAssetCount: 0, liveMemberCount: 0,
+    })
+    expect(stats).toMatchObject({ skipped: 1, created: 1 })
+  })
+
+  test('a missing or malformed total stores 0, and a huge one is capped', async () => {
+    await publish([
+      withAssets('cve:a', FIVE, undefined),
+      withAssets('cve:b', FIVE, '40'),
+      withAssets('cve:c', FIVE, -3),
+      withAssets('cve:d', FIVE, 1e9),
+    ])
+    const count = (key: string) => h.rows.find((r) => r.groupKey === key)?.affectedAssetCount
+    expect([count('cve:a'), count('cve:b'), count('cve:c'), count('cve:d')]).toEqual([0, 0, 0, 100000])
+  })
+})
+
+describe('where an item came from: the agent\'s attack chain path', () => {
+  const KEY = 'agent:sqli:/api/product/:id:id'
+  const FOUND = 'Found by the RedAmon agent in 2 sessions.'
+
+  test('a new row stores it', async () => {
+    await publish([{ ...incoming(KEY, ['agent-1']), attackChainPath: FOUND }])
+    expect(h.rows[0]).toMatchObject({ groupKey: KEY, attackChainPath: FOUND })
+  })
+
+  test('an unprotected row is refreshed with it, and one with none clears it', async () => {
+    h.rows.push(existing({ groupKey: KEY, findingIds: ['agent-1'], attackChainPath: 'Found by the RedAmon agent in 1 session.' }))
+    await publish([{ ...incoming(KEY, ['agent-1']), attackChainPath: FOUND }])
+    expect(h.rows[0]).toMatchObject({ id: 'old', attackChainPath: FOUND })
+    await publish([incoming(KEY, ['agent-1'])])
+    expect(h.rows[0].attackChainPath).toBe('')
+  })
+
+  test('a protected row keeps its words', async () => {
+    h.rows.push(existing({
+      groupKey: KEY, findingIds: ['agent-1'], status: 'in_progress', agentSessionId: 'sess-1',
+      attackChainPath: 'Found by the RedAmon agent in 1 session.',
+    }))
+    await publish([{ ...incoming(KEY, ['agent-1']), attackChainPath: FOUND }])
+    expect(h.rows[0].attackChainPath).toBe('Found by the RedAmon agent in 1 session.')
+  })
+
+  test('it is capped, and anything but text stores empty', async () => {
+    await publish([
+      { ...incoming('agent:a:/x:', ['a1']), attackChainPath: 'x'.repeat(3000) },
+      { ...incoming('agent:b:/x:', ['b1']), attackChainPath: 7 },
+    ])
+    const path = (key: string) => h.rows.find((r) => r.groupKey === key)?.attackChainPath as string
+    expect(path('agent:a:/x:')).toHaveLength(2000)
+    expect(path('agent:b:/x:')).toBe('')
+  })
+})
+
+describe('root cause in code (white-box code locations)', () => {
+  const KEY = 'agent:sqli:/api/search:q'
+  const SINK = 'app/db.py:21 (sink search)'
+
+  test('a new row stores them; a row without any stores []', async () => {
+    await publish([{ ...incoming(KEY, ['agent-1']), codeLocations: [SINK, 7] }, incoming('cve:x', ['s1'])])
+    expect(h.rows.find((r) => r.groupKey === KEY)).toMatchObject({ codeLocations: [SINK] })
+    expect(h.rows.find((r) => r.groupKey === 'cve:x')).toMatchObject({ codeLocations: [] })
+  })
+
+  test('a protected row keeps the hints its fix started from', async () => {
+    h.rows.push(existing({ groupKey: KEY, findingIds: ['agent-1'], status: 'in_progress', agentSessionId: 'sess-1',
+      codeLocations: ['app/old.py:3'] }))
+    await publish([{ ...incoming(KEY, ['agent-1']), codeLocations: [SINK] }])
+    expect(h.rows[0].codeLocations).toEqual(['app/old.py:3'])
+  })
+
+  test('they are capped in number and length', async () => {
+    await publish([{ ...incoming(KEY, ['agent-1']), codeLocations: Array.from({ length: 30 }, (_, i) => `f${i}.py:1${'x'.repeat(700)}`) }])
+    const stored = h.rows[0].codeLocations as string[]
+    expect(stored).toHaveLength(20)
+    expect(stored[0]).toHaveLength(600)
+  })
+})

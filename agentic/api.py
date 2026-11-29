@@ -42,7 +42,7 @@ import sandbox_router
 import sandbox_runs
 import tools
 from sandbox_http import SandboxAnswerRefused, read_answer
-from logging_config import setup_logging
+from logging_config import close_route, setup_logging
 from agent_in_the_loop import is_loop_llm, is_loop_model, loop_enabled
 from agent_in_the_loop.broker import get_broker
 from agent_in_the_loop.errors import LoopModelNotSupportedHere
@@ -220,6 +220,9 @@ from navigator import runs as navigator_runs  # noqa: E402
 app.include_router(navigator_router)
 # Tradecraft 2.0: ingestion jobs, Check URL, preview, read now (master internal key).
 app.include_router(tradecraft_v2_router)
+# White-box: project source snapshots and their briefs (master internal key; webapp-authorized).
+from code_intel.http_routes import router as code_intel_router  # noqa: E402
+app.include_router(code_intel_router)
 
 
 # =============================================================================
@@ -1707,8 +1710,9 @@ async def close_open_sockets(body: WsCloseRequest):
     A ticket is checked only when its socket opens, so ending someone's access
     must also end the sockets they hold open; the webapp calls this when an
     admin removes a member's Kali terminal grant.
-    Closing an `agent` socket also stops its run. A user or a project is
-    required, so a caller's bug never closes every socket of the instance.
+    Closing an `agent` socket also stops its run, and `cypherfix-codefix` stops
+    the CodeFix runs the user started, which outlive their tab. A user or a
+    project is required, so a caller's bug never closes every socket of the instance.
 
     `scope` says what ended for `user_id`, which decides an admin's act-as
     sockets: `access` (default), something the user's own access gave, such as
@@ -1749,10 +1753,14 @@ async def stop_agent_session(body: SessionStopRequest):
         stopped = await ws_manager.stop_project_session(body.project_id, body.session_id)
         logger.info(f"Agent session stop requested for *:{body.project_id}:{body.session_id}: "
                     f"cancelled={stopped}")
-        return {"stopped": stopped}
-    session_key = f"{body.user_id}:{body.project_id}:{body.session_id}"
-    stopped = await ws_manager.stop_session(session_key)
-    logger.info(f"Agent session stop requested for {session_key}: cancelled={stopped}")
+    else:
+        session_key = f"{body.user_id}:{body.project_id}:{body.session_id}"
+        stopped = await ws_manager.stop_session(session_key)
+        logger.info(f"Agent session stop requested for {session_key}: cancelled={stopped}")
+    # The session's log files close, and a late record of the cancelled run goes to
+    # system/agent/ instead of recreating the folder a conversation delete removes
+    # next. The session's next turn logs to its folder again.
+    close_route(body.project_id, "agent", body.session_id)
     return {"stopped": stopped}
 
 
@@ -1806,11 +1814,17 @@ async def count_agent_sessions(user_id: str = Query(..., min_length=1)):
 def _project_work(project_id: str) -> dict:
     """What this agent runs on one project now: agent runs (whoever's), the project's
     triage run and its CodeFix runs. Each keeps the tenant it started with, so an
-    ownership transfer must wait for them. A CodeFix run lives only as its open socket."""
+    ownership transfer must wait for them.
+
+    `codefix_sockets` counts the open CodeFix sockets and the CodeFix runs not yet
+    torn down, which outlive their tab: the webapp's transfer check reads the field
+    by that name and refuses while it is above zero."""
     from cypherfix_triage.websocket_handler import _active_run
+    from cypherfix_codefix.runs import open_runs
     return {
         "session_ids": ws_manager.live_session_ids(project_id),
-        "codefix_sockets": len(PROXIED_SOCKETS.matching(kinds=("cypherfix-codefix",), project_id=project_id)),
+        "codefix_sockets": (len(PROXIED_SOCKETS.matching(kinds=("cypherfix-codefix",), project_id=project_id))
+                            + len(open_runs(project_id))),
         "triage_run": _active_run(project_id) is not None,
     }
 
@@ -1890,6 +1904,40 @@ async def graph_retenant(body: GraphRetenantRequest):
         return JSONResponse(status_code=503, content={
             "error": "The graph database could not be reached; nothing was moved.", "code": "graph_unavailable"})
     return result
+
+
+class AgentVulnReanchorRequest(BaseModel):
+    project_id: str
+    #: The project's owner (the graph tenant), which only a master-key caller names.
+    user_id: str
+
+
+@app.post("/graph/agent-vulnerabilities/reanchor", tags=["Graph"],
+          dependencies=[Depends(require_master_internal_auth)])
+async def graph_agent_vulnerabilities_reanchor(body: AgentVulnReanchorRequest):
+    """Re-attach a project's agent findings to the recon nodes it holds now.
+
+    The webapp calls it after a version activation and a project import, which
+    rebuild every recon node; the Cypher lives once, in graph_db. Idempotent and
+    safe beside a live promotion (both lock the node before reading its parents).
+    A failure here is the caller's `reanchor_failed` warning, never a failed
+    activation or import: the next recon run or triage start re-anchors.
+    """
+    for value in (body.project_id, body.user_id):
+        if not _RUN_ID_RE.fullmatch(value or ""):
+            return JSONResponse(status_code=400, content={
+                "error": "invalid project or user id", "code": "reanchor_invalid"})
+    try:
+        stats = await asyncio.to_thread(
+            lambda: _triage_graph_client().reanchor_agent_vulnerabilities(body.user_id, body.project_id))
+    except Exception as exc:
+        logger.error("agent-vuln reanchor_failed project=%s: %s", body.project_id, type(exc).__name__)
+        return JSONResponse(status_code=503, content={
+            "error": "The agent's findings could not be re-attached to the graph.", "code": "reanchor_failed"})
+    if stats.get("unanchored"):
+        logger.warning("agent-vuln reanchor project=%s: %s of %s have no recon node to hang off",
+                       body.project_id, stats["unanchored"], stats.get("selected", 0))
+    return {"ok": True, **stats}
 
 
 @app.get("/health", response_model=HealthResponse, tags=["System"])
@@ -4206,11 +4254,16 @@ _GRAPH_TYPES_CYPHER = (
 # `stale_since IS NULL` matters as much as the mute exclusion: since
 # ingest-then-prune, a finding a scanner has stopped reporting is KEPT and
 # stamped rather than deleted, so counting it would report resolved findings as
-# live - the opposite of what a census is read for.
+# live - the opposite of what a census is read for. An agent finding whose host
+# left recon is resolved the same way but carries no `stale_since`, so it is
+# excluded by its anchor state. The coalesces keep a Vulnerability with no
+# `source` counted: a null inside NOT(...) would drop it.
 _GRAPH_SUMMARY_NODES_CYPHER = (
     "MATCH (n) "
     "WHERE n.user_id = $tenant_user_id AND n.project_id = $tenant_project_id "
     "AND NOT n:Muted AND n.stale_since IS NULL "
+    "AND NOT (n:Vulnerability AND coalesce(n.source, '') = 'agent' "
+    "AND coalesce(n.agent_anchor_state, '') = 'host_gone') "
     "UNWIND labels(n) AS label "
     "RETURN label, count(*) AS count ORDER BY label"
 )
@@ -4220,6 +4273,10 @@ _GRAPH_SUMMARY_RELS_CYPHER = (
     "WHERE a.user_id = $tenant_user_id AND a.project_id = $tenant_project_id "
     "AND NOT a:Muted AND NOT b:Muted "
     "AND a.stale_since IS NULL AND b.stale_since IS NULL "
+    "AND NOT (a:Vulnerability AND coalesce(a.source, '') = 'agent' "
+    "AND coalesce(a.agent_anchor_state, '') = 'host_gone') "
+    "AND NOT (b:Vulnerability AND coalesce(b.source, '') = 'agent' "
+    "AND coalesce(b.agent_anchor_state, '') = 'host_gone') "
     "RETURN type(r) AS type, count(*) AS count ORDER BY type"
 )
 
@@ -4462,6 +4519,7 @@ _TRIAGE_FILTERS = {
     "decided_by": ("person", "review", "rules"),
     "reviewed_via": ("builtin", "mcp", "none"),
     "review_current": ("current", "stale", "none"),
+    "found_by": ("agent", "scanners"),
 }
 
 #: What an MCP mute is stamped with: the display prefix of the access token,
@@ -4573,6 +4631,13 @@ def _triage_request_error(body) -> Optional[str]:
     if body.op == "human_verdict" and body.source == "mcp" and body.token_prefix \
             and not _MCP_TOKEN_PREFIX_RE.fullmatch(body.token_prefix):
         return "token_prefix must be an MCP token prefix"
+    if body.duplicate_of is not None or body.duplicate_of_label is not None:
+        if body.op != "human_verdict" or body.status != "duplicate":
+            return "duplicate_of belongs to a human_verdict with status duplicate"
+        if not _FINDING_ID_RE.fullmatch(body.duplicate_of or ""):
+            return "duplicate_of must be a finding id"
+        if body.duplicate_of_label is not None and body.duplicate_of_label not in _FINDING_LABELS:
+            return "duplicate_of_label must be a finding label"
     if body.op == "submit_review":
         # An external agent's review, and nothing else: the built-in AI writes
         # its reviews through a run's publish, never through here.
@@ -4666,6 +4731,11 @@ class GraphTriageRequest(BaseModel):
     decided_by: Optional[str] = None      # person | review | rules
     reviewed_via: Optional[str] = None    # builtin | mcp | none
     review_current: Optional[str] = None  # current | stale | none
+    found_by: Optional[str] = None        # agent | scanners
+    #: `human_verdict` with status `duplicate` ("Same as"): the recon finding
+    #: the agent's finding is the same as, and its label when the id is shared.
+    duplicate_of: Optional[str] = None
+    duplicate_of_label: Optional[str] = None
 
 
 def _multi_mute_batch_write(body):
@@ -4843,7 +4913,9 @@ async def graph_triage(body: GraphTriageRequest):
                 refuse_muted=body.source == "mcp",
                 combine=combine_props,
                 token=(body.token_prefix or "") if body.source == "mcp" else "",
-                label=body.label)
+                label=body.label,
+                duplicate_of=body.duplicate_of or "",
+                duplicate_of_label=body.duplicate_of_label)
         if body.op == "finding_detail":
             from cypherfix_triage.evidence import review_survives_rescan
             detail = client.get_triage_detail(

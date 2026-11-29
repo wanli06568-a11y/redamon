@@ -12,7 +12,7 @@ import { GraphCanvas, AUTO_2D_THRESHOLD } from './components/GraphCanvas'
 import { GraphEmptyState } from './components/GraphEmptyState'
 import { NodeDrawer } from './components/NodeDrawer'
 import { AgentDrawer } from './components/AIAssistantDrawer'
-import type { PendingNodeQuery } from './components/AIAssistantDrawer/types'
+import type { PendingChatOpen, PendingNodeQuery } from './components/AIAssistantDrawer/types'
 import { PageBottomBar } from './components/PageBottomBar'
 import { ReconConfirmModal } from './components/ReconConfirmModal'
 import { GvmConfirmModal } from './components/GvmConfirmModal'
@@ -46,6 +46,7 @@ import {
 } from './components/RedZoneTables'
 import { ActiveSessions } from './components/ActiveSessions'
 import { RoeViewer } from './components/RoeViewer'
+import { LogsView, parseLogParam } from './components/LogsView'
 import { KaliTerminal } from './components/KaliTerminal'
 import { GraphViews } from './components/GraphViews'
 import { GitHubStarBanner } from './components/GitHubStarBanner'
@@ -57,6 +58,10 @@ import { ActiveVersionOnlyNotice } from './components/VersionSwitch'
 import { VersionManager } from './components/VersionManager'
 import { ReconDeltaTable } from './components/ReconDelta'
 import { TriageTable } from './components/Triage/TriageTable'
+import {
+  findLinkedNode, parseBoardDeepLink, parseChatDeepLink, parseNodeDeepLink, type BoardDeepLink, type NodeDeepLink,
+} from './deepLinks'
+import { useOwnChatSessions } from '@/hooks/useOwnChatSessions'
 import { MutedNodesTable } from './components/MutedNodes/MutedNodesTable'
 import type { MutedNodesFocus } from './components/MutedNodes/mutedNodes'
 import { MuteNodeProvider } from './components/MuteNode'
@@ -97,6 +102,7 @@ import styles from './page.module.css'
 import { deriveRoeEnabled } from '@/lib/engagement'
 import { groupLabel } from '@/lib/scopeGroups'
 import { staleViewNote } from './utils/staleViewNote'
+import { readNodeDeleteNotice } from './utils/nodeDeleteNotice'
 
 // A saved (past) version is read-only, and GVM/GitHub-Hunt/TruffleHog write to the
 // LIVE/active graph. Starting one while viewing an old version would silently add
@@ -146,6 +152,7 @@ export default function GraphPage() {
   const ownerCatalog = useProjectOwnerCatalog(projectId, useProjectAccess(projectId), { models: isAIOpen })
   const readsOwnerCatalog = ownerCatalog !== null
   const [pendingNodeQuery, setPendingNodeQuery] = useState<PendingNodeQuery | null>(null)
+  const [pendingChatOpen, setPendingChatOpen] = useState<PendingChatOpen | null>(null)
   const [isFileSystemOpen, setIsFileSystemOpen] = useState(false)
   const [isReconModalOpen, setIsReconModalOpen] = useState(false)
   const [activeLogsDrawer, setActiveLogsDrawer] = useState<'recon' | 'gvm' | 'githubHunt' | 'supplyChain' | `trufflehog:${string}` | `partialRecon:${string}` | null>(null)
@@ -200,6 +207,7 @@ export default function GraphPage() {
   useEffect(() => {
     setIsAIOpen(false)
     setPendingNodeQuery(null)
+    setPendingChatOpen(null)
     setActiveLogsDrawer(null)
     clearSelection()
   }, [projectId, clearSelection])
@@ -656,6 +664,11 @@ export default function GraphPage() {
   // Sheet to pre-select inside a multi-sheet table when deep-linked (?sheet=...).
   // Cleared on any manual table switch so it never overrides a later manual open.
   const [deepLinkSheet, setDeepLinkSheet] = useState<string | null>(null)
+  // Priority Board filters and an exact node from another page's link (Insights; deepLinks.ts).
+  const [boardDeepLink, setBoardDeepLink] = useState<BoardDeepLink | null>(null)
+  const [nodeDeepLink, setNodeDeepLink] = useState<NodeDeepLink | null>(null)
+  // The saved log a `?view=logs&log=<group>/<stem>` link opens; a new object per followed link.
+  const [logDeepLink, setLogDeepLink] = useState<{ id: string | null } | null>(null)
   // Mute Rules opens at a kind (and rule) when a Muted Nodes row links to it.
   const [nodeFilterFocus, setNodeFilterFocus] = useState<{ kind: string; ruleId?: string } | null>(null)
   const openNodeFilterRule = useCallback((kind: string, ruleId: string) => {
@@ -1257,6 +1270,20 @@ export default function GraphPage() {
 
   const handlePendingNodeQueryConsumed = useCallback(() => setPendingNodeQuery(null), [])
 
+  // "Open chat" on an agent finding, or a ?chat= link: the drawer opens that chat
+  // from the viewer's own list. Refused agent:chat: the drawer shows the refusal.
+  const handleOpenChat = useCallback((sessionId: string) => {
+    if (!agentRefused) setPendingChatOpen({ token: Date.now(), sessionId })
+    setIsAIOpen(true)
+  }, [agentRefused])
+  const handlePendingChatOpenConsumed = useCallback(() => setPendingChatOpen(null), [])
+  // Re-read on every open and close of the drawer: a chat started there is a new session of the viewer's.
+  const isOwnChat = useOwnChatSessions(agentRefused ? null : projectId, isAIOpen)
+  const openChat = useMemo(() => ({ isOwn: isOwnChat, onOpen: handleOpenChat }), [isOwnChat, handleOpenChat])
+  // Read by the deep-link effect, which must not re-run (and re-open the chat) when it changes.
+  const handleOpenChatRef = useRef(handleOpenChat)
+  useEffect(() => { handleOpenChatRef.current = handleOpenChat }, [handleOpenChat])
+
   const saveProjectField = useProjectFieldSave(projectId, currentProject, setCurrentProject)
 
   const handleToggleStealth = useCallback(
@@ -1299,6 +1326,14 @@ export default function GraphPage() {
       setActiveView('table')
       setTableViewMode(tableParam)
       setDeepLinkSheet(searchParams.get('sheet'))   // optional sub-sheet to open
+      setBoardDeepLink(tableParam === 'triage' ? parseBoardDeepLink(searchParams) : null)
+      router.replace(`/graph?project=${projectId}`)
+    }
+    // An exact node (?node=<display id>, falling back to ?find=<stored id>): the Node Inspector opens on it.
+    const nodeLink = parseNodeDeepLink(searchParams)
+    if (nodeLink && projectId && !tableParam) {
+      setActiveView('graph')
+      setNodeDeepLink(nodeLink)
       router.replace(`/graph?project=${projectId}`)
     }
     // "Start to Scan" in a project-settings section header: the settings page
@@ -1309,12 +1344,41 @@ export default function GraphPage() {
       else setIsOtherScansModalOpen(true)
       router.replace(`/graph?project=${projectId}`)
     }
+    // An agent finding's "Open chat" from Insights: the drawer opens it if it is the viewer's own.
+    const chatLink = parseChatDeepLink(searchParams)
+    if (chatLink && projectId) {
+      handleOpenChatRef.current(chatLink)
+      router.replace(`/graph?project=${projectId}`)
+    }
     // AI Navigator's "Open the AI Agent": the drawer shows its own refusal when the agent is refused.
     if (searchParams.get('agent') === 'open' && projectId) {
       setIsAIOpen(true)
       router.replace(`/graph?project=${projectId}`)
     }
+    // The Logs tab, at the entry `log=` names; a malformed or unknown id just opens the tab, and
+    // the logs routes decide whether the person may read any of it.
+    if (searchParams.get('view') === 'logs' && projectId) {
+      setActiveView('logs')
+      setLogDeepLink({ id: parseLogParam(searchParams.get('log')) })
+      router.replace(`/graph?project=${projectId}`)
+    }
   }, [searchParams, projectId, router])
+
+  // The node link opens once the graph it names has loaded. The display id changes when an import or
+  // a version activation recreates the node, so a miss falls back to the finding's stored id.
+  useEffect(() => {
+    if (!nodeDeepLink) return
+    if (graphRenderOff) {
+      toast.info('The Graph Map is not rendering this project, so the linked node could not be opened.')
+      setNodeDeepLink(null)
+      return
+    }
+    if (!data || isLoading) return
+    const node = findLinkedNode(data.nodes, nodeDeepLink)
+    if (node) handleNodeClick(node)
+    else toast.info('The linked node is no longer in this graph: it may have been muted, removed or recreated.')
+    setNodeDeepLink(null)
+  }, [nodeDeepLink, data, isLoading, graphRenderOff, handleNodeClick, toast])
 
   const handleConfirmRecon = useCallback(async (mode: ScanMode = 'new') => {
     clearLogs()
@@ -1368,7 +1432,9 @@ export default function GraphPage() {
       alertError((await readApiError(res, 'Failed to delete node')).message)
       return
     }
-    toast.success('Node deleted')
+    const notice = await readNodeDeleteNotice(res)
+    if (notice.kind === 'warning') toast.warning(notice.message, 'Node deleted')
+    else toast.success('Node deleted')
     refetchGraph()
   }, [projectId, refetchGraph, toast, isViewingPastVersion, alertError])
 
@@ -1909,6 +1975,7 @@ export default function GraphPage() {
             targetDomain={currentProject?.targetDomain}
             scopeGroups={isViewingPastVersion ? undefined : currentProject?.scopeGroups}
             onStartAgentSession={isViewingPastVersion ? undefined : handleStartAgentSession}
+            openChat={isViewingPastVersion ? undefined : openChat}
           />
         )}
 
@@ -2011,6 +2078,9 @@ export default function GraphPage() {
               <TriageTable
                 projectId={projectId}
                 onViewMuted={() => { setDeepLinkSheet(null); setTableViewMode('muted') }}
+                deepLink={boardDeepLink}
+                onDeepLinkApplied={() => setBoardDeepLink(null)}
+                openChat={openChat}
               />
             ) : tableViewMode === 'muted' ? (
               // Mute state is live, like triage, so this also sits below the guard.
@@ -2092,6 +2162,8 @@ export default function GraphPage() {
               projectId={projectId || ''}
               project={fullProject || {}}
             />
+          ) : activeView === 'logs' && projectId ? (
+            <LogsView projectId={projectId} initialLog={logDeepLink} />
           ) : null}
         </div>
 
@@ -2229,6 +2301,8 @@ export default function GraphPage() {
         onOpenFileSystem={toggleFileSystemDrawer}
         pendingNodeQuery={pendingNodeQuery}
         onPendingNodeQueryConsumed={handlePendingNodeQueryConsumed}
+        pendingChatOpen={pendingChatOpen}
+        onPendingChatOpenConsumed={handlePendingChatOpenConsumed}
       />
       </OwnerCatalogContext.Provider>
 

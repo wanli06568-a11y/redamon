@@ -77,6 +77,7 @@ import { CveLookupSection } from './sections/CveLookupSection'
 import { MitreSection } from './sections/MitreSection'
 import { SecurityChecksSection } from './sections/SecurityChecksSection'
 import { GithubSection } from './sections/GithubSection'
+import { SourceCodeSection } from './sections/SourceCodeSection'
 import { TrufflehogSection } from './sections/TrufflehogSection'
 import { SupplyChainReconSection } from './sections/SupplyChainReconSection'
 import { SupplyChainScanSection } from './sections/SupplyChainScanSection'
@@ -92,6 +93,7 @@ import { ToolMatrixSection } from './sections/ToolMatrixSection'
 import { GvmScanSection } from './sections/GvmScanSection'
 import { SectionScanActions } from './sections/SectionScanActions'
 import { CypherFixSettingsSection } from './sections/CypherFixSettingsSection'
+import { LoggingSection } from './sections/LoggingSection'
 import { RoeSection } from './sections/RoeSection'
 import { OsintEnrichmentSection } from './sections/OsintEnrichmentSection'
 import { JsReconSection } from './sections/JsReconSection'
@@ -195,6 +197,7 @@ const TAB_GROUPS = [
       { id: 'agent', label: 'Agent Behaviour' },
       { id: 'toolmatrix', label: 'Tool Matrix' },
       { id: 'attack', label: 'Agent Skills' },
+      { id: 'sourcecode', label: 'Source Code' },
     ],
   },
   {
@@ -202,6 +205,13 @@ const TAB_GROUPS = [
     style: 'tabGroupRemediation',
     tabs: [
       { id: 'cypherfix', label: 'CypherFix' },
+    ],
+  },
+  {
+    label: 'Logs',
+    style: 'tabGroup',
+    tabs: [
+      { id: 'logging', label: 'Logging' },
     ],
   },
 ] as const
@@ -1766,8 +1776,16 @@ export function ProjectForm({
                                onOpenRoe={() => setActiveTab('roe' as TabId)} />
         )}
 
+        {activeTab === 'sourcecode' && (
+          <SourceCodeSection data={formData} projectId={mode === 'edit' ? projectId ?? null : null} readOnly={readOnly} />
+        )}
+
         {activeTab === 'cypherfix' && (
           <CypherFixSettingsSection data={formData} updateField={updateField} />
+        )}
+
+        {activeTab === 'logging' && (
+          <LoggingSection data={formData} updateField={updateField} readOnly={readOnly} />
         )}
             </ReadOnlyFieldset>
           </div>

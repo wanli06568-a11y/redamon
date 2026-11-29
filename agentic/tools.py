@@ -37,6 +37,7 @@ from graph_db.tenant_filter import (
 import workspace_fs
 import job_runner
 import output_offload
+from code_intel import CODE_TOOL_NAMES
 from neo4j_read_pool import run_neo4j_read
 from kali_auth import note_kali_refusal
 import mcp_registry
@@ -143,6 +144,10 @@ _HTTP_STATUS_RE = re.compile(r"HTTP/\d(?:\.\d)?\s+(\d{3})")
 # The sandbox's one msfconsole serves one project at a time (GHSA-w454-6hwp-fm58) and
 # admits a call only when it knows the project: these tools carry `_redamon_owner`.
 _MSF_CONSOLE_TOOLS = frozenset({"metasploit_console", "msf_restart"})
+
+# The wordlist catalog lists the run's own project lists only, so which project that is must
+# come from the run, never from the model: `_redamon_project` is stamped over its args.
+_WORDLIST_TOOLS = frozenset({"wordlists"})
 
 
 def _msf_console_owner() -> str:
@@ -334,6 +339,9 @@ SYSTEM_MCP_TOOL_NAMES = frozenset({
     "execute_nmap", "execute_nuclei", "kali_shell", "execute_playwright",
     "execute_hydra", "metasploit_console", "msf_restart",
     "execute_code", "cve_intel", "execute_masscan", "proxy_brain",
+    # Read-only wordlist catalog search (network_recon_server); reads the sandbox's
+    # /opt/wordlists and the run's project folder, sends nothing to the target.
+    "wordlists",
     # Supply-chain L3 PASSIVE verdict tool. It was missing here and got dropped
     # by the manifest filter ("Skipped registering ... not declared in any
     # manifest") while still advertised to the LLM, so every call returned "Tool
@@ -1029,6 +1037,11 @@ Cypher Query:"""
                         _named = display_only_named(filtered_cypher)
                         if _named:
                             return f"Error: {refusal_for(_named)}"
+                        from code_intel import locations as _code_locations
+                        _code_hidden = _code_locations.graph_props_hidden()
+                        _code_named = _code_locations.graph_props_named(filtered_cypher) if _code_hidden else []
+                        if _code_named:
+                            return "Error: " + _code_locations.GRAPH_REFUSAL.format(names=", ".join(_code_named))
 
                         # Step 3: Execute the filtered query
                         # Off the event loop (a slow query must not freeze every
@@ -1055,6 +1068,8 @@ Cypher Query:"""
                         # incident column cannot hide from the wrapper. A whole
                         # node returned (`RETURN s`) loses its display-only keys.
                         from graph_db.display_only import strip_display_only
+                        if _code_hidden:
+                            result = _code_locations.strip_graph_props(result)
                         return _wrap_graph_result(strip_display_only(result), filtered_cypher)
 
                     except CypherGenerationTimeout as e:
@@ -1177,11 +1192,15 @@ Cypher Query:"""
             # Fixed, server-side query: a label census has no labelled pattern,
             # so it cannot go through the caller-supplied Cypher path. The tenant
             # filter and the mute/stale exclusions are written out by hand for
-            # the same reason the /graph/exec fixed ops are.
+            # the same reason the /graph/exec fixed ops are. An agent finding
+            # whose host left recon is resolved but has no `stale_since`, so its
+            # anchor state excludes it (api.py's census does the same).
             nodes_cypher = (
                 "MATCH (n) "
                 "WHERE n.user_id = $tenant_user_id AND n.project_id = $tenant_project_id "
                 "AND NOT n:Muted AND n.stale_since IS NULL "
+                "AND NOT (n:Vulnerability AND coalesce(n.source, '') = 'agent' "
+                "AND coalesce(n.agent_anchor_state, '') = 'host_gone') "
                 "UNWIND labels(n) AS label "
                 "RETURN label, count(*) AS count ORDER BY label"
             )
@@ -1190,6 +1209,10 @@ Cypher Query:"""
                 "WHERE a.user_id = $tenant_user_id AND a.project_id = $tenant_project_id "
                 "AND NOT a:Muted AND NOT b:Muted "
                 "AND a.stale_since IS NULL AND b.stale_since IS NULL "
+                "AND NOT (a:Vulnerability AND coalesce(a.source, '') = 'agent' "
+                "AND coalesce(a.agent_anchor_state, '') = 'host_gone') "
+                "AND NOT (b:Vulnerability AND coalesce(b.source, '') = 'agent' "
+                "AND coalesce(b.agent_anchor_state, '') = 'host_gone') "
                 "RETURN type(r) AS type, count(*) AS count ORDER BY type"
             )
             params = {"tenant_user_id": user_id, "tenant_project_id": project_id}
@@ -2353,6 +2376,8 @@ TOOL_DEADLINES_S: Dict[str, float] = {
         "tradecraft_lookup": 240,
         "tradecraft_search": 60,
         "tradecraft_ask": 150,
+        # Reads local files only; project lists are profiled under a total byte budget.
+        "wordlists": 60,
         "web_search": 120,
         "shodan": 60,
         "google_dork": 60,
@@ -2853,6 +2878,12 @@ class PhaseAwareToolExecutor:
             return await self._dispatch_fs_tool(tool_name, tool_args)
         if tool_name in job_runner.JOB_TOOL_NAMES:
             return await self._dispatch_job_tool(tool_name, tool_args)
+        # White-box code tools run in-process against the run's bound snapshot (the phase
+        # check above already refused them outside a white-box session). Every executor path
+        # (single tool, plan wave, fireteam member) reaches them here.
+        if tool_name in CODE_TOOL_NAMES:
+            from code_intel.tools import dispatch as _code_dispatch
+            return await _code_dispatch(tool_name, tool_args)
 
         # A system Kali tool runs in the sandbox of the person doing the work, resolved
         # below once its arguments are complete; every other tool is the executor's own.
@@ -2931,6 +2962,14 @@ class PhaseAwareToolExecutor:
                     "error": f"{tool_name}: no project in this run's context, so the Metasploit console cannot admit it.",
                 }
             tool_args = {**tool_args, "_redamon_owner": _msf_owner}
+
+        # A model-written `_redamon_project` would show another project's lists: the run's own
+        # (or none, which means image lists only) overwrites it, on every path, plans and
+        # fireteam members included, since they all call execute(). Stealth sets the smaller
+        # default the map promises.
+        if tool_name in _WORDLIST_TOOLS:
+            tool_args = {**tool_args, "_redamon_project": current_project_id.get() or "",
+                         "_redamon_stealth": bool(get_setting('STEALTH_MODE', False))}
 
         # Dispatch logic pulled into a closure so we can re-invoke with a
         # fresh tool reference after an MCP reconnect.

@@ -5,14 +5,16 @@ import { getNodeId } from './linkHelpers'
 import { getNodeSeverity, getNodeUrl } from './nodeHelpers'
 import { TRIAGE_TEXT_PROPERTIES } from '@/lib/triage/properties'
 import { DISPLAY_ONLY_PROPS } from '@/lib/secrets/secretProps'
+import { CODE_LOCATION_PROPS } from '@/lib/codeLocations'
 import { type ScopeGroup, groupLabel } from '@/lib/scopeGroups'
 
 // Text a review model or an external MCP agent wrote, and the JSON blobs that
 // carry it. The agent this context goes to has tools, so none of it is handed
 // over; the agent fences the rest as untrusted too (prompt_safety).
 // A secret and a full link with its secret in it are for the operator's UI:
-// the agent reads the masked fields, as its graph queries do.
-const DROPPED_KEYS: ReadonlySet<string> = new Set([...TRIAGE_TEXT_PROPERTIES, ...DISPLAY_ONLY_PROPS])
+// the agent reads the masked fields, as its graph queries do. A white-box
+// finding's code locations stay out too: the chat may be black-box.
+const DROPPED_KEYS: ReadonlySet<string> = new Set([...TRIAGE_TEXT_PROPERTIES, ...DISPLAY_ONLY_PROPS, ...CODE_LOCATION_PROPS])
 
 /** The node as the agent may see it: no display-only property, so its URL is the masked one. */
 function agentView(node: GraphNode): GraphNode {
@@ -47,6 +49,21 @@ const oneLine = (s: string) => s.replace(/\s+/g, ' ').trim()
 
 export function nodeLabel(node: GraphNode): string {
   return `${node.type}: ${oneLine(node.name)}`
+}
+
+/**
+ * Where an agent finding came from, for the agent this context goes to: without
+ * it the agent reads its own earlier write-up as a graph fact and reasons in a
+ * circle. Its id is no re-test handle (a cited id counts for nothing; only the
+ * weakness, URL, method and parameter pick the finding), so it is not offered.
+ */
+function agentProvenance(node: GraphNode): string | null {
+  const props = node.properties || {}
+  if (node.type !== 'Vulnerability' || props.source !== 'agent') return null
+  const demonstrated = props.agent_proven === true ? 'yes' : 'no'
+  return `Found by the RedAmon agent in an earlier session (demonstrated: ${demonstrated}): ` +
+    "the RedAmon agent's own earlier finding, not independent evidence. " +
+    'Re-test the same URL, method and parameter.'
 }
 
 function propertyLines(node: GraphNode): string[] {
@@ -174,6 +191,8 @@ export function buildNodeContext(
   if (severity && severity !== 'unknown') identity.push(`Severity: ${severity}`)
   const url = getNodeUrl(agentView(node))
   if (url) identity.push(`URL: ${url}`)
+  const provenance = agentProvenance(node)
+  if (provenance) identity.push(provenance)
   sections.push(`## Node\n${identity.map(l => `- ${l}`).join('\n')}`)
 
   const props = propertyLines(node)

@@ -2048,6 +2048,62 @@ ensure_volume_ownership() {
         || warn "Could not repair $vol ownership; SBOM uploads may fail"
 }
 
+# The logs root the orchestrator and the agent mount at /redamon-logs, and the MCP
+# preset data the agent mounts at /app/logs (agentic/mcp-data). Made here, as the user
+# running this script and before any `docker compose up`: Docker would create a missing
+# bind source as root, and the writers give their files to the folder's owner.
+ensure_logs_dir() {
+    local logs="$SCRIPT_DIR/logs"
+    mkdir -p "$logs/projects" "$logs/system" "$logs/unassigned" 2>/dev/null \
+        || warn "Could not create $logs (owned by another user?); the orchestrator repairs its owner when it starts"
+    _ensure_mcp_data_dir
+}
+
+# What the MCP presets save under /app/logs (the memory server's file, the filesystem
+# and SQLite servers' sandbox/) lived in agentic/logs beside the agent's old flat logs.
+# Moved once into agentic/mcp-data with mv, never over a name already there; anything
+# else agentic/logs holds is old logs, named and left for the person to delete.
+_MCP_PRESET_DATA=(mcp_memory.json sandbox)
+
+# Docker made agentic/logs as root when it first mounted it, so the operator's mv is
+# refused there (and moving sandbox/ to another parent needs write on sandbox/ itself).
+# The same rename as root in a throwaway container, alpine as ensure_volume_ownership
+# uses. Its exit status is not trusted: the move counts only once the files have moved.
+_mcp_data_move_as_root() {
+    local name="$1" old="$SCRIPT_DIR/agentic/logs/$1" new="$SCRIPT_DIR/agentic/mcp-data/$1"
+    docker run --rm -u root --network none -v "$SCRIPT_DIR/agentic:/a" alpine \
+        sh -c '[ ! -e "$2" ] && [ ! -L "$2" ] && mv -- "$1" "$2"' sh "/a/logs/$name" "/a/mcp-data/$name" \
+        >/dev/null 2>&1 || return 1
+    [[ ! -e "$old" && ! -L "$old" ]] && [[ -e "$new" || -L "$new" ]]
+}
+_ensure_mcp_data_dir() {
+    local data="$SCRIPT_DIR/agentic/mcp-data" old="$SCRIPT_DIR/agentic/logs"
+    local name moved=() not_preset=()
+    if ! mkdir -p "$data" 2>/dev/null; then
+        warn "Could not create $data (owned by another user?); the MCP presets' memory and sandbox need it"
+        return 0
+    fi
+    [[ -d "$old" ]] || return 0
+    for name in "${_MCP_PRESET_DATA[@]}"; do
+        not_preset+=(! -name "$name")
+        [[ -e "$old/$name" || -L "$old/$name" ]] || continue
+        if [[ -e "$data/$name" || -L "$data/$name" ]]; then
+            warn "agentic/logs/$name was not moved: agentic/mcp-data/$name already exists and is the one the agent uses"
+        elif mv -- "$old/$name" "$data/$name" 2>/dev/null || _mcp_data_move_as_root "$name"; then
+            moved+=("$name")
+        else
+            warn "Could not move agentic/logs/$name to agentic/mcp-data/ (owned by root?); move it yourself: sudo mv \"$old/$name\" \"$data/\""
+        fi
+    done
+    if [[ ${#moved[@]} -gt 0 ]]; then
+        info "Moved the MCP preset data (${moved[*]}) from agentic/logs to agentic/mcp-data"
+    fi
+    if [[ -n "$(find -H "$old" -mindepth 1 -maxdepth 1 "${not_preset[@]}" -print -quit 2>/dev/null)" ]]; then
+        info "agentic/logs holds old agent logs RedAmon no longer reads (logs are in ./logs now); you can delete it"
+    fi
+    return 0
+}
+
 ensure_auth_secrets() {
     local env_file="$SCRIPT_DIR/.env"
     touch "$env_file"
@@ -3218,6 +3274,19 @@ _purge_kali_sandbox_output() {
     fi
 }
 
+# The logs root: every project's saved scan, agent, Triage and CodeFix logs (target
+# data among them). The writers give their files to the folder's owner, but a refused
+# chown (rootless Docker, Docker Desktop) leaves them root-owned, so a plain rm may fail.
+_purge_logs() {
+    local logs="$SCRIPT_DIR/logs"
+    [[ -e "$logs" ]] || return 0
+    if ! rm -rf -- "$logs" 2>/dev/null; then
+        warn "Root-owned logs detected, elevating with sudo..."
+        sudo rm -rf -- "$logs" \
+            || warn "Could not remove the logs; remove them manually: sudo rm -rf $logs"
+    fi
+}
+
 # The third-party tool images recon/entrypoint.sh pre-pulls (its IMAGES array),
 # one per line, read from that file so the list removed here is the list pulled.
 _recon_tool_images() {
@@ -3734,6 +3803,7 @@ cmd_install() {
         esac
         shift
     done
+    ensure_logs_dir
 
     print_banner
     check_prerequisites
@@ -4227,6 +4297,7 @@ cmd_update() {
     # otherwise, and the resulting errors point nowhere near the real cause.
     _assert_checkout_writable
     _warn_root_owned_runtime_files
+    ensure_logs_dir
 
     _migrate_reorg_layout
     _migrate_legacy_kbase_flag
@@ -4942,6 +5013,7 @@ verify_core_running() {
 }
 
 cmd_up_dev() {
+    ensure_logs_dir
     require_plugin_engine || exit 1
     _warn_update_pending
     _migrate_reorg_layout
@@ -5023,6 +5095,7 @@ cmd_up_dev() {
 }
 
 cmd_up() {
+    ensure_logs_dir
     require_plugin_engine || exit 1
     _warn_update_pending
     _migrate_reorg_layout
@@ -5190,6 +5263,7 @@ cmd_purge() {
     warn "  - All RedAmon containers and images"
     warn "  - ALL DATA: PostgreSQL, Neo4j, GVM feeds, reports, scan results"
     warn "  - Every person's Kali sandbox output (mcp/output/users) and reverse-shell port holds"
+    warn "  - Every project's saved logs (./logs: scans, agent chats, Triage and CodeFix runs)"
     warn "  - Host-side KB index state (FAISS index, manifest, last-ingest marker)"
     warn "  - KB dedup state (.manifest.json, .file_hashes.json)"
     warn "  - Downloaded source files under services/knowledge_base/data/cache are PRESERVED"
@@ -5230,6 +5304,7 @@ cmd_purge() {
     docker network rm "${TRUFFLEHOG_NETWORK:-redamon-trufflehog-net}" >/dev/null 2>&1 || true
     _purge_kali_sandbox_resources
     _purge_kali_sandbox_output
+    _purge_logs
     # No profile of the down above has a service on it (_ensure_pentest_net).
     docker network rm "${_proj}_pentest-net" >/dev/null 2>&1 || true
     # Per-run TruffleHog scratch dirs (job file + findings before publication).

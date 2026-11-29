@@ -49,11 +49,14 @@ export const FINDING_ID_RE = /^[A-Za-z0-9_.:-]{1,200}$/
 export const DECIDED_BY = ['person', 'review', 'rules'] as const
 export const REVIEWED_VIA = ['builtin', 'mcp', 'none'] as const
 export const REVIEW_CURRENT = ['current', 'stale', 'none'] as const
+/** `agent`: the RedAmon agent's own findings (`source: 'agent'`); `scanners`: every other source. */
+export const FOUND_BY = ['agent', 'scanners'] as const
 
 export interface BoardFilters {
   decidedBy?: (typeof DECIDED_BY)[number]
   reviewedVia?: (typeof REVIEWED_VIA)[number]
   reviewCurrent?: (typeof REVIEW_CURRENT)[number]
+  foundBy?: (typeof FOUND_BY)[number]
 }
 
 /**
@@ -261,6 +264,7 @@ function filterArgs(filters: BoardFilters): Record<string, string> {
   if (filters.decidedBy) out.decided_by = filters.decidedBy
   if (filters.reviewedVia) out.reviewed_via = filters.reviewedVia
   if (filters.reviewCurrent) out.review_current = filters.reviewCurrent
+  if (filters.foundBy) out.found_by = filters.foundBy
   return out
 }
 
@@ -324,17 +328,68 @@ export async function readEvidence(
   return body
 }
 
+/** What a verdict may be over MCP (lib/mcp/verdictTools.ts re-exports these). */
 export const VERDICT_STATUSES = ['confirmed', 'likely_noise', 'unreviewed'] as const
 export type VerdictStatus = (typeof VERDICT_STATUSES)[number]
 
+/**
+ * What a verdict may be in the app: the MCP ones and `duplicate`, the board's
+ * "Same as" on a RedAmon agent finding. Kept apart from VERDICT_STATUSES so no
+ * MCP tool can write one: the agent refuses it on the MCP channel too.
+ */
+export const APP_VERDICT_STATUSES = [...VERDICT_STATUSES, 'duplicate'] as const
+export type AppVerdictStatus = (typeof APP_VERDICT_STATUSES)[number]
+
 export interface VerdictInput {
   findingId: string
-  status: VerdictStatus
+  status: AppVerdictStatus
   reason?: string
   label?: string
   channel: TriageChannel
   verdictBy?: string
   tokenPrefix?: string
+  /** With `duplicate` only: the recon finding the agent finding is the same as. */
+  duplicateOf?: string
+  duplicateOfLabel?: string
+}
+
+/** The agent's refusals of a "Same as", in the words the board shows. */
+const DUPLICATE_REFUSALS: Record<string, { status: number; message: string }> = {
+  not_agent: {
+    status: 409,
+    message: 'Only a finding the RedAmon agent found can be marked the same as another. Nothing was written.',
+  },
+  // 409, not 404: the board reads a 404 as "the finding you decided on is gone".
+  duplicate_target_not_found: {
+    status: 409,
+    message: 'The finding it would be the same as is not in this project any more. Nothing was written.',
+  },
+  duplicate_target_ambiguous: {
+    status: 409,
+    message: 'The finding it would be the same as matches findings of more than one kind; pick it from the list. ' +
+      'Nothing was written.',
+  },
+  duplicate_target_agent: {
+    status: 409,
+    message: 'A finding can be marked the same as a scanner finding only, not as another of the agent\'s. ' +
+      'Nothing was written.',
+  },
+  duplicate_self: {
+    status: 409,
+    message: 'A finding cannot be the same as itself. Nothing was written.',
+  },
+  duplicate_target_muted: {
+    status: 409,
+    message: 'The finding it would be the same as is muted; unmute it first. Nothing was written.',
+  },
+  duplicate_in_app_only: {
+    status: 409,
+    message: '"Same as" is made in the app only. Nothing was written.',
+  },
+  duplicate_of_required: {
+    status: 400,
+    message: 'Name the finding it is the same as. Nothing was written.',
+  },
 }
 
 export interface WriteResult {
@@ -348,6 +403,15 @@ export interface WriteResult {
 
 /** A person's decision (Real / False positive / Reset), rescored at once. */
 export async function recordVerdict(tenant: TriageTenant, input: VerdictInput): Promise<WriteResult> {
+  const duplicate = input.status === 'duplicate'
+  if (duplicate && input.channel !== 'app') {
+    const refusal = DUPLICATE_REFUSALS.duplicate_in_app_only
+    throw new TriageActionError(refusal.message, 'duplicate_in_app_only', refusal.status)
+  }
+  if (duplicate && !input.duplicateOf) {
+    const refusal = DUPLICATE_REFUSALS.duplicate_of_required
+    throw new TriageActionError(refusal.message, 'duplicate_of_required', refusal.status)
+  }
   await refuseDuringActivation(tenant.projectId)
   if (input.channel === 'mcp') await requireLayeredAgent(tenant, input.findingId)
 
@@ -358,10 +422,17 @@ export async function recordVerdict(tenant: TriageTenant, input: VerdictInput): 
     ...(input.label ? { label: input.label } : {}),
     ...(input.verdictBy ? { verdict_by: input.verdictBy } : {}),
     ...(input.channel === 'mcp' && input.tokenPrefix ? { token_prefix: input.tokenPrefix } : {}),
+    ...(duplicate ? { duplicate_of: input.duplicateOf } : {}),
+    ...(duplicate && input.duplicateOfLabel ? { duplicate_of_label: input.duplicateOfLabel } : {}),
   }, { channel: input.channel, write: true })
 
   if (body.updated !== true) {
     const reason = typeof body.reason === 'string' ? body.reason : ''
+    const refusal = DUPLICATE_REFUSALS[reason]
+    if (refusal) {
+      const labels = Array.isArray(body.labels) ? { labels: body.labels } : {}
+      throw new TriageActionError(refusal.message, reason, refusal.status, labels)
+    }
     if (reason === 'muted') {
       throw new TriageActionError('The finding is muted; nothing was written.', 'muted', 409)
     }

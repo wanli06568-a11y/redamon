@@ -45,7 +45,7 @@ import type { ConversationSharingControls } from './ConversationHistory'
 import { ReadOnlyConversationNotice } from './ReadOnlyConversationNotice'
 import { useChatPersistence } from '@/hooks/useChatPersistence'
 import { useToast } from '@/components/ui'
-import { CONVERSATION_FAILURE_TITLE, DECISION_NOT_SENT, deleteWarningsText } from './drawerNotices'
+import { CONVERSATION_FAILURE_TITLE, DECISION_NOT_SENT, agentVulnerabilitiesDeletedText, deleteWarningsText } from './drawerNotices'
 
 // Sub-components
 import { DrawerHeader } from './DrawerHeader'
@@ -94,6 +94,8 @@ export function AIAssistantDrawer({
   onOpenFileSystem,
   pendingNodeQuery,
   onPendingNodeQueryConsumed,
+  pendingChatOpen,
+  onPendingChatOpenConsumed,
 }: AIAssistantDrawerProps) {
   // ─── State hooks ─────────────────────────────────────────────────────────────
   const [activeSkill, setActiveSkill] = useState<ActiveSkill | null>(null)
@@ -229,6 +231,7 @@ export function AIAssistantDrawer({
       if (action !== 'list') toast.error(err.message, CONVERSATION_FAILURE_TITLE[action])
     },
     onDeleteWarnings: (warnings) => toast.warning(deleteWarningsText(warnings), 'Session deleted with warnings'),
+    onAgentVulnerabilitiesDeleted: (result) => toast.success(agentVulnerabilitiesDeletedText(result), 'Session deleted'),
   })
 
   // ─── handleNewChat (cross-cutting - touches state from multiple hooks) ─────
@@ -280,6 +283,8 @@ export function AIAssistantDrawer({
     updateConvMeta: useCallback((updates: Record<string, unknown>) => updateConvMetaRef.current(updates), []),
     handleNewChat: useCallback(() => handleNewChatRef.current(), []),
     notifyError: useCallback((message: string) => toast.error(message), [toast]),
+    pendingChatOpen,
+    onPendingChatOpenConsumed,
   })
 
   const { saveMessage, updateConversation: updateConvMeta } = useChatPersistence(conversationId)
@@ -341,6 +346,7 @@ export function AIAssistantDrawer({
     setLoopStatus,
     setRateLimitWait,
     onSandboxStatus,
+    sessionId,
   })
 
   const {

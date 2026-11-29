@@ -348,8 +348,10 @@ def test_every_companion_constant_has_a_forbiddable_parent():
         if name.endswith("_COMPANION_TOOLS") and isinstance(value, frozenset)
     }
     assert constants, "project_settings exposes no *_COMPANION_TOOLS constant to check"
+    # A companion of several parents at once is forbidden once every parent is (wordlists).
+    by_all_parents = roe_gate.companion_tools_by_all_parents()
     unmapped = sorted(name for name, value in constants.items()
-                      if value not in by_parent.values())
+                      if value not in by_parent.values() and value not in by_all_parents.values())
     assert not unmapped, f"no RoE parent forbids these companion sets: {unmapped}"
 
     registry = json.loads((_AGENTIC_DIR.parent / "recon_settings" / "registry.json")
@@ -357,6 +359,9 @@ def test_every_companion_constant_has_a_forbiddable_parent():
     vocabulary = set(registry["fields"]["roeForbiddenTools"]["values"])
     assert set(by_parent) <= vocabulary, (
         f"parents an engagement cannot forbid: {sorted(set(by_parent) - vocabulary)}")
+    for parents in by_all_parents:
+        assert parents <= vocabulary, (
+            f"parents an engagement cannot forbid: {sorted(parents - vocabulary)}")
 
 
 class AForbiddenParentRefusesItsCompanionsOnEveryPath(unittest.IsolatedAsyncioTestCase):
@@ -424,3 +429,17 @@ class NoExecutorPathSkipsTheGate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CodeToolsFollowTheirRow(unittest.TestCase):
+    """The roeForbiddenTools vocabulary offers only the `code_analyst` row (review 2026-11-28): an
+    engagement that forbids it must not still read the code with code_read, code_grep, ...."""
+
+    def test_forbidding_code_analyst_forbids_every_code_tool(self):
+        from code_intel import CODE_TOOL_NAMES
+        with _roe(ROE_FORBIDDEN_TOOLS=["code_analyst"]):
+            for name in sorted(CODE_TOOL_NAMES):
+                refusal = roe_gate.check_tool_call(name, {}, "informational", 1)
+                self.assertIsNotNone(refusal, name)
+        with _roe(ROE_FORBIDDEN_TOOLS=[]):
+            self.assertIsNone(roe_gate.check_tool_call("code_read", {}, "informational", 1))

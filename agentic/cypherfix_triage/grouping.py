@@ -28,6 +28,13 @@ import hashlib
 import re
 from urllib.parse import urlparse
 
+# The agent finding id hashes the same template, so a route is one fix item and
+# one agent finding by the same rule; graph_db holds it because graph_db never
+# imports agentic.
+from graph_db.endpoint_paths import route_template
+
+from .score_model import AGENT_SOURCE
+
 #: Postgres indexes this as a unique key and Neo4j stores it as a property, so
 #: it is capped rather than left to whatever a scanner put in a title.
 MAX_KEY_LENGTH = 200
@@ -68,17 +75,6 @@ def _lowest_cve(finding: dict) -> str:
         if match:
             candidates.add(match.group(0).upper())
     return min(candidates) if candidates else ""
-
-
-_ID_SEGMENT = re.compile(r"^(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,})$",
-                         re.I)
-
-
-def _route_template(path: str) -> str:
-    """`/api/v1/orders/42` -> `/api/v1/orders/:id`: numeric, UUID and long-hex
-    segments are one route, so their exposures share one fix. `:id` survives
-    `_slug`, which strips braces."""
-    return "/".join(":id" if _ID_SEGMENT.match(seg) else seg for seg in (path or "/").split("/")) or "/"
 
 
 def group_key(finding: dict) -> str:
@@ -173,6 +169,11 @@ def group_key(finding: dict) -> str:
         return (f"js:{_slug(finding.get('finding_type'))}:"
                 f"{_slug(finding.get('name') or finding.get('package_name'), 100)}")[:MAX_KEY_LENGTH]
 
+    if source == AGENT_SOURCE:
+        key = _agent_key(finding)
+        if key:
+            return key[:MAX_KEY_LENGTH]
+
     if source == "route_exposure":
         # Only projected fields: type and matched_at (fact_queries.py).
         kind = _slug(finding.get("type"))
@@ -185,11 +186,35 @@ def group_key(finding: dict) -> str:
             # A header policy is set once per application: one fix covers the host.
             return f"route:{kind}:{_slug(host, 60)}"[:MAX_KEY_LENGTH]
         # The same exposed path on several hosts is one deployment fix.
-        return f"route:{kind}:{_slug(_route_template(path), 100)}"[:MAX_KEY_LENGTH]
+        return f"route:{kind}:{_slug(route_template(path), 100)}"[:MAX_KEY_LENGTH]
 
     # Nothing matched: the finding is its own group, so it still gets a
     # remediation rather than silently sharing one with an unrelated finding.
     return f"finding:{_slug(finding_id, 150)}"[:MAX_KEY_LENGTH]
+
+
+def _agent_key(finding: dict) -> str:
+    """One code fix per weakness and route (and parameter): the same flaw on
+    several hosts is one change to the application. One per weakness and port
+    for a finding with no URL. The host only when it named neither, since a
+    weakness alone would make every such finding one fix item.
+
+    Read from what the first sighting fixed (the concrete path, the port and
+    the host), so a re-anchor never moves a finding to another group.
+    """
+    weakness = _slug(finding.get("category")) or "other"
+    path = str(finding.get("agent_path") or "")
+    if path:
+        return (f"agent:{weakness}:{_slug(route_template(path), 100)}:"
+                f"{_slug(finding.get('agent_parameter'), 60)}")
+    try:
+        port = int(str(finding.get("target_port") or "").strip())
+    except ValueError:
+        port = 0
+    if 0 < port < 65536:
+        return f"agent:{weakness}:port:{port}"
+    host = _slug(finding.get("agent_host"), 100)
+    return f"agent:{weakness}:host:{host}" if host else ""
 
 
 def assign_groups(scored: list) -> dict:

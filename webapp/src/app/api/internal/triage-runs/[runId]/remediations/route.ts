@@ -113,7 +113,12 @@ function contentOf(rem: Record<string, unknown>) {
     affectedAssets: strArray(rem.affectedAssets),
     cveIds: strArray(rem.cveIds, 50, 120),
     cweIds: strArray(rem.cweIds, 50, 120),
+    // White-box only; content, so a row somebody owns keeps the hints it started from.
+    codeLocations: strArray(rem.codeLocations, 20, 600),
     evidence: str(rem.evidence, 5000),
+    // Where the item came from ("Found by the RedAmon agent in 2 sessions"):
+    // content, so it stays as written on a row somebody owns.
+    attackChainPath: str(rem.attackChainPath, 2000),
     exploitAvailable: rem.exploitAvailable === true,
     cisaKev: rem.cisaKev === true,
     cvssScore:
@@ -135,6 +140,9 @@ function factsOf(rem: Record<string, unknown>, runId: string) {
       : 0,
     findingIds: strArray(rem.findingIds, 500, 200),
     liveMemberCount: int(rem.liveMemberCount, 0, 100000, 0),
+    // affectedAssets is content and stays frozen on a protected row; the total
+    // is a fact about the findings, so it follows them like the live count.
+    affectedAssetCount: int(rem.affectedAssetCount, 0, 100000, 0),
     triageRunId: runId,
   }
 }
@@ -258,7 +266,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
         // never recreated and never deleted. Its live count is now zero.
         await tx.remediation.update({
           where: { id: row.id },
-          data: { liveMemberCount: 0, stillDetected: false },
+          data: { liveMemberCount: 0, affectedAssetCount: 0, stillDetected: false },
         })
         stats.skipped += 1
         continue

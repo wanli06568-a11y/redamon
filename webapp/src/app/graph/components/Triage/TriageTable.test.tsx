@@ -15,10 +15,11 @@ import { render, screen, cleanup, fireEvent, waitFor } from '@testing-library/re
 
 const mockDangerConfirm = vi.fn()
 const mockAddToast = vi.fn()
+const mockInfoToast = vi.fn()
 
 vi.mock('@/components/ui', () => ({
   useAlertModal: () => ({ alertError: vi.fn(), dangerConfirm: mockDangerConfirm }),
-  useToast: () => ({ success: vi.fn(), error: vi.fn(), info: vi.fn(), addToast: mockAddToast }),
+  useToast: () => ({ success: vi.fn(), error: vi.fn(), info: mockInfoToast, addToast: mockAddToast }),
   WikiInfoButton: () => null,
 }))
 vi.mock('@/providers/ProjectProvider', () => ({
@@ -823,5 +824,201 @@ describe('disposition on the board (plan 10.2b)', () => {
     const panel = screen.getByRole('complementary', { name: 'Finding details' })
     expect(await within(panel).findByTestId('disposition-line'))
       .toHaveTextContent('Disposition: Candidate, blocked by shared edge')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// The RedAmon agent's own findings (Vulnerability {source: 'agent'}).
+// ---------------------------------------------------------------------------
+
+/** Found by the agent, never scored: the host is its own (the server sends it). */
+const agentRow = {
+  ...ranked,
+  id: 'agent-1', name: 'SQL injection in id', source: 'agent', found_by: 'agent',
+  agent_proven: false, section: 1, triage_run_id: '', triage_priority_score: null,
+  triage_tier: '', triage_factors: null, host: 'app.example.test',
+}
+const demonstratedRow = {
+  ...agentRow, id: 'agent-2', name: 'Command injection in ping', agent_proven: true,
+}
+/** A recon lead waiting for the agent: a different thing, never "found by the agent". */
+const leadRow = {
+  ...ranked, id: 'route-1', name: 'Admin route exposed', source: 'route_exposure',
+  found_by: 'scanners', agent_proven: false, agent_lead: true,
+}
+
+describe('the agent\'s own findings on the board', () => {
+  test('an agent row says "Found by the agent", a demonstrated one also "Demonstrated"', async () => {
+    serve({ findings: board([agentRow, demonstratedRow, ranked]) })
+    render(<TriageTable projectId="p1" />)
+    await screen.findByRole('button', { name: 'SQL injection in id' })
+    const plain = rowOf('SQL injection in id')
+    expect(within(plain).getByText('Found by the agent')).toBeInTheDocument()
+    expect(within(plain).queryByText('Demonstrated')).toBeNull()
+    expect(within(plain).getByText('Found by the agent').getAttribute('title')).toMatch(/candidate/)
+    const proven = rowOf('Command injection in ping')
+    expect(within(proven).getByText('Found by the agent')).toBeInTheDocument()
+    expect(within(proven).getByText('Demonstrated')).toBeInTheDocument()
+    // A scanner row carries neither.
+    const scanner = rowOf('Missing header')
+    expect(within(scanner).queryByText('Found by the agent')).toBeNull()
+    expect(within(scanner).queryByText('Demonstrated')).toBeNull()
+  })
+
+  test('the host the server sends before the first run is the one shown', async () => {
+    serve({ findings: board([agentRow]) })
+    render(<TriageTable projectId="p1" />)
+    await screen.findByRole('button', { name: 'SQL injection in id' })
+    expect(within(rowOf('SQL injection in id')).getByText('app.example.test')).toBeInTheDocument()
+  })
+
+  test('a lead for the agent is never labelled as found by it', async () => {
+    serve({ findings: board([leadRow]) })
+    render(<TriageTable projectId="p1" />)
+    await screen.findByRole('button', { name: 'Admin route exposed' })
+    expect(within(rowOf('Admin route exposed')).queryByText('Found by the agent')).toBeNull()
+  })
+
+  test('an agent older than found_by is still recognised by its source, and never demonstrated without the flag', async () => {
+    const older = Object.fromEntries(
+      Object.entries(agentRow).filter(([key]) => key !== 'found_by' && key !== 'agent_proven'))
+    serve({ findings: board([older]) })
+    render(<TriageTable projectId="p1" />)
+    await screen.findByRole('button', { name: 'SQL injection in id' })
+    expect(within(rowOf('SQL injection in id')).getByText('Found by the agent')).toBeInTheDocument()
+    expect(within(rowOf('SQL injection in id')).queryByText('Demonstrated')).toBeNull()
+  })
+
+  test('Found by is a server filter with the uncapped counts', async () => {
+    const fetchMock = serve({
+      findings: url => ({
+        body: url.includes('foundBy=agent')
+          ? { findings: [agentRow], total: 6, latestRunId: 'run-1' }
+          : {
+              findings: [agentRow, ranked], total: 9, latestRunId: 'run-1',
+              facets: { total: 9, found_by: { agent: 6, scanners: 3 } },
+            },
+      }),
+    })
+    render(<TriageTable projectId="p1" />)
+    await screen.findByRole('button', { name: 'Missing header' })
+    const menu = screen.getByRole('combobox', { name: 'Decided by' })
+    expect(within(menu).getByRole('group', { name: 'Found by' })).toBeInTheDocument()
+    expect(within(menu).getByRole('option', { name: 'The RedAmon agent (6)' })).toBeInTheDocument()
+    expect(within(menu).getByRole('option', { name: 'Scanners (3)' })).toBeInTheDocument()
+
+    fireEvent.change(menu, { target: { value: 'foundBy:agent' } })
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Missing header' })).toBeNull())
+    const urls = callsTo(fetchMock, '/api/triage/findings').map(c => String(c[0]))
+    expect(urls).toHaveLength(2)
+    expect(urls[1]).toContain('foundBy=agent')
+    expect(urls[1]).toContain('projectId=p1')
+    expect(screen.getByRole('button', { name: 'SQL injection in id' })).toBeInTheDocument()
+    // The cap note reads the server's filtered total, not the loaded rows.
+    expect(screen.getByText(/Showing the 1 highest-ranked findings of 6/)).toBeInTheDocument()
+  })
+
+  test('the board says how many agent findings arrived since the last run, and starts nothing', async () => {
+    const fetchMock = serve({ findings: board([agentRow], { agentUntriaged: 3 }) })
+    render(<TriageTable projectId="p1" />)
+    expect(await screen.findByText(/3 agent findings arrived since the last triage run\. Run triage to rank them\./))
+      .toBeInTheDocument()
+    // Only the board was read: no run was started on the person's behalf.
+    expect(fetchMock.mock.calls.every(c => String(c[0]).includes('/api/triage/findings'))).toBe(true)
+  })
+
+  test('one finding reads in the singular, and none shows no hint', async () => {
+    serve({ findings: board([agentRow], { agentUntriaged: 1 }) })
+    render(<TriageTable projectId="p1" />)
+    expect(await screen.findByText(/1 agent finding arrived since the last triage run\. Run triage to rank it\./))
+      .toBeInTheDocument()
+    cleanup()
+    serve({ findings: board([agentRow], { agentUntriaged: 0 }) })
+    render(<TriageTable projectId="p1" />)
+    await screen.findByRole('button', { name: 'SQL injection in id' })
+    expect(screen.queryByText(/arrived since the last triage run/)).toBeNull()
+  })
+
+  test('an answer without agentUntriaged (an older agent, or no facets) shows no hint', async () => {
+    serve({ findings: board([agentRow]) })
+    render(<TriageTable projectId="p1" />)
+    await screen.findByRole('button', { name: 'SQL injection in id' })
+    expect(screen.queryByText(/arrived since the last triage run/)).toBeNull()
+  })
+})
+
+describe('"Same as" on the board', () => {
+  const recon = { ...reviewed, id: 'nuclei-sqli-1', name: 'SQL injection in id (nuclei)', source: 'nuclei' }
+  const agentRow = {
+    ...ranked, id: 'agent-abc', name: 'SQL injection in the login form', source: 'agent',
+    found_by: 'agent', triage_decided_by: 'rules', reviewed_via: 'none',
+  }
+  const agentDetail = {
+    proven: false, observations: 2, anchor_state: 'exact', anchor_label: 'IP',
+    possible_duplicate_of: ['nuclei-sqli-1'], sessions: [], session_count: 0,
+  }
+  const sameAsRow = {
+    ...agentRow, section: 3, triage_state: 'duplicate', triage_status: 'duplicate', triage_source: 'human',
+    decided_via: 'app', triage_decided_by: 'person', triage_priority_score: 0, triage_tier: 'T4',
+    triage_duplicate_of: 'nuclei-sqli-1', triage_duplicate_of_label: 'Vulnerability',
+  }
+
+  test('a standing Same as gets its chip, naming the finding it duplicates', async () => {
+    serve({ findings: board([recon, sameAsRow]) })
+    render(<TriageTable projectId="p1" />)
+    const chip = await screen.findByText('You: Same as')
+    expect(chip.getAttribute('title')).toContain('nuclei-sqli-1')
+    expect(within(rowOf('SQL injection in the login form')).getByRole('button', { name: /Reset/ }))
+      .toBeInTheDocument()
+  })
+
+  test('picked from the panel, it is sent with its target and updates the row and the panel', async () => {
+    const fetchMock = serve({
+      findings: (url) => url.includes('foundBy=scanners') ? board([recon])(url) : board([recon, agentRow])(url),
+      finding: () => ({ body: detailOf(agentRow, { agent: agentDetail }) }),
+      evidence: () => ({ body: EVIDENCE }),
+      verdict: () => ({ body: { updated: true, rescored: true, row: sameAsRow } }),
+    })
+    render(<TriageTable projectId="p1" />)
+    fireEvent.click(await screen.findByRole('button', { name: 'SQL injection in the login form' }))
+    const panel = screen.getByRole('complementary', { name: 'Finding details' })
+    fireEvent.click(await within(panel).findByRole('button', { name: /Same as…/ }))
+    const suggested = await within(panel).findByRole('list', { name: 'Possible duplicates' })
+    fireEvent.click(within(suggested).getByRole('button', { name: /SQL injection in id \(nuclei\)/ }))
+
+    await waitFor(() => expect(callsTo(fetchMock, '/api/triage/verdict')).toHaveLength(1))
+    const sent = JSON.parse(String(callsTo(fetchMock, '/api/triage/verdict')[0][1]?.body))
+    expect(sent).toMatchObject({ projectId: 'p1', nodeId: 'agent-abc', label: 'Vulnerability', status: 'duplicate',
+                                 duplicateOf: 'nuclei-sqli-1', duplicateOfLabel: 'Vulnerability' })
+    expect(await within(panel).findByTestId('same-as')).toHaveTextContent('Same as SQL injection in id (nuclei)')
+    expect(within(rowOf('SQL injection in the login form')).getByText('You: Same as')).toBeInTheDocument()
+  })
+
+  test('a muted target is not opened: the toast says it is muted, not that a filter hides it', async () => {
+    serve({
+      findings: board([sameAsRow]),
+      finding: () => ({ body: detailOf(sameAsRow, { agent: agentDetail, duplicate_of: {
+        id: 'nuclei-sqli-1', label: 'Vulnerability', name: 'SQL injection in id (nuclei)', muted: true, gone: false } }) }),
+      evidence: () => ({ body: EVIDENCE }),
+    })
+    render(<TriageTable projectId="p1" />)
+    fireEvent.click(await screen.findByRole('button', { name: 'SQL injection in the login form' }))
+    const panel = screen.getByRole('complementary', { name: 'Finding details' })
+    fireEvent.click(await within(panel).findByRole('button', { name: 'SQL injection in id (nuclei)' }))
+    expect(mockInfoToast).toHaveBeenCalledWith(expect.stringContaining('That finding is muted'))
+    expect(screen.getByRole('complementary', { name: 'Finding details' })).toBeInTheDocument()
+  })
+
+  test('a scanner finding offers no Same as', async () => {
+    serve({
+      findings: board([recon]),
+      finding: () => ({ body: detailOf(recon) }),
+      evidence: () => ({ body: EVIDENCE }),
+    })
+    render(<TriageTable projectId="p1" />)
+    fireEvent.click(await screen.findByRole('button', { name: 'SQL injection in id (nuclei)' }))
+    const panel = screen.getByRole('complementary', { name: 'Finding details' })
+    await within(panel).findByRole('heading', { name: 'Decision' })
+    expect(within(panel).queryByRole('button', { name: /Same as/ })).toBeNull()
   })
 })

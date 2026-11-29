@@ -178,14 +178,15 @@ describe('Other Scans on a shared project', () => {
     expect(within(truffle).getByTestId('owner-key-trufflehogDockerToken')).toBeInTheDocument()
   })
 
-  test("the owner's modal (no owner catalog) reads the person's own keys and links their settings, as before", async () => {
+  test("the owner's modal (no owner catalog) reads the person's own keys and offers the missing one in place", async () => {
     otherScans(null)
     await waitFor(() => expect(ownAccountReads()).toEqual(['/api/users/bob/settings']))
     const github = card('GitHub Secret Hunt')
     await waitFor(() => expect(startOf(github).disabled).toBe(false))
     const truffle = card('Secret Multiscanner')
-    expect(startOf(truffle).title).toBe('Set Docker token in Global Settings > API Keys')
-    expect(within(truffle).getByRole('link', { name: 'Docker token required' })).toHaveAttribute('href', `${SETTINGS_KEYS_HREF}#trufflehog-keys`)
+    expect(startOf(truffle).title).toBe('Set Docker token below')
+    expect(within(truffle).getByText('Docker token required')).toBeInTheDocument()
+    expect(within(truffle).queryAllByRole('link').map(a => a.getAttribute('href'))).not.toContain(`${SETTINGS_KEYS_HREF}#trufflehog-keys`)
   })
 })
 
@@ -320,7 +321,9 @@ describe('the AI drawer: the phase bar', () => {
     await waitFor(() => expect(toolsTooltip()).toHaveTextContent('bob_tool'))
     expect(ownAccountReads()).toEqual(['/api/users/bob/mcp'])
     const badge = screen.getByRole('button', { name: formatModelDisplay('openai/gpt-owner') })
-    expect(badge).not.toHaveAttribute('title')
+    // No refusal reason: the title only repeats the model name (a narrow drawer shortens it).
+    expect(badge).toHaveAttribute('title', formatModelDisplay('openai/gpt-owner'))
+    expect(badge).not.toHaveAttribute('aria-disabled')
     fireEvent.click(badge)
     expect(p.setShowModelModal).toHaveBeenCalledWith(true)
   })

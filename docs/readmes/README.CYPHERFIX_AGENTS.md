@@ -27,6 +27,7 @@ Both agents run inside the existing `agent` container and communicate with the f
    - [Tools](#triage-tools)
    - [Score model v3](#score-model-v3)
    - [Grouping, review and remediation](#grouping-review-and-remediation)
+   - [The agent's own findings](#the-agents-own-findings)
    - [The run protocol](#the-run-protocol)
    - [State Model](#triage-state-model)
    - [WebSocket Protocol](#triage-websocket-protocol)
@@ -36,6 +37,7 @@ Both agents run inside the existing `agent` container and communicate with the f
    - [Orchestrator Workflow](#orchestrator-workflow)
    - [Tool System](#codefix-tool-system)
    - [Diff Block & Approval Flow](#diff-block--approval-flow)
+   - [A run outlives its tab](#a-run-outlives-its-tab)
    - [GitHub Integration](#github-integration)
    - [State Model](#codefix-state-model)
    - [WebSocket Protocol](#codefix-websocket-protocol)
@@ -469,6 +471,41 @@ v3.0.0 on a graph nobody has clicked. Tests:
   anything is computed in code. `targetRepo` comes from project settings and
   never from model output, because it decides where CodeFix pushes.
 
+### The agent's own findings
+
+The AI agent promotes the weaknesses it finds into
+`Vulnerability {source: "agent"}` nodes
+([README.GRAPH_DB.md](README.GRAPH_DB.md#the-agents-own-findings)). Triage
+reads them like any finding, with these branches:
+
+- **Re-anchor first.** Before Step A reads the graph, the run re-attaches the
+  agent findings left with no parent, or a coarser one than they name
+  (`reanchor_agent_vulnerabilities(..., unsettled_only=True)`), so the score
+  reads the host they belong to. It never writes `updated_at`, and a failure is
+  a warning, never a failed run. Recon, version activation and import re-anchor
+  too; this is the safety net under them.
+- **Fact query.** The `vulnerabilities` row of an agent finding reads its port
+  from `v.port`, its CWE ids, the `agent_*` properties and the live sessions
+  that saw it (`EVIDENCES`). Its host is a Port parent's address, else the host
+  the sighting named; a finding whose host left recon (`host_gone`) keeps that
+  name and scores as gone.
+- **Score.** An agent finding is proven only by its own `agent_proven` (an
+  outcome its own tool step reached at confidence 70 or more), never through the
+  project's proven CVEs, which come from the same agent's claims: proven, it is
+  T1 and reportable. Undemonstrated, its Real factor is the agent's own ladder
+  (a confirmed test 0.9, an observation 0.75, an unconfirmed outcome 0.6, an
+  estimate 0.4), so it never outranks a scanner's matcher-confirmed equivalent.
+  Its class is the scanner's for the same weakness; its own sightings never
+  count as compromising its host; its detector is `agent:<weakness>`.
+- **Bundle.** The review sees where it was found, the agent's finding type, a
+  banded confidence and whether it was demonstrated: fields a repeat sighting
+  does not change, so a review survives the agent seeing the finding again.
+- **Group and remediate.** One fix item per weakness and route template (and
+  parameter), so the same flaw on several hosts is one change; a shared CVE
+  still groups first. A misconfiguration defaults to `config_change`, a
+  credential weakness to `manual_review`, every other weakness to `code_fix`.
+  `attackChainPath` names how many live sessions found it, in a fixed sentence.
+
 ### The run protocol
 
 A run is a `TriageRun` row, so activation, version save, the delta preview,
@@ -531,7 +568,7 @@ erDiagram
         string severity "critical|high|medium|low|info"
         int priority "0 = highest"
         string category "sqli|xss|rce|exposure|secret|..."
-        string remediation_type "code_fix|dependency_update|config_change|..."
+        string remediation_type "code_fix|config_change|dependency_upgrade|infrastructure|manual_review"
         list affected_assets
         float cvss_score
         list cve_ids
@@ -541,7 +578,7 @@ erDiagram
         bool exploit_available
         bool cisa_kev
         string solution
-        string fix_complexity "low|medium|high|critical"
+        string fix_complexity "trivial|low|medium|high"
     }
 
     RemediationDraft {
@@ -607,7 +644,8 @@ agentic/cypherfix_codefix/
 ├── orchestrator.py            # Pure ReAct while-loop (Claude Code pattern)
 ├── state.py                   # DiffBlock, CodeFixSettings, CodeFixState
 ├── project_settings.py        # Load CypherFix settings from webapp API
-├── websocket_handler.py       # WebSocket endpoint + CodeFixStreamingCallback
+├── runs.py                    # The run registry: a run outlives its tab; sockets follow it
+├── websocket_handler.py       # WebSocket endpoint: start, attach, decide, stop
 ├── prompts/
 │   ├── __init__.py
 │   ├── system.py              # Dynamic system prompt with remediation context
@@ -655,7 +693,7 @@ flowchart TB
 
     EXEC_TOOLS --> EDIT_CHECK{Edit tool?\nApproval required?}
     EDIT_CHECK -->|Yes| DIFF[Generate DiffBlock\nStream to frontend]
-    DIFF --> WAIT[Wait for user decision\n5 min timeout]
+    DIFF --> WAIT[Wait for user decision\n5 min with a tab open\nup to 30 min with none]
     WAIT --> DECISION{Accept?}
     DECISION -->|Yes| NEXT_TOOL[Continue]
     DECISION -->|No| REJECT[Inject rejection reason\ninto conversation]
@@ -680,13 +718,13 @@ The `CodeFixOrchestrator.run()` method executes these phases:
 |-------|--------|---------|
 | 1. Settings | `load_cypherfix_settings()` | Fetch project config from webapp API |
 | 2. Remediation | `GET /api/remediations/:id` | Load vulnerability details (title, CVEs, solution, evidence) |
-| 3. Status Update | `PUT /api/remediations/:id` | Set `status: "in_progress"`, clear previous `agentNotes` |
+| 3. Claim | `POST /api/remediations/:id/codefix-claim` | One session per item: sets `status: "in_progress"` and `agentSessionId`, clears `agentNotes`, only while no live session holds the item. A 409 (another session) or no answer stops the run before the clone; a claim whose answer was lost is given back. A heartbeat (`PATCH`, every 30 s, kept going during the clone) refreshes `agentHeartbeatAt`; a claim 2 minutes stale is free to take, and a heartbeat answered 409 or 404 (the item deleted) ends the run as `claim_lost`, with no push even if it lands during the last model call. The heartbeat and the release take the internal key only: a browser may claim (`codefix:run`), never keep alive or end another person's run |
 | 4. Clone | `GitHubRepoManager.clone()` | Shallow clone (`--depth 50`), create fix branch `cypherfix/{remediation_id}` |
-| 5. Explore | `github_list_dir()` | Get repo structure for system prompt |
+| 5. Explore | `github_list_dir()`, `sandbox_client.read_runtimes()` | Get repo structure for system prompt; read the build sandbox's `/etc/codefix/runtimes` (the tools its image has) |
 | 6. Init LLM | `_init_llm()` | Create LangChain client based on model provider |
-| 7. System Prompt | `build_codefix_system_prompt()` | Inject vulnerability details + repo structure + tool rules |
-| 8. ReAct Loop | While loop (max 100 iterations) | LLM reasons → tools execute → results feed back |
-| 9. Finalize | Commit → Push → PR (or no_fix) | Update remediation status in database |
+| 7. System Prompt | `build_codefix_system_prompt()` | Inject vulnerability details + repo structure + the sandbox's tools as it reported them (or that builds are unavailable) + tool rules |
+| 8. ReAct Loop | While loop (max 100 iterations) | LLM reasons → tools execute → results feed back. Each tool result is cut at `tool_output_max_chars`, and the conversation is compacted before a model call that would pass 80% of the model's window (see [Context compaction](#context-compaction)) |
+| 9. Finalize | Commit → Push → PR (or no_fix), only when the loop ended `finished` (the model stopped calling tools) | Any other end (`llm_error`, `max_iterations`, `claim_lost`, `stopped`, `idle`, `internal_error`) commits and pushes nothing: the item goes back to `pending` with the reason and the number of files left out in `agentNotes`, every block kept in `fileChanges`. Every ending of a run that reached the loop writes `fileChanges` as its [review history](#review-history). A stop after the push says what reached GitHub instead: the PR it opened (the item records it as `pr_created`) or the branch it pushed. Every ending is a release (`DELETE` on the claim route) the webapp applies only for the session holding the item, so a stale session never resets a newer one's |
 
 ### CodeFix Tool System
 
@@ -750,7 +788,7 @@ flowchart LR
 
 Key properties:
 
-- **Per-job, ephemeral.** A `redamon-codefix-<job>` container is spawned at the start of a run and destroyed on completion / disconnect / TTL (a reaper cleans orphans).
+- **Per-job, ephemeral.** A `redamon-codefix-<job>` container is spawned at the start of a run and destroyed when the run ends or is stopped, or at its TTL (a reaper cleans orphans). Closing the tab does not end the run, so it does not destroy the sandbox either.
 - **No secrets.** The sandbox environment is empty — a full RCE during a build finds nothing to steal.
 - **No internal reach.** It sits on an isolated `codefix-net` bridge with NAT egress (so `npm`/`pip` installs work) but **no RedAmon peer** — it cannot reach webapp/Neo4j/Postgres/agent.
 - **Hardened runtime.** `cap_drop=ALL`, `security_opt=no-new-privileges`, read-only rootfs (writable tmpfs + worktree only), non-root user, CPU/memory/PID limits.
@@ -780,7 +818,7 @@ sequenceDiagram
 
     alt require_approval = true
         EditTool->>Orchestrator: Set pending_approval = true
-        Orchestrator->>Orchestrator: await approval_future (5 min timeout)
+        Orchestrator->>Orchestrator: await approval_future (rejected after 5 min with a tab open, paused up to 30 min with none)
         Frontend->>User: Show diff with Accept/Reject buttons
         User->>Frontend: Decision
         Frontend->>Orchestrator: WS: block_decision {block_id, decision, reason?}
@@ -808,6 +846,90 @@ sequenceDiagram
 | `end_line` | int | 1-indexed line number where change ends |
 | `status` | string | `pending` → `accepted` or `rejected` |
 
+### A run outlives its tab
+
+The agent process owns a CodeFix run, not the socket that started it
+([runs.py](../../agentic/cypherfix_codefix/runs.py)). A registry keyed by the ticket's project
+and the fix item holds the run's task, its orchestrator (with the item's claim and its
+heartbeat) and every event it has sent. A socket follows a run:
+
+- **Closing the tab detaches it.** The run goes on, its heartbeat still keeping the claim, and
+  a run that ends `finished` opens its PR with nobody connected.
+- **Coming back re-attaches.** Opening an item whose fix is `in_progress` sends `attach`; the
+  run answers `attached` and replays what it sent, in order: the phases, each block with its
+  current status, the review that waits. A `start_fix` by the same person on an item whose run
+  is live attaches the same way instead of starting a second run. Past about 1 MB the oldest
+  reasoning and tool lines are dropped from the replay (`trimmed` counts them); phases, blocks,
+  decisions and the outcome are kept.
+- **A finished run is kept 10 minutes**, for an `attach` that races its end: the item still
+  reads `in_progress` in the tab that opens it, and that tab is replayed the outcome instead of
+  answered `not_running`. The page attaches only to an item it shows `in_progress`, and a
+  `start_fix` on an item whose run has finished starts a new run, so past that race the
+  outcome is read from the item itself (its status, notes and review history).
+- **Only the run's person follows it.** The ticket that opens the socket is minted for the
+  person with a fresh `codefix:run` check on the project; the run then requires the same
+  project, tenant, person (`sub`) and acting admin (`act`) as the ticket that started it.
+  Anyone else's `attach` gets `not_running`, their `start_fix` `claim_held`, and their
+  decisions and Stop reach nothing. A ticket for another project never reaches the item's run
+  at all: the registry key holds its project, and the run it starts is refused at the
+  remediation load (`remediation_not_found`), as any id outside its project is. The claim
+  stays the starting session's.
+- **One run per item.** A `start_fix` on an item whose last run is still tearing down (the
+  ending's resends, a clone it interrupted, its sandbox: up to a few minutes) waits for it in
+  a task, so the tab's other frames (a Stop, which drops the waiting start) are still read.
+  It then reads the registry again, since another start may have taken the item meanwhile,
+  and the registry refuses to replace a run not yet torn down.
+- **A review with no tab open pauses the run** instead of being rejected. With a tab open an
+  unanswered block is rejected after 5 minutes, as before; with none it waits, and each tab
+  that comes or goes restarts the clock that applies. After 30 minutes with nobody connected
+  the run ends `idle`: nothing pushed, the item back to `pending`, the blocks kept
+  (`idle_timeout` on the socket).
+- **What ends a run:** its own end, Stop (at once, from any tab that follows it; every
+  following tab hears `stopped` once the run has written its ending and torn down), the idle
+  deadline, a loss of access (`POST /ws/close` stops the runs the person started, matched like
+  an agent run, tab or no tab), or a restart of the agent, whose claims then expire through the
+  heartbeat. An ownership transfer waits for a run until it is torn down (`codefix_sockets` in
+  `/agent-sessions/project-work` counts open runs as well as sockets).
+- **The ending is written whatever stops the run.** A Stop that lands during the ending's
+  write does not cut it short: cleanup finishes it, and resends one that got no answer (three
+  more tries, all within the claim's two minutes; a resend that finds the item no longer held
+  changes nothing). Cleanup also waits for a clone a Stop interrupted before it removes the
+  worktree git is still writing: up to three minutes (git's 120 s timeout, then the
+  permission fix's 60 s). The Stop's own ending is written first, without that wait.
+
+### Review history
+
+Every ending of a run that reached the ReAct loop (a PR, no fix, a refused or failed
+push, an unfinished run, a stop, a stop after the PR) writes the run's blocks to
+`Remediation.fileChanges` through `serialize_file_changes`
+([file_changes.py](../../agentic/cypherfix_codefix/file_changes.py)): grouped by file,
+`[{filePath, language, blocks: [{id, oldCode, newCode, status, description, startLine, endLine}], omittedBlocks?}]`,
+each side of a block cut at 10,000 characters. The whole history keeps at most 200 blocks and
+about 1 MB: past either, it keeps the accepted blocks first, then the undecided, then the
+rejected, newest first, and each file counts the blocks it lost in `omittedBlocks`.
+`pending` means nobody decided: the run ended first, or the project does not require approval. A run refused before the loop (no
+repository, a failed clone) proposed nothing and leaves the last run's history in place. The
+fix item's detail shows it read-only as "Review history"; `fileChangesOf`
+([cypherfix-types.ts](../../webapp/src/lib/cypherfix-types.ts)) also reads, grouped by file,
+the flat snake_case list older runs stored.
+
+### Context compaction
+
+Before each model call the loop estimates what it sends (system prompt, tool schemas and
+messages, three characters a token) against a budget: 80% of the model's input window, less
+the reply it may write. The window comes from the model's LangChain profile
+(`max_input_tokens`), or `model_context_window` when set, else 128,000. Past the budget,
+[compaction.py](../../agentic/cypherfix_codefix/compaction.py) shortens, oldest first, until
+the conversation is under three quarters of the budget: old tool results become a one-line
+stub naming the tool, its target and the size dropped; then old reasoning text; then the
+results of the recent turns except the last. Never touched: the first message, every
+guidance message, any `github_edit` / `github_write` call and its result, and the last turn.
+A result is matched to its call within its own turn (a provider may reuse an id later), and one
+whose call is unknown or shares its id with an edit is kept. A stubbed result is marked as such,
+never recognised by its text, which a repository's output could imitate. Only the text of a
+result changes, so every `tool_use` keeps its `tool_result`. It is mechanical: no model call
+summarises anything.
+
 ### GitHub Integration
 
 The `GitHubRepoManager` handles all Git and GitHub operations:
@@ -825,7 +947,7 @@ flowchart LR
 
 | Operation | Details |
 |-----------|---------|
-| **Clone** | Shallow clone to the shared work dir `{CODEFIX_WORK_BASE}/{job}/repo` (the build sandbox mounts this; `.git` mounted read-only). Token supplied via `GIT_ASKPASS` — **never in the clone URL or `.git/config`**. Removes existing dir, 120s timeout |
+| **Clone** | Shallow clone to the shared work dir `{CODEFIX_WORK_BASE}/{job}/repo`, `{job}` being `<remediation>_<session>_<hash of the session id>` (one worktree and one build sandbox per CodeFix session; the branch stays per item) (the build sandbox mounts this; `.git` mounted read-only). Token supplied via `GIT_ASKPASS` — **never in the clone URL or `.git/config`**. Removes existing dir, 120s timeout |
 | **Branch** | `git checkout -b cypherfix/{remediation_id}` |
 | **Commit** | Author: `CypherFix <cypherfix@redamon.io>`. **Stages only the LLM's approved files (`state.files_modified`) — never `git add -A`**, so build artifacts or files a malicious build slipped into the worktree cannot reach the PR |
 | **Push** | Force-push (allows re-runs on same branch). **Branch allow-list**: refused if the target is the default branch / `main` / `master`, or does not match the configured fix-branch prefix (closes T7). Token sanitized from errors |
@@ -849,7 +971,7 @@ erDiagram
         bool pending_approval
         string pending_block_id
         int iteration "Current ReAct iteration"
-        string status "initializing|in_progress|completed|error"
+        string status "initializing|in_progress|completed|incomplete|error"
     }
 
     CodeFixSettings {
@@ -860,8 +982,8 @@ erDiagram
         bool require_approval "true"
         string model "LLM model identifier"
         int max_iterations "100"
-        int tool_output_max_chars "20000"
-        int model_context_window "200000"
+        int tool_output_max_chars "20000, the one cap on a tool result"
+        int model_context_window "unset: the model's own window"
     }
 
     DiffBlock {
@@ -891,10 +1013,11 @@ erDiagram
 | Type | Payload | Description |
 |------|---------|-------------|
 | `init` | `{user_id, project_id, session_id?}` | Initialize session |
-| `start_fix` | `{remediation_id}` | Launch CodeFix for a specific remediation |
-| `block_decision` | `{block_id, decision, reason?}` | Accept or reject a diff block |
+| `start_fix` | `{remediation_id}` | Launch CodeFix for a specific remediation. Refused (`fix_running`) while the run the socket follows is live or a start waits; attaches instead when the item's run is the same person's; waits (in a task) while the item's last run tears down; a new run starts from a fresh state |
+| `attach` | `{remediation_id}` | Follow the item's run, started by this person in another tab, and be replayed what it sent. `not_running` when there is none (or it is another person's) |
+| `block_decision` | `{block_id, decision, reason?}` | Accept or reject the block awaiting review; one naming another block is ignored |
 | `guidance` | `{message}` | Inject user guidance into next ReAct iteration |
-| `stop` | — | Cancel running fix |
+| `stop` | — | Cancel the run the socket follows, at once, or drop a start still waiting; closing the socket does not |
 | `ping` | — | Keepalive |
 
 **Outgoing messages:**
@@ -902,6 +1025,8 @@ erDiagram
 | Type | Payload | Description |
 |------|---------|-------------|
 | `connected` | `{session_id}` | Session initialized |
+| `attached` | `{remediation_id, running, trimmed}` | Now following a run; its events so far are replayed next (`trimmed`: old reasoning and tool lines dropped from the replay) |
+| `not_running` | `{remediation_id}` | No run of this person on the item to follow |
 | `codefix_phase` | `{phase, description}` | Phase update (cloning_repo, exploring_codebase, implementing_fix, awaiting_approval) |
 | `thinking` | `{thought}` | Full LLM reasoning (up to 20K chars) |
 | `thinking_chunk` | `{chunk}` | Streaming reasoning chunk |
@@ -913,7 +1038,7 @@ erDiagram
 | `pr_created` | `{pr_url, pr_number, branch, title, files_changed, additions, deletions}` | PR opened on GitHub |
 | `codefix_complete` | `{remediation_id, status, pr_url?}` | Workflow complete (pr_created, no_fix, or error) |
 | `error` | `{message, recoverable}` | Error occurred |
-| `stopped` | — | Fix cancelled |
+| `stopped` | — | Fix cancelled, sent to every socket following the run |
 | `pong` | — | Keepalive response |
 
 ---
@@ -956,7 +1081,7 @@ CypherFixTab
 │   ├── RemediationFilters             # Severity/status/type filters
 │   ├── SeverityBadge                  # Color-coded severity tag
 │   ├── StatusBadge                    # Status indicator (pending, in_progress, pr_created, ...)
-│   └── RemediationTypeIcon            # Icon for code_fix, dependency_update, etc.
+│   └── RemediationTypeIcon            # Icon per type, from lib/cypherfix-vocab.json
 ├── RemediationDetail                  # Single remediation detail view
 │   ├── EvidenceSection                # Evidence display
 │   ├── SolutionSection                # AI-suggested solution
@@ -994,6 +1119,9 @@ CypherFix settings are stored per-project in the PostgreSQL `Project` model and 
 | Branch Prefix | `cypherfixBranchPrefix` | `cypherfix/` | CodeFix (fix branch naming) |
 | Require Approval | `cypherfixRequireApproval` | `true` | CodeFix (user must approve each edit) |
 | LLM Model | `cypherfixLlmModel` | — | Both agents (fallback: `agentOpenaiModel`) |
+| Triage log on / level | `logTriageEnabled`, `logTriageLevel` | `true`, `normal` | Triage (read once per run; see [Logs](#logs)) |
+| CodeFix log on / level | `logCodefixEnabled`, `logCodefixLevel` | `true`, `normal` | CodeFix (read once per run) |
+| Triage / CodeFix log retention | `logTriageRetentionDays`, `logCodefixRetentionDays` | `30` | The orchestrator's hourly log sweep (0 keeps forever) |
 
 ### Environment Variables
 
@@ -1017,19 +1145,13 @@ CypherFix settings are stored per-project in the PostgreSQL `Project` model and 
 
 ## Container & Runtime Environment
 
-Both agents run inside the existing `agent` Docker container. The container ships with a full set of language runtimes so the CodeFix agent can build, test, and lint any target repository:
+Both agents run inside the existing `agent` Docker container, but CodeFix never builds there: `github_bash` runs in the build sandbox ([Build Sandbox Isolation](#build-sandbox-isolation-threats-t6--e10)), so what a fix can build is what the sandbox image has. That image writes its own list at build: [list_runtimes.sh](../../scanners/codefix_sandbox/list_runtimes.sh) prints one `<tool><TAB><version>` line for each tool whose version command ran, into `/etc/codefix/runtimes`, and the build fails without `node`, `python3` and `git`. Each run reads that file once its sandbox is up and the prompt lists those lines and nothing else; with no sandbox the prompt says builds are unavailable. To see the list:
 
-| Runtime | Version | Commands |
-|---------|---------|----------|
-| **Node.js** | 20 LTS | `node`, `npm`, `npx`, `yarn`, `pnpm` |
-| **Python** | 3.11 | `python3`, `pip` |
-| **Go** | 1.22 | `go build`, `go test`, `go mod` |
-| **Ruby** | 3.3 | `ruby`, `gem`, `bundler` |
-| **Java** | OpenJDK 21 | `java`, `javac`, `mvn` |
-| **PHP** | 8.4 | `php`, `composer` |
-| **.NET** | SDK 8.0 | `dotnet build`, `dotnet test` |
-| **Build tools** | — | `make`, `gcc`, `g++` |
-| **Utilities** | — | `git`, `ripgrep (rg)`, `jq`, `curl`, `wget`, `unzip`, `file`, `ssh` |
+```bash
+docker run --rm --entrypoint cat redamon-codefix-sandbox:latest /etc/codefix/runtimes
+```
+
+A toolchain added to the image appears in the prompt by itself when `list_runtimes.sh` probes it; `tests/codefix_sandbox_runtimes_live.sh` checks a built image lists exactly what it has.
 
 ### Docker Compose
 
@@ -1042,11 +1164,30 @@ agent:
 
 The `cypherfix-repos` named volume provides persistent storage for cloned repositories during CodeFix runs. Repos are cleaned up after each session.
 
+### Logs
+
+Each Triage run and each CodeFix session writes its own log under the project, in the logs root
+(`./logs`, mounted in the agent at `/redamon-logs`), so it survives an agent recreate:
+
+| Agent | File | Meta |
+|---|---|---|
+| Triage | `logs/projects/<pid>/triage/<ts>_<key>.log` (rotated `.log.1` …), `<key>` from a `logId` made when the run starts | `<stem>.meta.json`: `log_id`, then `triage_run_id` once the webapp authorizes the run (a run refused before that has none), `status` `running` then `completed` or `failed` |
+| CodeFix | `logs/projects/<pid>/codefix/<ts>_<key>.log`, `<key>` from the CodeFix session id | `<stem>.meta.json`: `codefix_session_id`, `remediation_id`, `status` |
+
+Each run reads its switch and level from its own `load_cypherfix_settings` (`log_enabled`,
+`log_level`) before it binds its log route, so a run whose group is off writes nothing, not even
+its first lines. Normal keeps INFO; Verbose adds DEBUG (for CodeFix, every tool's full input and
+output, sandbox output included: before this, the default kept them); Debug adds each Triage
+review's prompt and reply and each CodeFix model call's (`debug_logging()` in
+`logging_config.py`). Their events stay in `logs/system/agent/agent.events.jsonl`. The Logs tab lists
+both groups, joined to the TriageRun and the Remediation for display. See
+[README.LOGS.md](README.LOGS.md) and the agent's [Logs](README.AGENTIC_SYSTEM.md#logs) chapter.
+
 ### System Prompt
 
 The CodeFix system prompt is dynamically built per-remediation and includes:
 - Agent identity and ReAct behavior rules
-- Available runtimes and tools
+- The build sandbox's tools, as the sandbox reported them (or that builds are unavailable)
 - Vulnerability details (title, severity, CVEs, affected assets, evidence, solution)
 - Repository structure (from `github_list_dir`)
 - Tool usage rules (read before edit, uniqueness checks, indentation preservation)

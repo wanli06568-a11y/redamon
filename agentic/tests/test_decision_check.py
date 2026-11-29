@@ -518,9 +518,9 @@ class CodeFixPush(unittest.TestCase):
         async def update(rid, data):
             updates.append(data)
 
-        orch._update_remediation = update
+        orch._release = update
         with mock.patch.object(module, "authorize_decision", check):
-            asyncio.run(orch._finalize("rem-1"))
+            asyncio.run(orch._finalize("rem-1", "finished"))
         return orch, updates
 
     def test_the_push_asks_for_the_person_who_runs_codefix_not_the_tenant(self):
@@ -542,7 +542,8 @@ class CodeFixPush(unittest.TestCase):
                 orch.repo_manager.create_pr.assert_not_called()
                 (update,) = updates
                 self.assertEqual(update["status"], "pending")
-                self.assertEqual([b["block_id"] for b in update["fileChanges"]], ["b1"])
+                self.assertEqual([(f["filePath"], b["id"]) for f in update["fileChanges"] for b in f["blocks"]],
+                                 [("app.py", "b1")])
                 (err,) = orch.callback.errors
                 self.assertEqual((err["code"], err["recoverable"]), (code, False))
                 self.assertEqual(orch.state.status, "error")
@@ -563,9 +564,9 @@ class CodeFixPush(unittest.TestCase):
         async def update(*_a):
             return None
 
-        orch._update_remediation = update
+        orch._release = update
         with mock.patch.object(module, "authorize_decision", check):
-            asyncio.run(orch._finalize("rem-1"))
+            asyncio.run(orch._finalize("rem-1", "finished"))
         self.assertEqual(check.await_args.kwargs["user_id"], "owner-A")
         self.assertIsNone(check.await_args.kwargs["actor_id"])
 

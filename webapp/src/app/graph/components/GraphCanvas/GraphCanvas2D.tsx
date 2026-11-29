@@ -5,7 +5,7 @@ import dynamic from 'next/dynamic'
 import { forceCollide } from 'd3-force'
 import { GraphData, GraphNode, GraphLink } from '../../types'
 import { getNodeColor, getNodeSize, getGlowLevel } from '../../utils'
-import { getLinkColor, getLinkWidth2D, getParticleWidth, getParticleColor, getParticleCount, getParticleSpeed } from '../../utils/linkHelpers'
+import { getLinkColor2D, getLinkWidth2D, getParticleWidth, getParticleColor, getParticleCount, getParticleSpeed } from '../../utils/linkHelpers'
 import {
   LINK_SIZES,
   BASE_SIZES,
@@ -13,12 +13,13 @@ import {
   SELECTION_COLORS,
   CHAIN_SESSION_COLORS,
   GOAL_FINDING_COLORS,
+  AGENT_FINDING_COLORS,
   FORCE_CONFIG,
   ANIMATION_CONFIG,
   ZOOM_CONFIG,
 } from '../../config'
 import { getPerformanceTier, TIER_CONFIG, getAdaptiveForceConfig } from '../../config/graph'
-import { hasHighSeverityNodes, isGoalFinding } from '../../utils/nodeHelpers'
+import { hasHighSeverityNodes, isAgentFindingNode, isGoalFinding } from '../../utils/nodeHelpers'
 import { useAnimationFrame } from '../../hooks'
 import { useGraphRendering } from '../../hooks/useGraphRendering'
 
@@ -161,8 +162,8 @@ export function GraphCanvas2D({
       nodeLabel={(node) => `${(node as GraphNode).name} (${(node as GraphNode).type})`}
       nodeRelSize={BASE_SIZES.node2D}
       linkLabel={(link) => (link as GraphLink).type}
-      linkColor={(link) => getLinkColor(link as GraphLink, selectedNodeId)}
-      linkDirectionalArrowColor={(link) => getLinkColor(link as GraphLink, selectedNodeId)}
+      linkColor={(link) => getLinkColor2D(link as GraphLink, selectedNodeId, isDark)}
+      linkDirectionalArrowColor={(link) => getLinkColor2D(link as GraphLink, selectedNodeId, isDark)}
       linkWidth={(link) => getLinkWidth2D(link as GraphLink, selectedNodeId)}
       linkDirectionalParticles={tierConfig.enableParticles
         ? (link) => getParticleCount(link as GraphLink, selectedNodeId)
@@ -410,6 +411,14 @@ export function GraphCanvas2D({
           ctx.arc(graphNode.x, graphNode.y, nodeSize, 0, 2 * Math.PI)
           ctx.fillStyle = color
           ctx.fill()
+          // Inside the selection ring (nodeSize + 6), so a selected agent finding shows both.
+          if (isAgentFindingNode(graphNode)) {
+            ctx.beginPath()
+            ctx.arc(graphNode.x, graphNode.y, nodeSize + 2.5, 0, 2 * Math.PI)
+            ctx.strokeStyle = AGENT_FINDING_COLORS.agentFindingRing
+            ctx.lineWidth = 1.5
+            ctx.stroke()
+          }
         }
 
         // Draw label (skip when tier disables it)

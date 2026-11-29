@@ -31,7 +31,8 @@ import { TriageRunButton } from '@/components/triage/TriageRunButton'
 import { TriageRunBanner } from '@/components/triage/TriageRunBanner'
 import { MuteButton, MultiMuteButton, useMuteNode } from '../MuteNode'
 import { NodeIdCell, NodeIdTh } from '../RedZoneTables/nodeId'
-import { TriageDetailPanel, type DetailTarget } from './TriageDetailPanel'
+import { TriageDetailPanel, type DetailTarget, type DuplicateTarget, type OpenHint } from './TriageDetailPanel'
+import type { OpenChat } from './AgentEvidenceSection'
 import { DispositionChip } from './DispositionChip'
 import {
   DISPOSITIONS, DISPOSITION_LABELS, readDisposition, type Disposition, type DispositionResult,
@@ -43,6 +44,7 @@ import {
   type Factors, type TriageFinding, type TriageTier, type VerdictResult, type VerdictStatus,
 } from './triageLayers'
 import { triageBodyErrorText } from '@/lib/triage/errorText'
+import type { BoardDeepLink } from '../../deepLinks'
 import { toApiError } from '@/lib/apiError'
 import { useRefusal } from '@/hooks/useRefusal'
 import styles from './TriageTable.module.css'
@@ -84,11 +86,12 @@ interface Facets {
   decided_via?: Record<string, number>
   reviewed_via?: Record<string, number>
   review_current?: Record<string, number>
+  found_by?: Record<string, number>
   sections?: Record<string, number>
   tiers?: Record<string, number>
 }
 
-type FilterParam = 'decidedBy' | 'reviewedVia' | 'reviewCurrent'
+type FilterParam = 'decidedBy' | 'reviewedVia' | 'reviewCurrent' | 'foundBy'
 
 interface BoardFilter {
   param: FilterParam
@@ -99,6 +102,25 @@ const FACET_OF: Record<FilterParam, keyof Facets> = {
   decidedBy: 'decided_by',
   reviewedVia: 'reviewed_via',
   reviewCurrent: 'review_current',
+  foundBy: 'found_by',
+}
+
+/** The board row's agent columns; absent from an agent older than them. */
+type BoardRow = TriageFinding & { found_by?: string; agent_proven?: boolean | null }
+
+/**
+ * The RedAmon agent's own finding, not a scanner's. "Found by the agent" on the
+ * board, never just "agent": a recon lead waiting for the agent to confirm it
+ * is a different thing ("Lead for the agent"). `source` covers an agent older
+ * than the `found_by` column.
+ */
+export function foundByAgent(f: BoardRow): boolean {
+  return f.found_by === 'agent' || f.source === 'agent'
+}
+
+/** The agent demonstrated it (its own stored proof), so it counts as proven. */
+export function agentDemonstrated(f: BoardRow): boolean {
+  return foundByAgent(f) && f.agent_proven === true
 }
 
 /**
@@ -130,6 +152,13 @@ const FILTER_GROUPS: Array<{ label: string; options: Array<{ param: FilterParam;
       { param: 'reviewCurrent', value: 'stale', label: 'Review out of date' },
     ],
   },
+  {
+    label: 'Found by',
+    options: [
+      { param: 'foundBy', value: 'agent', label: 'The RedAmon agent' },
+      { param: 'foundBy', value: 'scanners', label: 'Scanners' },
+    ],
+  },
 ]
 
 /** The review chip's tint, by what it concluded. A decision overrides all of
@@ -143,6 +172,8 @@ const REVIEW_TONE_CLASS: Record<string, string> = {
 const VERDICT_TOASTS: Record<VerdictStatus, string> = {
   confirmed: 'Marked real. It counts as 100% real, and no run changes your decision.',
   likely_noise: 'Marked a false positive. It is not muted, so you can undo it.',
+  duplicate: 'Marked the same as a scanner finding, which keeps its own rank. This one leaves the ranking ' +
+    'and the counts until you reset it.',
   unreviewed: 'Decision reset. The rules and any review rank it again.',
 }
 
@@ -216,9 +247,20 @@ interface TriageTableProps {
   projectId: string | null
   /** Switch the page to Muted Nodes; offered on the toast after a mute. */
   onViewMuted?: () => void
+  /** Filters and a finding to open from another page's link (Insights); applied once the rows load. */
+  deepLink?: BoardDeepLink | null
+  onDeepLinkApplied?: () => void
+  /** Opens an agent finding's session chat from the detail panel (the viewer's own sessions only). */
+  openChat?: OpenChat
 }
 
-export function TriageTable({ projectId, onViewMuted }: TriageTableProps) {
+/** A row matches the deep link's search text on its name, location, host, ids or detector. */
+function matchesQuery(f: TriageFinding, q: string): boolean {
+  const hay = `${f.name} ${f.location ?? ''} ${f.host ?? ''} ${f.id} ${f.node_id ?? ''} ${f.triage_detector ?? ''}`
+  return hay.toLowerCase().includes(q.toLowerCase())
+}
+
+export function TriageTable({ projectId, onViewMuted, deepLink, onDeepLinkApplied, openChat }: TriageTableProps) {
   // A read share reads the board and changes nothing on it (step 4.11): each row action says why.
   const verdictRefusal = useRefusal('triage:verdict', projectId)?.text ?? null
   const muteRefusal = useRefusal('triage:mute', projectId)?.text ?? null
@@ -229,6 +271,8 @@ export function TriageTable({ projectId, onViewMuted }: TriageTableProps) {
   /** Server-side total of the filtered set, which can exceed what was returned. */
   const [total, setTotal] = useState(0)
   const [facets, setFacets] = useState<Facets | null>(null)
+  /** Agent findings no run has scored since they were last seen (the run hint). */
+  const [agentUntriaged, setAgentUntriaged] = useState(0)
   /** The run whose results the board shows, as the server names it from its
    *  run records (B9). Guessing it from the rows' newest `triaged_at` breaks
    *  on an imported project, which has scores but no runs. */
@@ -236,6 +280,8 @@ export function TriageTable({ projectId, onViewMuted }: TriageTableProps) {
   const [tierFilter, setTierFilter] = useState<TriageTier | 'all'>('all')
   const [boardFilter, setBoardFilter] = useState<BoardFilter | null>(null)
   const [dispositionFilter, setDispositionFilter] = useState<Disposition | 'all'>('all')
+  /** Search text a link carried; the board has no search box, so it shows as a removable chip. */
+  const [queryFilter, setQueryFilter] = useState<string | null>(null)
   const [rowErrors, setRowErrors] = useState<Record<string, { message: string; reload: boolean }>>({})
   const [selected, setSelected] = useState<DetailTarget | null>(null)
   const [showProgress, setShowProgress] = useState(false)
@@ -268,6 +314,7 @@ export function TriageTable({ projectId, onViewMuted }: TriageTableProps) {
       setFindings(findingsBody.findings ?? [])
       setTotal(findingsBody.total ?? (findingsBody.findings ?? []).length)
       setFacets(findingsBody.facets ?? null)
+      setAgentUntriaged(typeof findingsBody.agentUntriaged === 'number' ? findingsBody.agentUntriaged : 0)
       setLatestRunId(findingsBody.latestRunId ?? null)
       setRowErrors({})
     } catch (e) {
@@ -288,7 +335,21 @@ export function TriageTable({ projectId, onViewMuted }: TriageTableProps) {
     setSelected(null)
     setBoardFilter(null)
     setDispositionFilter('all')
+    setQueryFilter(null)
   }, [projectId])
+
+  // A link's filters apply as soon as it arrives; its finding opens once the rows that hold it have loaded.
+  useEffect(() => {
+    if (!deepLink) return
+    setDispositionFilter(deepLink.disposition ?? 'all')
+    setTierFilter(deepLink.tier ?? 'all')
+    setQueryFilter(deepLink.q)
+    if (!deepLink.finding) { onDeepLinkApplied?.(); return }
+    if (loading && findings.length === 0) return
+    const row = findings.find(f => f.id === deepLink.finding && (!deepLink.label || f.label === deepLink.label))
+    if (row) setSelected({ id: row.id, label: row.label, name: row.name })
+    onDeepLinkApplied?.()
+  }, [deepLink, findings, loading, onDeepLinkApplied])
 
   // Triage is a run of the CypherFix pipeline (score -> group -> review ->
   // fix items -> publish), driven over the same WebSocket the CypherFix page
@@ -397,7 +458,8 @@ export function TriageTable({ projectId, onViewMuted }: TriageTableProps) {
     const rows = findings.filter(f =>
       (tierFilter === 'all' ||
         ((f.section ?? SECTION_NOT_TRIAGED) === SECTION_RANKED && tierOf(f) === tierFilter)) &&
-      (dispositionFilter === 'all' || dispositions.get(rowKey(f))?.disposition === dispositionFilter))
+      (dispositionFilter === 'all' || dispositions.get(rowKey(f))?.disposition === dispositionFilter) &&
+      (!queryFilter || matchesQuery(f, queryFilter)))
 
     const bySection = new Map<number, TriageFinding[]>()
     for (const f of rows) {
@@ -410,7 +472,7 @@ export function TriageTable({ projectId, onViewMuted }: TriageTableProps) {
             SECTION_RESOLVED]
       .map(key => ({ key, rows: bySection.get(key) ?? [] }))
       .filter(section => section.rows.length > 0)
-  }, [findings, tierFilter, dispositionFilter, dispositions])
+  }, [findings, tierFilter, dispositionFilter, dispositions, queryFilter])
 
   const visible = useMemo(
     () => sections.flatMap(section => section.rows), [sections])
@@ -457,7 +519,8 @@ export function TriageTable({ projectId, onViewMuted }: TriageTableProps) {
    * row button.
    */
   const postVerdict = useCallback(
-    async (finding: TriageFinding, status: VerdictStatus, reason: string): Promise<VerdictResult> => {
+    async (finding: TriageFinding, status: VerdictStatus, reason: string,
+           duplicateOf?: DuplicateTarget): Promise<VerdictResult> => {
       if (!projectId) return { ok: false, message: 'Select a project first.' }
       if (status === 'unreviewed') {
         const ok = await dangerConfirm(
@@ -471,6 +534,9 @@ export function TriageTable({ projectId, onViewMuted }: TriageTableProps) {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             projectId, nodeId: finding.id, label: finding.label, status, reason,
+            ...(status === 'duplicate' && duplicateOf
+              ? { duplicateOf: duplicateOf.id, duplicateOfLabel: duplicateOf.label }
+              : {}),
           }),
         })
         const body = await res.json().catch(() => ({}))
@@ -533,14 +599,22 @@ export function TriageTable({ projectId, onViewMuted }: TriageTableProps) {
   const closeDetail = useCallback(() => setSelected(null), [])
 
   const panelVerdict = useCallback(
-    (status: VerdictStatus, reason: string) => {
+    (status: VerdictStatus, reason: string, duplicateOf?: DuplicateTarget) => {
       if (!selected) return Promise.resolve<VerdictResult>({ ok: false, message: 'Nothing selected.' })
       const finding = selectedRow ??
         ({ id: selected.id, label: selected.label, name: selected.name } as TriageFinding)
-      return postVerdict(finding, status, reason)
+      return postVerdict(finding, status, reason, duplicateOf)
     },
     [selected, selectedRow, postVerdict],
   )
+
+  // In place only for a row this board holds: the panel closes on a finding
+  // the board does not list (see the effect above), so it would flash and go.
+  const openFinding = useCallback((target: DetailTarget, hint?: OpenHint) => {
+    if (findings.some(f => f.id === target.id && f.label === target.label)) setSelected(target)
+    else if (hint?.muted) toast.info('That finding is muted, so it is off the board. Unmute it in Muted nodes to open it.')
+    else toast.info('That finding is not in this view of the board. Clear the filter to open it.')
+  }, [findings, toast])
 
   const dropSelected = useCallback(() => {
     if (!selected) return
@@ -603,7 +677,7 @@ export function TriageTable({ projectId, onViewMuted }: TriageTableProps) {
             aria-label="Decided by"
             value={filterValue}
             onChange={e => onFilterChange(e.target.value)}
-            title="Filter the whole board by who decided each finding"
+            title="Filter the whole board by who decided, reviewed or found each finding"
           >
             <option value="">
               Decided by: anyone{typeof facets?.total === 'number' ? ` (${facets.total})` : ''}
@@ -631,6 +705,15 @@ export function TriageTable({ projectId, onViewMuted }: TriageTableProps) {
               <option key={d} value={d}>{DISPOSITION_LABELS[d]} ({dispositionCounts[d] ?? 0})</option>
             ))}
           </select>
+          {queryFilter && (
+            <button
+              className={`${styles.chip} ${styles.chipActive}`}
+              onClick={() => setQueryFilter(null)}
+              title="Remove the search a link applied"
+            >
+              Search: {queryFilter} <X size={11} />
+            </button>
+          )}
           <button
             className={`${styles.chip} ${tierFilter === 'all' ? styles.chipActive : ''}`}
             onClick={() => setTierFilter('all')}
@@ -685,6 +768,17 @@ export function TriageTable({ projectId, onViewMuted }: TriageTableProps) {
           <div className={styles.truncationNotice} role="status">
             Showing the {findings.length} highest-ranked findings of {total}. Mute or resolve
             some, or narrow with Decided by, to see the rest.
+          </div>
+        )}
+
+        {/* A hint only: a run spends the owner's model credits and needs its own
+            permission, so the board never starts one by itself. */}
+        {agentUntriaged > 0 && triage.status !== 'running' && (
+          <div className={styles.agentNotice} role="status">
+            {agentUntriaged === 1
+              ? '1 agent finding arrived since the last triage run.'
+              : `${agentUntriaged} agent findings arrived since the last triage run.`}{' '}
+            Run triage to rank {agentUntriaged === 1 ? 'it' : 'them'}.
           </div>
         )}
 
@@ -755,6 +849,26 @@ export function TriageTable({ projectId, onViewMuted }: TriageTableProps) {
                             >
                               {f.name || f.id}
                             </button>
+                            {foundByAgent(f) && (
+                              <span
+                                className={styles.foundByChip}
+                                title={
+                                  'Found by the RedAmon agent in a chat session, not by a ' +
+                                  'scanner: its own claim. Until it is demonstrated or you ' +
+                                  'mark it Real, it is a candidate.'
+                                }
+                              >
+                                Found by the agent
+                              </span>
+                            )}
+                            {agentDemonstrated(f) && (
+                              <span
+                                className={styles.demonstratedChip}
+                                title="The agent demonstrated it (an exploit or access it achieved), so it counts as proven."
+                              >
+                                Demonstrated
+                              </span>
+                            )}
                             {stale && (
                               <span
                                 className={styles.staleTag}
@@ -935,6 +1049,8 @@ export function TriageTable({ projectId, onViewMuted }: TriageTableProps) {
           onVerdict={panelVerdict}
           onGone={dropSelected}
           onReload={() => void load()}
+          openChat={openChat}
+          onOpenFinding={openFinding}
         />
       )}
 

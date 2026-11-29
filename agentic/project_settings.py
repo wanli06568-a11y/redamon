@@ -45,6 +45,28 @@ GRAPH_COMPANION_TOOLS = frozenset({"graph_schema", "graph_summary"})
 # webapp/scripts/backfill-tradecraft-phases.mjs; a row a person changed is kept.
 TRADECRAFT_COMPANION_TOOLS = frozenset({"tradecraft_search", "tradecraft_ask"})
 
+# `wordlists` (the read-only wordlist catalog search) rides on the tools that read wordlists:
+# it is offered in a phase when ANY of them is, so a project that turns kali_shell off but
+# keeps execute_ffuf still gets it and its map. Not a TOOL_PHASE_MAP key, for the reasons
+# above, and not dangerous: it reads local files in the sandbox and sends nothing.
+WORDLIST_CONSUMER_TOOLS = frozenset({
+    "kali_shell", "execute_ffuf", "execute_hydra", "execute_arjun", "execute_wpscan",
+    "execute_amass", "execute_nmap", "execute_nuclei", "metasploit_console", "execute_httpx",
+    "execute_code", "execute_playwright", "proxy_brain",
+})
+WORDLIST_COMPANION_TOOLS = frozenset({"wordlists"})
+
+# White-box code tools (code_intel/__init__.py CODE_TOOL_NAMES): `code_analyst` is the Tool Matrix
+# row and the ten primitives follow it, for the same reasons as the graph companions. Spelled out
+# here so this module imports nothing heavy; tests/test_code_intel_gate.py keeps the two equal.
+_CODE_TOOL_NAMES = frozenset({
+    "code_analyst", "code_brief", "code_routes", "code_locate", "code_tree", "code_find", "code_grep",
+    "code_read", "code_symbols", "code_definition", "code_references", "code_coverage",
+})
+#: The primitives that ride on the `code_analyst` row (the Tool Matrix and the RoE vocabulary
+#: name only the row, so forbidding it forbids them: roe_gate.companion_tools_by_parent).
+CODE_COMPANION_TOOLS = _CODE_TOOL_NAMES - {"code_analyst"}
+
 # =============================================================================
 # DANGEROUS TOOLS — require manual confirmation before execution
 # =============================================================================
@@ -114,6 +136,11 @@ DEFAULT_AGENT_SETTINGS: dict[str, Any] = {
 
     # Agent Guardrail
     'AGENT_GUARDRAIL_ENABLED': True,
+
+    # A chain finding that names a weakness on a host recon knows also becomes
+    # a Vulnerability {source: "agent"} on the Priority Board. Off keeps chat
+    # findings as session history only; the ones already promoted stay.
+    'AGENT_VULN_PROMOTION': True,
 
     # Fireteam (multi-agent deployment). Gated by PERSISTENT_CHECKPOINTER=true.
     'PERSISTENT_CHECKPOINTER': True,             # master prerequisite for FIRETEAM_ENABLED
@@ -279,11 +306,18 @@ DEFAULT_AGENT_SETTINGS: dict[str, Any] = {
     # Logging
     'LOG_MAX_MB': 10,
     'LOG_BACKUP_COUNT': 5,
+    # The chat's log switch and level (normal | verbose | debug), per project and
+    # read every turn into the run's LogPolicy. `debug` also overrides
+    # LOG_LLM_VERBOSE and LOG_TOOL_OUTPUT_MAX_CHARS in that run's settings only.
+    'LOG_AGENT_ENABLED': True,
+    'LOG_AGENT_LEVEL': 'normal',
     # Process-global, read once at startup by logging_config.setup_logging: when
-    # True, each session's records go to logs/agent.<session_id>.log (with
-    # agent.log kept as the fallback for unscoped records).
+    # True, each run's records go to its own file under the logs root
+    # (projects/<pid>/agent/<key>/session.log, or its triage/codefix entry), and
+    # records of no run to system/agent/agent.log; when False, every record goes
+    # to that one system file.
     'LOG_PER_SESSION': True,
-    # Emit the machine-readable per-session event stream (agent.<sid>.events.jsonl).
+    # Emit the machine-readable per-session event stream (events.jsonl in the session's log folder).
     'LOG_EVENT_STREAM': True,
     # When True, dump the full system prompt EVERY iteration and the raw LLM
     # response. Off by default: the full prompt is logged once (iteration 1) and
@@ -329,6 +363,9 @@ DEFAULT_AGENT_SETTINGS: dict[str, Any] = {
         'shodan': ['informational', 'exploitation', 'post_exploitation'],
         'google_dork': ['informational'],
         'tradecraft_lookup': ['informational', 'exploitation', 'post_exploitation'],
+        # White-box: the row every code_* tool follows (CODE_COMPANION_TOOLS). Offered only in a
+        # session a person switched to white-box with a bound snapshot; read-only, no target traffic.
+        'code_analyst': ['informational', 'exploitation', 'post_exploitation'],
     },
 
     # User-managed MCP servers (UI-driven, see /settings/mcp). Stored as raw
@@ -524,6 +561,8 @@ AGENT_SETTING_COLUMNS: dict[str, str] = {
     'CREATE_GRAPH_IMAGE_ON_INIT': 'agentCreateGraphImageOnInit',
     'LOG_MAX_MB': 'agentLogMaxMb',
     'LOG_BACKUP_COUNT': 'agentLogBackupCount',
+    'LOG_AGENT_ENABLED': 'logAgentEnabled',
+    'LOG_AGENT_LEVEL': 'logAgentLevel',
     'TOOL_PHASE_MAP': 'agentToolPhaseMap',
     'BRUTE_FORCE_MAX_WORDLIST_ATTEMPTS': 'agentBruteForceMaxWordlistAttempts',
     'BRUTEFORCE_SPEED': 'agentBruteforceSpeed',
@@ -542,6 +581,7 @@ AGENT_SETTING_COLUMNS: dict[str, str] = {
     'CAPTURE_PROXY_ENABLED': 'captureProxyEnabled',
     'STEALTH_MODE': 'stealthMode',
     'AGENT_GUARDRAIL_ENABLED': 'agentGuardrailEnabled',
+    'AGENT_VULN_PROMOTION': 'agentVulnPromotion',
     # Fireteam (multi-agent)
     'FIRETEAM_ENABLED': 'fireteamEnabled',
     'FIRETEAM_MAX_CONCURRENT': 'fireteamMaxConcurrent',
@@ -1023,6 +1063,15 @@ def seen_project_ip_mode(project_id: str) -> Optional[bool]:
     return _SEEN_IP_MODE.get(project_id)
 
 
+# What a `debug` chat run logs beyond `verbose`: the full prompt every iteration and
+# the raw reply (think_node), and a tool's whole output on the single-tool path
+# (execute_tool_node slices [:cap], so 0 would log nothing, not everything).
+_DEBUG_LOG_OVERRIDES: dict[str, Any] = {
+    'LOG_LLM_VERBOSE': True,
+    'LOG_TOOL_OUTPUT_MAX_CHARS': 1_000_000,
+}
+
+
 def load_project_settings(project_id: str) -> dict[str, Any]:
     """
     Fetch settings for a specific project from webapp API.
@@ -1061,8 +1110,27 @@ def load_project_settings(project_id: str) -> dict[str, Any]:
     # Memory governor (Part 3): scale concurrency to RAM available this turn.
     settings = apply_memory_governor(settings)
 
+    # The run's log policy (switch, level, file size), task-bound like the settings:
+    # the log handlers never read get_setting, whose fallback outside this task is the
+    # last project loaded. `settings` is this load's own dict, so a debug run's
+    # overrides never reach another run or DEFAULT_AGENT_SETTINGS.
+    from agent_context import current_log_policy, log_policy_from_settings
+    log_policy = log_policy_from_settings(settings)
+    if log_policy.enabled and log_policy.level == "debug":
+        settings.update(_DEBUG_LOG_OVERRIDES)
+
     # PRIMARY: bind to this asyncio task so concurrent sessions stay isolated.
     _settings_ctx.set(settings)
+    current_log_policy.set(log_policy)
+    # The session's records logged where no run's policy is (another task's node, a late
+    # record) follow this project's last loaded policy, and those held until a first one
+    # was known are written or dropped now. A failed load leaves a known policy as it is.
+    try:
+        from logging_config import note_run_policy
+        note_run_policy(project_id, "agent", log_policy,
+                        remember=settings.get(SETTINGS_SOURCE_KEY) == "api")
+    except Exception:
+        pass
     # FALLBACK: last-loaded snapshot for out-of-task readers + test compatibility.
     _settings = settings
     _current_project_id = project_id
@@ -1385,6 +1453,14 @@ def is_tool_allowed_in_phase(tool_name: str, phase: str) -> bool:
     if tool_name in TRADECRAFT_COMPANION_TOOLS:
         if tool_name == "tradecraft_ask" and not get_setting('TRADECRAFT_ASK', False): return False
         return bool(get_setting('TRADECRAFT_V2', False)) and is_tool_allowed_in_phase("tradecraft_lookup", phase)
+    if tool_name in WORDLIST_COMPANION_TOOLS:
+        return any(is_tool_allowed_in_phase(t, phase) for t in WORDLIST_CONSUMER_TOOLS)
+
+    # White-box code tools follow the `code_analyst` row, and exist only in a session whose
+    # snapshot is bound (code_intel.session). A black-box session never sees them, so its
+    # prompt and tool list stay byte-identical.
+    if tool_name in _CODE_TOOL_NAMES:
+        return code_tools_allowed(phase)
 
     tool_phase_map = get_setting('TOOL_PHASE_MAP', {})
     if tool_name in tool_phase_map:
@@ -1435,6 +1511,11 @@ def get_allowed_tools_for_phase(phase: str) -> list:
     else:
         allowed.difference_update(TRADECRAFT_COMPANION_TOOLS)
     if not get_setting('TRADECRAFT_ASK', False): allowed.discard("tradecraft_ask")
+    # Same BUG #20 shape: the wordlist companion must be offered wherever it is permitted.
+    if any(is_tool_allowed_in_phase(t, phase) for t in WORDLIST_CONSUMER_TOOLS):
+        allowed.update(WORDLIST_COMPANION_TOOLS)
+    else:
+        allowed.difference_update(WORDLIST_COMPANION_TOOLS)
 
     # Always include foundational workspace + job tools (mirror of the
     # fs_/job_ bypass in is_tool_allowed_in_phase). Import lazily to keep
@@ -1458,7 +1539,25 @@ def get_allowed_tools_for_phase(phase: str) -> list:
     except Exception:
         pass
 
+    # The code tools: all of them where the white-box gate allows the phase, none elsewhere,
+    # including the `code_analyst` key the stored map itself carries.
+    allowed.difference_update(_CODE_TOOL_NAMES)
+    if code_tools_allowed(phase):
+        allowed.update(_CODE_TOOL_NAMES)
+
     return list(allowed)
+
+
+def code_tools_allowed(phase: str) -> bool:
+    """White-box AND a bound snapshot AND the project's `code_analyst` row allows `phase`."""
+    try:
+        from code_intel import session as _code_session
+    except Exception:
+        return False
+    if _code_session.bound() is None:
+        return False
+    row = (get_setting('TOOL_PHASE_MAP', {}) or {}).get('code_analyst')
+    return isinstance(row, list) and phase in row
 
 
 def get_hydra_flags_from_settings() -> str:

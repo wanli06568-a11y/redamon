@@ -73,7 +73,30 @@ KEY_FIELDS = {
     "type": ("type", "name", "id", "category"),
     "oid": ("id", "oid"),
     "detector": ("detector_name", "secret_type", "name"),
+    # Matched by `_agent_match`, never as a substring: `type: sqli` would also
+    # grade every scanner finding whose category is sqli.
+    "agent": ("category", "triage_detector"),
 }
+
+#: The agent's own findings: Vulnerability {source: "agent"}.
+AGENT_SOURCE = "agent"
+#: score_model.detector_key's prefix for them, `agent:<weakness>`. A board
+#: row carries no category, but a ranked one carries its detector.
+AGENT_DETECTOR_PREFIX = "agent:"
+
+
+def _agent_weakness(finding: dict) -> str:
+    category = str(finding.get("category") or "").strip().lower()
+    if category:
+        return category
+    detector = str(finding.get("triage_detector") or "").strip().lower()
+    return detector[len(AGENT_DETECTOR_PREFIX):] if detector.startswith(AGENT_DETECTOR_PREFIX) else ""
+
+
+def _agent_match(finding: dict, weakness) -> bool:
+    """An `agent:` entry grades only the agent's findings of that weakness."""
+    return (str(finding.get("source") or "").strip().lower() == AGENT_SOURCE
+            and _agent_weakness(finding) == str(weakness).strip().lower())
 
 
 def _haystack(finding: dict, fields: tuple[str, ...]) -> str:
@@ -95,9 +118,13 @@ def grade_of(finding: dict, truth_entries: list[dict]) -> int | None:
     report says how many findings that was.
     """
     for entry in truth_entries:
+        if entry.get("agent"):
+            if _agent_match(finding, entry["agent"]):
+                return int(entry["grade"])
+            continue
         for key, fields in KEY_FIELDS.items():
             needle = entry.get(key)
-            if not needle:
+            if not needle or key == "agent":
                 continue
             hay = _haystack(finding, fields)
             needle = str(needle).lower()
@@ -160,8 +187,17 @@ def _round(value):
     return None if value is None else round(value, 4)
 
 
+def is_person_duplicate(finding: dict) -> bool:
+    """A finding a person marked the same as another ("Same as"). The other
+    one is the board's row for that flaw and carries its grade; grading the
+    duplicate too would count one flaw twice, at the bottom of the board."""
+    return (str(finding.get("triage_status") or "").lower() == "duplicate"
+            and str(finding.get("triage_source") or "").lower() == "human")
+
+
 def evaluate(findings: list[dict], truth_entries: list[dict]) -> dict[str, Any]:
     """The full report for one project's findings, already in board order."""
+    findings = [f for f in findings if not is_person_duplicate(f)]
     graded: list[int] = []
     known: list[tuple[int, dict, int]] = []   # (board rank, finding, grade)
     for rank, finding in enumerate(findings, start=1):

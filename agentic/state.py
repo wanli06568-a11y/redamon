@@ -402,6 +402,23 @@ class ChainFindingExtract(BaseModel):
     # finding as proven.
     related_finding_ids: List[str] = Field(default_factory=list)
     confidence: int = 80
+    # What was tested, so the chain writer can key the agent's own Vulnerability
+    # on it: one node per weakness, host, port, route, method and parameter
+    # (graph_db/agent_vulnerability.py). parsing._normalize_chain_findings
+    # cleans each: a closed weakness term or "", a URL with no query values, a
+    # parameter name never its value.
+    weakness: str = ""
+    url: str = ""
+    http_method: str = ""
+    parameter: str = ""
+    port: Optional[int] = None
+    cwe_ids: List[str] = Field(default_factory=list)
+    # White-box only: where in the bound snapshot the finding lives, as
+    # `path:line[-end] (role symbol)` strings the think node verified, and
+    # whether it rests on a live step, on code alone, or on both
+    # (code_intel/locations.py). Both stay empty in black-box.
+    code_locations: List[str] = Field(default_factory=list)
+    evidence_basis: str = ""
     # Member think node stamps this with the producing ReAct iteration so the
     # parent's format_chain_context renders "(step N)" after fireteam roll-up.
     # Without this field declared, Pydantic drops the key when the deploy node
@@ -1129,6 +1146,12 @@ class AgentState(TypedDict):
     _diagnostic_progress_streak: int
     _previous_priority_order: Optional[List[str]]
     tested_axes: dict  # axis_key (str) -> list of {iteration, verdict, tool} dicts
+    # White-box (code_intel/): the ledger's seeded (route, class) pairs, the snapshot they were
+    # seeded for, and the iteration a black-box session was upgraded at (None: white-box from
+    # the start). The ledger itself is recomputed every turn from the trace (code_intel/ledger.py).
+    wb_seeds: List[dict]
+    wb_seeded_for: Optional[str]
+    wb_upgraded_at: Optional[int]
     _last_productivity_score: Optional[dict]  # diagnostic: last computed score + components
     # Why the harness downgraded the model's last productivity verdict; the next
     # think turn shows it in the prompt. None when the last claim held.
@@ -1794,6 +1817,13 @@ def format_chain_context(
                 meta_parts.append(f"IPs: {', '.join(ips[:5])}")
             if meta_parts:
                 lines.append(f"    {' | '.join(meta_parts)}")
+            # White-box only: absent from every black-box finding. File names
+            # come from the target's code, so they are fenced like it.
+            code_locations = f.get("code_locations") or []
+            if code_locations:
+                lines.append("    Code:\n" + wrap_untrusted(", ".join(str(c) for c in code_locations[:6]), "SOURCE_CODE"))
+            if f.get("evidence_basis") == "code":
+                lines.append("    Basis: code only, not tested live")
         lines.append("")
 
     # ── Failed Attempts ─────────────────────────────────

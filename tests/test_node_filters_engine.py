@@ -70,7 +70,8 @@ class TestTheCatalog(unittest.TestCase):
             "vuln.nuclei", "vuln.security_check", "vuln.waf_bypass", "vuln.nmap_nse",
             "vuln.takeover", "vuln.vhost_sni", "vuln.cache_poisoning", "vuln.graphql",
             "vuln.ai_surface", "vuln.passive_cve", "vuln.osv", "vuln.serialized_scan",
-            "vuln.route_exposure", "vuln.urlscan", "js.finding", "secret", "malpackage",
+            "vuln.route_exposure", "vuln.urlscan", "vuln.agent", "js.finding", "secret",
+            "malpackage",
         })
 
     def test_the_muteable_labels_match_the_triage_mixin(self):
@@ -159,6 +160,17 @@ class TestTheCatalogCheckRejects(unittest.TestCase):
         self.assertEqual([e for e in errors if "brand_new_scanner" in e][:1],
                          ["source 'brand_new_scanner' is in no kind and not listed under "
                           "unfiltered_sources or asset_sources, with a reason"])
+
+    def test_the_agent_source_cannot_lose_its_kind(self):
+        """`agent` is a non-recon source, so a catalog without vuln.agent would
+        leave the agent's findings with no Mute Rules kind at all."""
+        self.assertIn("agent", build.known_sources())
+        without = self._check(lambda d: d["kinds"].pop("vuln.agent"),
+                              known_sources=build.known_sources())
+        self.assertIn("source 'agent' is in no kind and not listed under "
+                      "unfiltered_sources or asset_sources, with a reason", without)
+        with_kind = self._check(lambda d: None, known_sources=build.known_sources())
+        self.assertEqual([e for e in with_kind if "'agent'" in e], [])
 
     def test_an_overlap_naming_a_missing_setting_or_tab(self):
         errors = self._check(lambda d: None, registry_keys={"nucleiSeverity"}, tab_ids={"vuln"})
@@ -462,6 +474,22 @@ class TestModes(unittest.TestCase):
         _fs, cfg = filterset("vuln.osv", rule(match_all=True), mode="allowlist")
         self.assertFalse(cfg.kinds["vuln.osv"].active)
 
+    def test_the_agent_kind_decides_from_node_properties(self):
+        """The catalog's own example, end to end from a node's properties: an
+        undemonstrated low agent finding mutes, a demonstrated or a higher one
+        does not."""
+        example = CAT.kind("vuln.agent")["examples"][0]
+        fs, cfg = filterset("vuln.agent", rule(conds=example["all"]))
+        self.assertTrue(cfg.kinds["vuln.agent"].active, cfg.kinds["vuln.agent"].errors)
+        self.assertEqual(fs.props_needed("vuln.agent"), {"agent_proven", "severity"})
+
+        def mutes(**props):
+            return fs.decide("vuln.agent", fs.values("vuln.agent", props))[0]
+
+        self.assertTrue(mutes(agent_proven=False, severity="LOW"))
+        self.assertFalse(mutes(agent_proven=True, severity="low"))
+        self.assertFalse(mutes(agent_proven=False, severity="high"))
+
     def test_the_projection_is_only_what_the_rules_read(self):
         fs, _ = filterset(self.N, rule(conds=[{"field": "port", "op": "eq", "value": 443},
                                              {"field": "cvss", "op": "gt", "value": 5}]))
@@ -591,6 +619,23 @@ class TestTheCypherBuilder(unittest.TestCase):
         self.assertIn("n.triage_proof IS NULL", q)
         self.assertIn("NOT EXISTS { MATCH (:ChainFinding)-[:CONFIRMS]->(n) }", q)
         self.assertIn("{`id`: row.key, user_id: $uid, project_id: $pid}", q)
+
+    def test_a_finding_the_agent_demonstrated_is_a_guard_in_all_three_places(self):
+        """Its proof is a flag on the node, so neither the CONFIRMS guard nor
+        the confirmed status covers it: projected (the preview can say why), re-
+        checked in the mute and the restamp, and kept by the stale-prune."""
+        from graph_db import agent_vulnerability as av
+        from graph_db.node_filters import guards
+        self.assertEqual(guards.AGENT_PROVEN, av.PROVEN_CYPHER)
+        agent = CAT.kind("vuln.agent")
+        q, _ = projection_query(agent, [])
+        self.assertIn(f"{av.PROVEN_CYPHER} AS g_agent", q)
+        for write in (mute_query(agent), restamp_query(agent), mute_query(self.NUCLEI)):
+            self.assertIn(f"AND NOT {av.PROVEN_CYPHER}", write)
+        self.assertIn(f"OR {av.PROVEN_CYPHER}", guards.GUARD_KEEP_CHECK)
+        self.assertIn("g_agent", guards.GUARD_KEYS)
+        self.assertEqual(guards.guard_reasons({"g_agent": True, "g_chain": False}), ["agent"])
+        self.assertTrue(guards.is_guarded({"g_agent": True}))
 
     def test_guard_check_before_lock_race(self):
         # Neo4j reads a WHERE under read committed, before the SET takes the

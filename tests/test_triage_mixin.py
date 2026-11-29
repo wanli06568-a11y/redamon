@@ -25,6 +25,8 @@ _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO not in sys.path:
     sys.path.insert(0, _REPO)
 
+from graph_db.agent_vulnerability import PROVEN_CYPHER  # noqa: E402
+from graph_db.mixins.recon import triage_mixin  # noqa: E402
 from graph_db.mixins.recon.triage_mixin import (  # noqa: E402
     MUTEABLE_LABELS,
     TRIAGE_PROPS,
@@ -356,7 +358,7 @@ class TestThePublishIsLayered(unittest.TestCase):
         lost at the next verdict's rescore. Every key set at once must fit."""
         import json
         fullest = {"proven": False, "kev": False, "passive_unconfirmed": True,
-                   "public_client_key": True,
+                   "public_client_key": True, "agent_claim": True,
                    "gates": {"reachable_now": False, "attributed": False,
                              "controlled": False, "impactful": False}}
         row = TriageMixin._clean_layer_row(_layer_row(tier_inputs=fullest))
@@ -833,6 +835,124 @@ class TestTheBoardFilters(unittest.TestCase):
         self.assertEqual(facets["tiers"], {"T1": 2, "T2": 0, "T3": 1, "T4": 0})
 
 
+class TestTheAgentsOwnFindingsOnTheBoard(unittest.TestCase):
+    """The "Found by" filter, the host before the first run, the row's agent
+    columns, the facet counts and the "new agent findings" hint. Read-only:
+    none of these writes a triage layer. tests/test_agent_vulnerability_board_live.py
+    runs the same queries against Neo4j."""
+
+    def test_found_by_is_a_parameter_applied_before_the_limit(self):
+        client = FakeClient(records=[])
+        client.list_triage_findings(UID, PID, found_by="agent")
+        query = client.last
+        self.assertLess(query.index(f"{triage_mixin._FOUND_BY} = $f_found_by"),
+                        query.index("LIMIT $limit"))
+        self.assertEqual(client.params[-1]["f_found_by"], "agent")
+
+    def test_the_count_filters_found_by_exactly_like_the_page(self):
+        client = FakeClient(records=[{"total": 4}])
+        self.assertEqual(client.count_triage_findings(UID, PID, found_by="scanners"), 4)
+        self.assertIn(f"{triage_mixin._FOUND_BY} = $f_found_by", client.last)
+        self.assertEqual(client.params[-1]["f_found_by"], "scanners")
+
+    def test_it_combines_with_the_other_filters(self):
+        client = FakeClient(records=[])
+        client.list_triage_findings(UID, PID, decided_by="person", found_by="agent")
+        self.assertIn(f"decided_by = $f_decided_by AND {triage_mixin._FOUND_BY} = $f_found_by",
+                      client.last)
+
+    def test_an_unknown_found_by_raises_rather_than_returning_the_whole_board(self):
+        for value in ("everyone", "Agent", "scanner"):
+            with self.assertRaises(ValueError):
+                FakeClient().list_triage_findings(UID, PID, found_by=value)
+            with self.assertRaises(ValueError):
+                FakeClient().count_triage_findings(UID, PID, found_by=value)
+
+    def test_found_by_reads_the_source_and_a_missing_source_is_a_scanner(self):
+        self.assertEqual(triage_mixin.VALID_FOUND_BY, ("agent", "scanners"))
+        self.assertEqual(triage_mixin._FOUND_BY,
+                         "CASE WHEN coalesce(n.source, '') = 'agent' THEN 'agent' ELSE 'scanners' END")
+
+    def test_rows_carry_found_by_and_the_agent_s_own_proof(self):
+        for query in (TriageMixin._board_row(), TriageMixin._board_row(", 1 AS x")):
+            flat = " ".join(query.split())
+            self.assertIn(f"{triage_mixin._FOUND_BY} AS found_by", flat)
+            self.assertIn(f"{PROVEN_CYPHER} AS agent_proven", flat)
+
+    def test_before_a_run_an_agent_row_shows_its_own_host(self):
+        flat = " ".join(TriageMixin._board_row().split())
+        host = ("coalesce(n.triage_host, CASE WHEN n.source = 'agent' THEN n.host END, "
+                "parent.name, parent.address, parent.url, '') AS host")
+        # The model's host still wins once a run wrote one, and every other
+        # source keeps its parent fallback: the arm is null off an agent row.
+        self.assertIn(host, flat)
+
+    def test_an_agent_source_is_never_a_lead_source(self):
+        # An agent finding never sets needs_agent_confirmation; the source list
+        # is what keeps it out of `agent_lead` whatever the node carries.
+        self.assertNotIn("agent", triage_mixin.AGENT_CANDIDATE_SOURCES)
+        self.assertIn("n.source IN ['serialized_scan', 'route_exposure']", triage_mixin._AGENT_LEAD)
+
+    def test_facets_count_found_by_and_the_agent_findings_no_run_has_scored(self):
+        rows = [
+            {"decided_by": "rules", "reviewed_via": "none", "review_state": "none",
+             "decided_via": "", "section": 1, "tier": "", "found_by": "agent",
+             "agent_untriaged": True, "c": 3},
+            {"decided_by": "rules", "reviewed_via": "none", "review_state": "none",
+             "decided_via": "", "section": 0, "tier": "T1", "found_by": "agent",
+             "agent_untriaged": False, "c": 2},
+            {"decided_by": "rules", "reviewed_via": "none", "review_state": "none",
+             "decided_via": "", "section": 0, "tier": "T3", "found_by": "scanners",
+             "agent_untriaged": False, "c": 7},
+        ]
+        client = FakeClient(records=rows)
+        facets = client.triage_facets(UID, PID)
+        self.assertEqual(facets["found_by"], {"agent": 5, "scanners": 7})
+        self.assertEqual(facets["agent_untriaged"], 3)
+        self.assertEqual(facets["total"], 12)
+        flat = " ".join(client.last.split())
+        self.assertIn(f"{triage_mixin._FOUND_BY} AS found_by", flat)
+        self.assertIn(f"{triage_mixin._AGENT_UNTRIAGED} AS agent_untriaged", flat)
+        self.assertIn("NOT n:Muted", flat)
+
+    def test_a_reply_without_the_new_columns_still_counts(self):
+        # An older row shape counts nothing for the new keys instead of failing.
+        rows = [{"decided_by": "rules", "reviewed_via": "none", "review_state": "none",
+                 "decided_via": "", "section": 1, "tier": "", "c": 2}]
+        facets = FakeClient(records=rows).triage_facets(UID, PID)
+        self.assertEqual(facets["found_by"], {"agent": 0, "scanners": 0})
+        self.assertEqual(facets["agent_untriaged"], 0)
+        self.assertEqual(facets["total"], 2)
+
+    def test_untriaged_means_never_scored_or_seen_again_after_its_last_run(self):
+        flat = triage_mixin._AGENT_UNTRIAGED
+        self.assertIn("coalesce(n.source, '') <> 'agent' THEN false", flat)
+        self.assertIn("coalesce(n.triage_run_id, '') = '' THEN true", flat)
+        # Two datetimes compare as datetimes; anything else (a restored ISO
+        # string beside either) as text.
+        self.assertIn("n.last_seen_at IS :: ZONED DATETIME NOT NULL AND n.triaged_at IS :: "
+                      "ZONED DATETIME NOT NULL THEN n.last_seen_at > n.triaged_at", flat)
+        self.assertIn("coalesce(toString(n.last_seen_at) > toString(n.triaged_at), false)", flat)
+        self.assertNotIn("SET ", flat)
+
+    def test_untriaged_never_parses_a_stamp(self):
+        # datetime() on one unparseable string ('2026-02-30T10:00:00Z') raises,
+        # which failed the whole facets read: the board lost every count.
+        # tests/test_agent_vulnerability_board_live.py seeds such a string.
+        self.assertNotIn("datetime(", triage_mixin._AGENT_UNTRIAGED)
+
+    def test_the_detail_lists_the_agent_s_own_proof_type(self):
+        row = {"label": "Vulnerability", "source": "agent", "id": "agent-1",
+               "triage_group_key": "", "triage_detector": "", "proof_types": ["exploit_success"]}
+        client = SeqClient([row], [{"proven": True}])
+        client.get_triage_detail(UID, PID, "agent-1")
+        flat = " ".join(client.queries[0].split())
+        self.assertIn(f"+ CASE WHEN {PROVEN_CYPHER} THEN [coalesce(n.agent_proof_type, "
+                      "'agent_proven')] ELSE [] END AS proof_types", flat)
+        # The CONFIRMS list keeps its own confidence bar in front of it.
+        self.assertIn("AND cf.finding_type IN", flat)
+
+
 class TestTheDetail(unittest.TestCase):
     def test_a_muted_finding_is_not_found(self):
         client = FakeClient(records=[])
@@ -851,6 +971,41 @@ class TestTheDetail(unittest.TestCase):
         self.assertEqual(detail["detector"], {"key": "nuclei:x", "real": 3, "fp": 1})
         self.assertIn("coalesce(n.triage_verdict_channel, 'app') = 'app'", client.queries[-1])
         self.assertIn("coalesce(n.triage_verdict_by, n.user_id) = $user_id", client.queries[-1])
+
+    def test_a_scanner_finding_has_no_agent_block(self):
+        row = {"label": "Vulnerability", "source": "nuclei", "id": "v1",
+               "triage_group_key": "", "triage_detector": ""}
+        client = SeqClient([row])
+        detail = client.get_triage_detail(UID, PID, "v1")
+        self.assertNotIn("agent", detail)
+        self.assertEqual(len(client.queries), 1)
+
+    def test_an_agent_finding_carries_its_proof_and_live_sessions(self):
+        row = {"label": "Vulnerability", "source": "agent", "id": "agent-1",
+               "triage_group_key": "", "triage_detector": ""}
+        block = {"proven": True, "proof_type": "exploit_success", "observations": 3,
+                 "anchor_state": "exact", "possible_duplicate_of": ["n-1"],
+                 "sessions": [{"chain_id": "chat-a", "chat_title": "test the ping",
+                               "finding_title": "command injection", "seen_at": "2026-11-01T10:00:00Z",
+                               "sightings": 2}], "session_count": 1}
+        client = SeqClient([row], [block])
+        detail = client.get_triage_detail(UID, PID, "agent-1")
+        self.assertEqual(detail["agent"], block)
+        query, params = client.queries[-1], client.params[-1]
+        self.assertEqual((params["finding_id"], params["user_id"], params["project_id"]),
+                         ("agent-1", UID, PID))
+        self.assertEqual(params["cap"], 20)
+        flat = " ".join(query.split())
+        # Tenant-scoped on every node the block reads.
+        self.assertIn("n.user_id = $user_id AND n.project_id = $project_id", flat)
+        self.assertIn("(cf:ChainFinding)-[:EVIDENCES]->(n) WHERE cf.user_id = $user_id "
+                      "AND cf.project_id = $project_id", flat)
+        self.assertIn("ac.user_id = $user_id AND ac.project_id = $project_id", flat)
+        self.assertIn("sessions[..$cap]", flat)
+        # Titles and times only: nothing stepContent.ts strips below Raw data.
+        for raw in ("commands_used", "password", "thought", "output_summary", "final_outcome"):
+            self.assertNotIn(raw, flat)
+        self.assertNotIn("SET ", flat)
 
 
 class TestTheLegacyCleanupOnUnmute(unittest.TestCase):
@@ -1282,7 +1437,9 @@ class TestTheDelegatedMute(unittest.TestCase):
         client = SeqClient([])
         self.mute(client)
         proven = client.queries[-1].split("AS proven")[0].rsplit("WITH", 1)[1]
-        for guard in ("'confirmed'", "n.triage_proof IS NOT NULL", "[:CONFIRMS]"):
+        for guard in ("'confirmed'", "n.triage_proof IS NOT NULL", "[:CONFIRMS]",
+                      # an agent finding the agent demonstrated: proof on the node
+                      "n.source = 'agent' AND coalesce(n.agent_proven, false) = true"):
             self.assertIn(guard, proven)
         # A person calling it noise is a reason TO mute, so g_human is not a guard.
         self.assertNotIn("triage_source", client.queries[-1])
@@ -1593,6 +1750,211 @@ class TestTheMcpMuteContract(unittest.TestCase):
             [r["key"] for r in rows], skip_rule_mutes=not request["include_rule_mutes"])
         self.assertEqual(result, expected)
         self._assert_returned_by_cypher(client.queries[-1], rows[0])
+
+
+class TestTheBoardRowNamesAgentLeads(unittest.TestCase):
+    """`agent_lead` is the webapp's agentCandidateConfirmedOrNA, negated, on the row.
+
+    Insights and the report leave unconfirmed agent leads out of every count;
+    the board lists them. The flag lets a reader of the board's rows reconcile
+    the two, so it must be the same three conditions, never a second rule.
+    The live half (tests/test_board_agent_lead_live.py) runs both in Neo4j.
+    """
+
+    _TS = os.path.join(_REPO, "webapp", "src", "lib", "graphMute.ts")
+
+    def _ts(self):
+        with open(self._TS, encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_every_board_row_carries_it(self):
+        for query in (TriageMixin._board_row(), TriageMixin._board_row(", 1 AS x")):
+            self.assertIn("AS agent_lead", query)
+
+    def test_the_sources_are_the_webapp_s(self):
+        import re
+        from graph_db.mixins.recon.triage_mixin import AGENT_CANDIDATE_SOURCES
+        m = re.search(r"AGENT_CANDIDATE_SOURCES\s*=\s*\[([^\]]*)\]", self._ts())
+        self.assertIsNotNone(m)
+        self.assertEqual(tuple(re.findall(r"'([a-z_]+)'", m.group(1))), AGENT_CANDIDATE_SOURCES)
+
+    def test_it_is_the_same_three_conditions(self):
+        import re
+        from graph_db.mixins.recon.triage_mixin import _AGENT_LEAD
+        body = re.search(r"export function agentCandidateConfirmedOrNA[\s\S]*?\n}", self._ts()).group(0)
+        for condition in ("coalesce(${variable}.needs_agent_confirmation, false) = true",
+                          "NOT EXISTS { (:ChainFinding)-[:CONFIRMS]->(${variable}) }",
+                          "${variable}.source IN [${sources}]"):
+            self.assertIn(condition, body)
+            self.assertIn(condition.replace("${variable}", "n").split("[${sources}]")[0], _AGENT_LEAD)
+        # A row the WHERE drops (the conditions null) is a lead, never a counted finding.
+        self.assertTrue(_AGENT_LEAD.startswith("coalesce(") and _AGENT_LEAD.endswith(", true)"))
+
+    def test_it_is_computed_never_stored(self):
+        self.assertNotIn("agent_lead", TRIAGE_PROPS)
+
+
+class TestSameAs(unittest.TestCase):
+    """A person's "Same as" on a RedAmon agent finding: the DECISION layer
+    names the recon finding it duplicates, read under the agent finding's lock,
+    and combine alone turns it into final values."""
+
+    TARGET = {"id": "n-1", "label": "Vulnerability", "agent": False, "muted": False, "self": False}
+    ROW = {"triage_priority_score": 0.0, "section": 3, "triage_tier": "T4", "triage_state": "duplicate"}
+
+    def _client(self, props=None, check=None, **lock):
+        check = check if check is not None else {"source": "agent", "targets": [self.TARGET]}
+        return SeqClient([_lock_record(props=props or {}, **lock)], [check], [], [], [self.ROW])
+
+    def same_as(self, client, **kw):
+        kw.setdefault("duplicate_of", "n-1")
+        return client.set_human_verdict(UID, PID, "agent-1", "duplicate", **kw)
+
+    def test_it_needs_a_target_and_the_app(self):
+        client = SeqClient()
+        self.assertEqual(client.set_human_verdict(UID, PID, "agent-1", "duplicate")["reason"],
+                         "duplicate_of_required")
+        self.assertEqual(self.same_as(client, channel="mcp")["reason"], "duplicate_in_app_only")
+        self.assertEqual(client.queries, [], "refused before any lock")
+
+    def test_the_target_is_read_under_the_lock_in_the_tenant(self):
+        client = self._client()
+        result = self.same_as(client)
+        self.assertTrue(result["updated"])
+        lock, check, write = client.queries[:3]
+        self.assertIn("SET n._triage_lock = true", lock)
+        flat = " ".join(check.split())
+        self.assertIn("t.user_id = $user_id AND t.project_id = $project_id", flat)
+        self.assertIn("(t.id = $target OR t.finding_id = $target)", flat)
+        self.assertNotRegex(check, r"\b(SET|MERGE|CREATE|DELETE|REMOVE)\b", "the check writes nothing")
+        self.assertEqual((client.params[1]["target"], client.params[1]["user_id"], client.params[1]["project_id"]),
+                         ("n-1", UID, PID))
+        self.assertIn("n.triage_status = $status", write)
+        self.assertIn("n.triage_duplicate_of = $duplicate_of", write)
+        self.assertEqual((client.params[2]["status"], client.params[2]["duplicate_of"],
+                          client.params[2]["duplicate_of_label"]), ("duplicate", "n-1", "Vulnerability"))
+
+    def test_every_refusal_writes_nothing(self):
+        cases = (
+            ({"source": "nuclei", "targets": [self.TARGET]}, "not_agent"),
+            ({"source": "agent", "targets": []}, "duplicate_target_not_found"),
+            ({"source": "agent", "targets": [{**self.TARGET, "self": True, "agent": True}]}, "duplicate_self"),
+            ({"source": "agent", "targets": [{**self.TARGET, "agent": True}]}, "duplicate_target_agent"),
+            ({"source": "agent", "targets": [{**self.TARGET, "muted": True}]}, "duplicate_target_muted"),
+        )
+        for check, reason in cases:
+            client = self._client(check=check)
+            with self.subTest(reason=reason):
+                result = self.same_as(client)
+                self.assertEqual((result["updated"], result["reason"]), (False, reason))
+                self.assertEqual(len(client.queries), 2, "the lock and the check only")
+
+    def test_an_id_two_labels_share_is_ambiguous(self):
+        check = {"source": "agent", "targets": [self.TARGET, {**self.TARGET, "label": "Secret"}]}
+        client = self._client(check=check)
+        result = self.same_as(client)
+        self.assertEqual((result["reason"], result["labels"]),
+                         ("duplicate_target_ambiguous", ["Secret", "Vulnerability"]))
+        self.assertEqual(len(client.queries), 2)
+
+    def test_the_target_label_narrows_the_match_to_a_finding_label(self):
+        client = self._client()
+        self.same_as(client, duplicate_of_label="Secret")
+        self.assertIn("MATCH (t:Secret)", client.queries[1])
+        client = self._client()
+        self.same_as(client, duplicate_of_label="Domain")
+        self.assertNotIn("Domain", client.queries[1])
+        for label in MUTEABLE_LABELS:
+            self.assertIn(label, client.queries[1])
+
+    def test_any_other_decision_removes_the_pointer(self):
+        client = SeqClient([_lock_record(props={"triage_status": "duplicate", "triage_source": "human"})],
+                           [], [], [self.ROW])
+        client.set_human_verdict(UID, PID, "agent-1", "confirmed", duplicate_of="n-1")
+        self.assertEqual(len(client.queries), 4, "no target check for another decision")
+        self.assertEqual((client.params[1]["duplicate_of"], client.params[1]["duplicate_of_label"]), (None, None))
+
+    def test_a_reset_removes_the_pointer_with_the_decision(self):
+        client = SeqClient([_lock_record(props={"triage_status": "duplicate", "triage_source": "human"})],
+                           [], [], [self.ROW])
+        client.set_human_verdict(UID, PID, "agent-1", "unreviewed")
+        write = client.queries[1]
+        removed = write[write.index("REMOVE"):]
+        self.assertIn("n.triage_duplicate_of", removed)
+        self.assertIn("n.triage_duplicate_of_label", removed)
+
+    def test_combine_reads_the_decision_and_the_finals_come_from_it(self):
+        props = {"triage_run_id": "r1", "triage_base_factors": '{"C": {"value": 0.5}}'}
+        seen = []
+
+        def combine(p, proven_now):
+            seen.append(dict(p))
+            return {"score": 0.0, "tier": "T4", "tier_rule": "marked by you as the same finding as another",
+                    "risk": 0.0, "factors": {}, "state": "duplicate", "decided_by": "person"}
+
+        client = SeqClient([_lock_record(props=props)], [{"source": "agent", "targets": [self.TARGET]}],
+                           [], [], [self.ROW])
+        result = self.same_as(client, combine=combine)
+        self.assertTrue(result["rescored"])
+        self.assertEqual((seen[0]["triage_status"], seen[0]["triage_duplicate_of"]), ("duplicate", "n-1"))
+        self.assertEqual(client.params[3]["final"]["state"], "duplicate", "kept: duplicate is a valid state")
+
+    def test_without_a_base_it_still_leaves_the_ranking(self):
+        client = self._client(props={})
+        self.same_as(client)
+        no_base = client.queries[3]
+        self.assertIn("WHEN $status = 'duplicate' THEN 'duplicate'", no_base)
+        self.assertIn("WHEN $status IN ['likely_noise', 'duplicate'] THEN 0.0", no_base)
+        self.assertIn("WHEN was_state IN ['false_positive', 'duplicate'] THEN 'open'", no_base)
+
+    def test_mcp_cannot_change_a_same_as_made_in_the_app(self):
+        client = self._client(props={"triage_status": "duplicate", "triage_source": "human"})
+        result = client.set_human_verdict(UID, PID, "agent-1", "unreviewed", channel="mcp")
+        self.assertEqual(result["reason"], "decided_in_app")
+
+    def test_it_never_writes_updated_at_or_triaged_at(self):
+        client = self._client()
+        self.same_as(client)
+        for query in client.queries[1:-1]:
+            self.assertNotIn("n.updated_at =", query)
+            self.assertNotIn("n.triaged_at", query)
+
+    def test_the_section_is_resolved(self):
+        self.assertEqual(TriageMixin._section_of({"triage_state": "duplicate"}), triage_mixin.SECTION_RESOLVED)
+        self.assertEqual(TriageMixin._section_of({"triage_status": "duplicate", "triage_run_id": "r"}),
+                         triage_mixin.SECTION_RESOLVED)
+
+    def test_the_board_row_names_the_target_only_while_the_decision_stands(self):
+        row = " ".join(TriageMixin._board_row().split())
+        self.assertIn("CASE WHEN (coalesce(n.triage_source, '') = 'human' AND coalesce(n.triage_status, '') "
+                      "= 'duplicate') THEN n.triage_duplicate_of END AS triage_duplicate_of", row)
+
+    def test_the_detail_carries_the_target_and_says_when_it_is_gone(self):
+        row = {"label": "Vulnerability", "source": "agent", "id": "agent-1", "triage_group_key": "",
+               "triage_detector": "", "triage_duplicate_of": "n-1", "triage_duplicate_of_label": "Vulnerability",
+               "duplicate_target": {"id": "n-1", "label": "Vulnerability", "name": "SQLi", "muted": False},
+               "agent_duplicates": []}
+        detail = SeqClient([row], [{}]).get_triage_detail(UID, PID, "agent-1")
+        self.assertEqual(detail["duplicate_of"],
+                         {"id": "n-1", "label": "Vulnerability", "name": "SQLi", "muted": False, "gone": False})
+        self.assertNotIn("duplicate_target", detail["row"])
+        self.assertNotIn("agent_duplicates", detail)
+        gone = SeqClient([{**row, "duplicate_target": None}], [{}]).get_triage_detail(UID, PID, "agent-1")
+        self.assertTrue(gone["duplicate_of"]["gone"])
+        self.assertEqual(gone["duplicate_of"]["id"], "n-1")
+
+    def test_a_recon_finding_lists_the_agent_findings_marked_the_same_as_it(self):
+        dup = {"id": "agent-1", "name": "SQLi", "proven": True, "observations": 2, "marked_at": "2026-11-27"}
+        row = {"label": "Vulnerability", "source": "nuclei", "id": "n-1", "triage_group_key": "",
+               "triage_detector": "", "duplicate_target": None, "agent_duplicates": [dup]}
+        client = SeqClient([row])
+        detail = client.get_triage_detail(UID, PID, "n-1")
+        self.assertEqual(detail["agent_duplicates"], [dup])
+        self.assertNotIn("duplicate_of", detail)
+        flat = " ".join(client.queries[0].split())
+        self.assertIn("MATCH (a:Vulnerability {user_id: $user_id, project_id: $project_id, source: 'agent'})", flat)
+        self.assertIn("AND NOT a:Muted", flat)
+        self.assertEqual(len(client.queries), 1, "read in the detail's own query")
 
 
 if __name__ == "__main__":

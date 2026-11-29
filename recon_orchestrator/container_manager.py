@@ -26,6 +26,7 @@ from docker.errors import NotFound, APIError
 import resource_governor as rg
 from admission_ledger import ReservationLedger, AdmissionError
 from ip_denylist import classify_host
+from log_archive import archiver as log_archiver
 from sandbox_contract import GUEST_SYSCTLS, RESERVATION_PREFIX, SUBNET_POOL
 
 # The TruffleHog source registry lives with the scanner and is mounted in
@@ -59,8 +60,32 @@ ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;]*m|\033\[[0-9;]*m')
 
 def _discard(container, *, force: bool = False) -> None:
     """Remove a scan container together with its anonymous volumes. The recon image declares
-    VOLUME /data and /var/run/docker.sock, so a plain remove left two volumes behind per run."""
+    VOLUME /data and /var/run/docker.sock, so a plain remove left two volumes behind per run.
+
+    The log archive saves the container's last lines and how it ended first: a removed
+    container's log is gone for good."""
+    archiver = log_archiver.current()
+    if archiver is not None:
+        archiver.finalize_sync(container)  # never raises; a no-op for untracked containers
     container.remove(force=force, v=True)
+
+
+def _mark_stopping(container) -> None:
+    """Tell the log archive this container is being stopped on purpose, so its end is saved
+    as `stopped` whatever its exit code (GVM exits 130 on a SIGTERM, GitHub hunt may exit 0).
+    Call it before the signal."""
+    archiver = log_archiver.current()
+    if archiver is not None:
+        archiver.mark_stopping(container)  # never raises
+
+
+def _scan_log_config():
+    """The log driver of every scan container. An explicit json-file keeps each one readable
+    by the log archive whatever the daemon's default driver is (some cannot be read back),
+    and bounds Docker's own copy: the archiver keeps up long before 200 MB."""
+    # Imported here: tests in other sections import this module over a stub `docker`.
+    from docker.types import LogConfig
+    return LogConfig(type="json-file", config={"max-size": "50m", "max-file": "4"})
 
 
 def _env_unset_if_blank(name: str, default: str) -> str:
@@ -241,7 +266,9 @@ BROKER_OWNED_LABEL = "redamon.broker-owned"
 
 
 def run_labels(project_id: str, run_id: str, kind: str) -> dict:
-    """The labels a recon or partial-recon container is spawned with."""
+    """The labels every scan container is spawned with. The log archive adopts a running
+    scan by them after an orchestrator restart; for the kinds with no run id of their
+    own, `run_id` is the log id the spawn made."""
     return {RUN_PROJECT_LABEL: project_id, RUN_KIND_LABEL: kind, RUN_ID_LABEL: run_id}
 
 
@@ -1053,6 +1080,43 @@ class ContainerManager:
             kw["cap_drop"] = ["ALL"]
         return kw
 
+    @staticmethod
+    def _log_plan(kind: str, project_id: str, run_id: str, *, tool: Optional[str] = None,
+                  owner_uid: Optional[int] = None) -> "log_archiver.EntryPlan":
+        """Name the scan's log entry before its container is spawned. The spawn adds
+        the plan's `environment` (REDAMON_LOG_LEVEL, and at Verbose/Debug the detail
+        folder and its caps) and `volumes` (that folder at /app/run-logs, only when
+        the logs root's host path is known), then hands the plan to `_archive`.
+        `owner_uid` is the non-root uid a scan with no capabilities runs as, which
+        must own its detail folder to write it. Never raises: with the archive off
+        or failing, the scan runs at normal with nothing bound."""
+        archiver = log_archiver.current()
+        if archiver is None:
+            return log_archiver.NO_ENTRY
+        try:
+            return archiver.plan(kind, project_id, run_id, tool=tool, owner_uid=owner_uid)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[logs] could not plan the {kind} log of {project_id}: {e}")
+            return log_archiver.NO_ENTRY
+
+    @staticmethod
+    def _archive(container, kind: str, project_id: str, run_id: str,
+                 actor_user_id: Optional[str], *, tool: Optional[str] = None,
+                 plan: Optional["log_archiver.EntryPlan"] = None) -> None:
+        """Hand a just-spawned scan container to the log archive, which saves its
+        output under the project until it ends. `run_id` is the run's id, or the log
+        id the spawn made for a kind without one; `tool` is the partial-recon or AI
+        attack tool, or TruffleHog's source; `plan` is the spawn's `_log_plan`, whose
+        stem names the entry. Never raises: the archive must not fail a scan. Nothing
+        is saved when the archive is off or the project's policy turns the group off."""
+        archiver = log_archiver.current()
+        if archiver is None:
+            return
+        try:
+            archiver.track(container, kind, project_id, run_id, actor_user_id, tool=tool, plan=plan)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[logs] could not archive the {kind} container of {project_id}: {e}")
+
     def _recon_settings_mount(self) -> dict:
         """The ``/app/recon_settings`` bind for a spawned scan container.
 
@@ -1359,6 +1423,7 @@ class ContainerManager:
                 )
 
             capture_env = await self._run_blocking(self._capture_recon_env)
+            log_plan = self._log_plan("full_recon", project_id, recon_run_id)
 
             # Start container with environment variables
             container = self.client.containers.run(
@@ -1421,6 +1486,7 @@ class ContainerManager:
                     **capture_env,
                     # Operator overrides for the dirty analyzer L2 spawns itself.
                     **self._analyzer_env(),
+                    **log_plan.environment,
                 },
                 volumes={
                     # V4: mount the BROKER's filtered socket via a named volume,
@@ -1431,6 +1497,7 @@ class ContainerManager:
                     # Mount source code for development (no rebuild needed)
                     # Note: rw needed because output/data are subdirectories
                     f"{recon_path}": {"bind": "/app/recon", "mode": "rw"},
+                    **log_plan.volumes,
                     # The settings registry (a scan cannot start without one)
                     # and the graph_db module.
                     **self._recon_settings_mount(),
@@ -1456,8 +1523,10 @@ class ContainerManager:
                 nano_cpus=self._container_cpu_limit(),  # D1: core-proportional CPU cap
                 **self._scanner_hardening(drop_caps=False),  # S3/E6: cap_drop deferred (breaks writes to host-owned source bind mount; needs CAP_DAC_OVERRIDE)
                 labels=run_labels(project_id, recon_run_id, "full_recon"),
+                log_config=_scan_log_config(),
                 command="python /app/recon/main.py",
             )
+            self._archive(container, "full_recon", project_id, recon_run_id, actor, plan=log_plan)
 
             state.container_id = container.id
             state.status = ReconStatus.RUNNING
@@ -1908,6 +1977,7 @@ class ContainerManager:
             await self._run_blocking(self._remove_run_tools_sync, run_id)
             return None
 
+        _mark_stopping(container)
         # A frozen process cannot handle the TERM (and Pause froze the tools too).
         if container.status == "paused":
             await self._run_blocking(container.unpause)
@@ -1942,7 +2012,7 @@ class ContainerManager:
         # One last pass: a tool created between the final sweep and the exit.
         await self._run_blocking(self._remove_run_tools_sync, run_id)
         try:
-            await self._run_blocking(functools.partial(container.remove, force=True))
+            await self._run_blocking(functools.partial(_discard, container, force=True))
         except NotFound:
             pass
         return exit_code
@@ -2791,6 +2861,7 @@ class ContainerManager:
                 json.dump(config, f)
 
             capture_env = await self._run_blocking(self._capture_recon_env)
+            log_plan = self._log_plan("partial_recon", project_id, run_id, tool=tool_id)
 
             # Start container with the partial_recon.py entry point. containers.run
             # is blocking; run it in the thread pool so the spawn never stalls the
@@ -2851,6 +2922,7 @@ class ContainerManager:
                     **capture_env,
                     # Operator overrides for the dirty analyzer L2 spawns itself.
                     **self._analyzer_env(),
+                    **log_plan.environment,
                 },
                 volumes={
                     # V4: mount the BROKER's filtered socket via a named volume,
@@ -2859,6 +2931,7 @@ class ContainerManager:
                     # privileged/arbitrary container; the broker rejects those.
                     BROKER_SOCKET_VOLUME: {"bind": "/var/run/broker", "mode": "rw"},
                     f"{recon_path}": {"bind": "/app/recon", "mode": "rw"},
+                    **log_plan.volumes,
                     **self._recon_settings_mount(),
                     **self._graph_db_mount(sibling_host_path(recon_path, "graph_db"), baked_into_image=True),
                     # Supply-Chain recon (L2): shared runners + offline OSV DB.
@@ -2879,8 +2952,11 @@ class ContainerManager:
                 nano_cpus=self._container_cpu_limit(),  # D1: core-proportional CPU cap
                 **self._scanner_hardening(drop_caps=False),  # S3/E6: cap_drop deferred (breaks writes to host-owned source bind mount; needs CAP_DAC_OVERRIDE)
                 labels=run_labels(project_id, run_id, "partial_recon"),
+                log_config=_scan_log_config(),
                 command="python /app/recon/partial_recon.py",
             ))
+            self._archive(container, "partial_recon", project_id, run_id, actor, tool=tool_id,
+                          plan=log_plan)
 
             state.container_id = container.id
             state.status = PartialReconStatus.RUNNING
@@ -3187,6 +3263,7 @@ class ContainerManager:
             with open(config_path, "w") as f:
                 json.dump(run_config, f)
 
+            log_plan = self._log_plan("ai_attack", project_id, run_id, tool=tool)
             container = self.client.containers.run(
                 self.ai_attack_image,
                 mem_limit=self._container_mem_limit("ai_attack"),  # Memory governor (Part 4c)
@@ -3209,14 +3286,19 @@ class ContainerManager:
                     "NEO4J_PASSWORD": os.environ.get("NEO4J_PASSWORD", ""),
                     # No scanner key: this run calls nothing back, and the bare key
                     # would still sign a `source=recon` capture tag for any tenant.
+                    **log_plan.environment,
                 },
                 volumes={
                     "/tmp/redamon": {"bind": "/tmp/redamon", "mode": "rw"},
                     # Mount source for dev (no rebuild needed), like the other scanners.
                     f"{ai_attack_path}": {"bind": "/app/ai_attack_surface_scan", "mode": "rw"},
+                    **log_plan.volumes,
                 },
+                labels=run_labels(project_id, run_id, "ai_attack"),
+                log_config=_scan_log_config(),
                 command="python ai_attack_surface_scan/main.py",
             )
+            self._archive(container, "ai_attack", project_id, run_id, actor, tool=tool, plan=log_plan)
 
             state.container_id = container.id
             state.status = AiAttackSurfaceStatus.RUNNING
@@ -3254,6 +3336,7 @@ class ContainerManager:
                 # red-team scan has no graceful-shutdown work worth waiting for.
                 def _kill(cid: str):
                     container = self.client.containers.get(cid)
+                    _mark_stopping(container)
                     container.stop(timeout=timeout)
                     _discard(container)
                 try:
@@ -3526,6 +3609,9 @@ class ContainerManager:
                     rm=True,
                 )
 
+            # The run has no id of its own: this names its saved log and labels it.
+            log_id = uuid.uuid4().hex
+            log_plan = self._log_plan("gvm", project_id, log_id)
             # Start container with environment variables
             container = self.client.containers.run(
                 self.gvm_image,
@@ -3558,6 +3644,7 @@ class ContainerManager:
                     "GVM_SOCKET_PATH": os.environ.get("GVM_SOCKET_PATH", "/run/gvmd/gvmd.sock"),
                     "GVM_USERNAME": os.environ.get("GVM_USERNAME", "admin"),
                     "GVM_PASSWORD": os.environ.get("GVM_PASSWORD", "admin"),
+                    **log_plan.environment,
                 },
                 volumes={
                     # GVM socket for communicating with gvmd
@@ -3577,9 +3664,13 @@ class ContainerManager:
                     self.supply_chain_osv_db_volume: {"bind": "/osv-db", "mode": "ro"},
                     # Mount gvm_scan source for development (no rebuild needed)
                     f"{gvm_scan_path}": {"bind": "/app/gvm_scan", "mode": "rw"},
+                    **log_plan.volumes,
                 },
+                labels=run_labels(project_id, log_id, "gvm"),
+                log_config=_scan_log_config(),
                 command="python gvm_scan/main.py",
             )
+            self._archive(container, "gvm", project_id, log_id, actor, plan=log_plan)
 
             state.container_id = container.id
             state.status = GvmStatus.RUNNING
@@ -3668,6 +3759,7 @@ class ContainerManager:
 
             def _stop(cid: str) -> None:
                 container = self.client.containers.get(cid)
+                _mark_stopping(container)
                 if container.status == "paused":
                     container.unpause()
                 container.stop(timeout=timeout)
@@ -4008,6 +4100,9 @@ class ContainerManager:
                     rm=True,
                 )
 
+            # The run has no id of its own: this names its saved log and labels it.
+            log_id = uuid.uuid4().hex
+            log_plan = self._log_plan("github_hunt", project_id, log_id)
             # Start container with environment variables
             container = self.client.containers.run(
                 self.github_hunt_image,
@@ -4029,6 +4124,7 @@ class ContainerManager:
                     "NEO4J_PASSWORD": os.environ.get("NEO4J_PASSWORD", ""),
                     **self._scanner_env(),  # S3/E6: scoped scanner token
                     **self._job_env(job_credential),
+                    **log_plan.environment,
                 },
                 volumes={
                     # GitHub hunt output (read-write, for saving results)
@@ -4039,9 +4135,13 @@ class ContainerManager:
                     # above for why the registry rides along with graph_db.
                     **self._recon_settings_mount(),
                     **self._graph_db_mount(sibling_host_path(parent_host_path(github_hunt_path), "graph_db"), baked_into_image=True),
+                    **log_plan.volumes,
                 },
+                labels=run_labels(project_id, log_id, "github_hunt"),
+                log_config=_scan_log_config(),
                 command="python github_secret_hunt/main.py",
             )
+            self._archive(container, "github_hunt", project_id, log_id, actor, plan=log_plan)
 
             state.container_id = container.id
             state.status = GithubHuntStatus.RUNNING
@@ -4117,6 +4217,7 @@ class ContainerManager:
         if state.container_id:
             try:
                 container = self.client.containers.get(state.container_id)
+                _mark_stopping(container)
                 if container.status == "paused":
                     container.unpause()
                 container.stop(timeout=timeout)
@@ -5190,6 +5291,9 @@ exit $RC
                     dockerfile=f"{Path(supply_chain_path).name}/Dockerfile",
                     tag=self.supply_chain_image, rm=True)
 
+            # The run has no id of its own: this names its saved log and labels it.
+            log_id = uuid.uuid4().hex
+            log_plan = self._log_plan("supply_chain", project_id, log_id)
             container = self.client.containers.run(
                 self.supply_chain_image,
                 mem_limit=self._container_mem_limit("supply_chain"),
@@ -5222,6 +5326,7 @@ exit $RC
                     **self._analyzer_env(),
                     # Per-repo override for an org-batch item (Phase 6); empty otherwise.
                     **repo_override_env,
+                    **log_plan.environment,
                 },
                 volumes={
                     # Shared scratch the analyzer_dispatch job.json is written to,
@@ -5246,9 +5351,13 @@ exit $RC
                     self.supply_chain_osv_db_volume: {"bind": "/osv-db", "mode": "ro"},
                     # Incident intel for B (L1 finding enrichment). Read-only.
                     self.sca_intel_volume: {"bind": "/sca-intel", "mode": "ro"},
+                    **log_plan.volumes,
                 },
+                labels=run_labels(project_id, log_id, "supply_chain"),
+                log_config=_scan_log_config(),
                 command="python supply_chain_scan/main.py",
             )
+            self._archive(container, "supply_chain", project_id, log_id, actor, plan=log_plan)
             state.container_id = container.id
             state.status = SupplyChainStatus.RUNNING
             logger.info(f"Started Supply-Chain container {container.id} for project {project_id}")
@@ -5325,6 +5434,7 @@ exit $RC
         if state.container_id:
             try:
                 container = self.client.containers.get(state.container_id)
+                _mark_stopping(container)
                 if container.status == "paused":
                     container.unpause()
                 container.stop(timeout=timeout)
@@ -5611,6 +5721,13 @@ exit $RC
             scan_target_mounts = self._trufflehog_scan_root_mounts(source, config)
             git_config_mount = self._trufflehog_git_config_mount(run_dir, scan_target_mounts)
 
+            # The run id is the source, repeated across runs: this names the run's
+            # saved log and labels it.
+            log_id = uuid.uuid4().hex
+            # The scan runs as this uid with no capabilities, so it can write only a
+            # detail folder of its own.
+            log_plan = self._log_plan("trufflehog", project_id, log_id, tool=source,
+                                      owner_uid=TRUFFLEHOG_CONTAINER_UID)
             container = self.client.containers.run(
                 self.trufflehog_image,
                 name=container_name,
@@ -5629,6 +5746,7 @@ exit $RC
                     # key, no webapp URL: a full RCE in here finds nothing but
                     # the key the operator already pointed at the target.
                     **credential_env,
+                    **log_plan.environment,
                 },
                 volumes={
                     str(run_dir): {"bind": "/work", "mode": "rw"},
@@ -5637,9 +5755,14 @@ exit $RC
                     f"{trufflehog_path}": {"bind": "/app/trufflehog_scan", "mode": "ro"},
                     **scan_target_mounts,
                     **git_config_mount,
+                    **log_plan.volumes,
                 },
+                labels=run_labels(project_id, log_id, "trufflehog"),
+                log_config=_scan_log_config(),
                 command="python trufflehog_scan/main.py",
             )
+            self._archive(container, "trufflehog", project_id, log_id, actor, tool=source,
+                          plan=log_plan)
 
             state.container_id = container.id
             state.status = TrufflehogStatus.RUNNING
@@ -5871,6 +5994,7 @@ exit $RC
             if state.container_id:
                 def _kill(cid: str):
                     container = self.client.containers.get(cid)
+                    _mark_stopping(container)
                     if container.status == "paused":
                         container.unpause()
                     container.stop(timeout=timeout)

@@ -34,6 +34,7 @@ from orchestrator_helpers.json_utils import json_dumps_safe, normalize_content
 from orchestrator_helpers.parsing import try_parse_llm_decision
 from orchestrator_helpers.config import get_identifiers, get_tenant_id, is_session_config_complete
 from orchestrator_helpers.finding_guard import unrecorded_confirmations, unrecorded_note
+from code_intel import locations as _code_locations
 from orchestrator_helpers.llm_retry import retry_llm_call
 from orchestrator_helpers.llm_retry import llm_error_reason
 from agent_in_the_loop import is_loop_llm
@@ -577,6 +578,10 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
                 session_config=_session_config,
                 roe_section=_roe_section,
             )
+            # White-box: the code map and the coverage ledger for the strategy step. "" in a
+            # black-box session, so its Deep Think prompt is unchanged.
+            from code_intel import prompting as _dt_code_prompting
+            deep_think_prompt += _dt_code_prompting.deep_think_block(state)
 
             with llm_purpose("deep_think", iteration=iteration):
                 dt_response = await retry_llm_call(
@@ -743,16 +748,20 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
     from tradecraft.library.hints import library_rule
     from tradecraft.overlay import args_examples
     from tradecraft.runtime import bound_catalog
+    # White-box: every block is "" in a black-box session, so its prompt stays byte-identical.
+    from code_intel import prompting as code_prompting
+    from project_settings import code_tools_allowed
+    _code_tools_offered = code_tools_allowed(phase)
 
     system_prompt = REACT_SYSTEM_PROMPT.format(
         current_phase=phase,
         workspace_rules=build_workspace_rules_block(project_id),
         stealth_rules=_stealth_rules_text,
         phase_definitions=build_phase_definitions(),
-        informational_guidance=build_informational_guidance(phase),
+        informational_guidance=build_informational_guidance(phase) + code_prompting.tier2_note(_code_tools_offered),
         attack_path_type=attack_path_type,
         attack_path_behavior=build_attack_path_behavior(attack_path_type),
-        skill_selection_guide=build_skill_menu(get_enabled_builtin_skills(), get_enabled_user_skills()),
+        skill_selection_guide=build_skill_menu(get_enabled_builtin_skills(), get_enabled_user_skills()) + code_prompting.tier1(),
         available_tools=available_tools,
         tool_name_enum=build_tool_name_enum(allowed_tools),
         tool_args_section=build_tool_args_section(allowed_tools),
@@ -794,6 +803,7 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
     _imports_block = build_imports_block(project_id)
     if _imports_block:
         system_prompt += "\n\n" + _imports_block
+    system_prompt += code_prompting.suffix(state, code_tools_offered=_code_tools_offered)
     if _session_config_text:
         system_prompt += "\n\n" + _session_config_text
     if get_setting('STEALTH_MODE', False):
@@ -1508,6 +1518,11 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
 
             # 1. Populate chain_findings_memory
             chain_findings_mem = list(state.get("chain_findings_memory", []))
+            # White-box: keep only the code locations the snapshot holds, and
+            # stamp each finding's evidence basis from this step's tool.
+            _step_tools = [pending_step.get("tool_name")]
+            _code_locations.apply(analysis.chain_findings, _step_tools,
+                                  (state.get("execution_trace") or []) + [pending_step])
             if analysis.chain_findings:
                 for cf in analysis.chain_findings:
                     finding_dict = cf.model_dump() if hasattr(cf, 'model_dump') else (cf if isinstance(cf, dict) else {})
@@ -1580,10 +1595,14 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
                 updates["_last_chain_step_id"] = step_id
 
             # 4. Fire-and-forget: write exploit success (AFTER step so PRODUCED link works)
+            _EXPLOIT_OVERLAP_TYPES = {"exploit_success", "access_gained", "credential_found"}
+            exploit_queued = False
             if analysis.exploit_succeeded and analysis.exploit_details and phase == "exploitation":
                 details = analysis.exploit_details
+                _exploit_code = _code_locations.for_exploit(analysis.chain_findings, _EXPLOIT_OVERLAP_TYPES,
+                                                            details.get("weakness") or "", _step_tools)
                 try:
-                    chain_graph.fire_record_exploit_success(
+                    exploit_queued = bool(chain_graph.fire_record_exploit_success(
                         neo4j_uri, neo4j_user, neo4j_password,
                         chain_id=session_id,
                         step_id=step_id,
@@ -1592,22 +1611,33 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
                         attack_type=details.get("attack_type", state.get("attack_path_type", "cve_exploit")),
                         target_ip=details.get("target_ip", merged_target.primary_target),
                         target_port=details.get("target_port"),
-                        cve_ids=details.get("cve_ids", merged_target.vulnerabilities),
+                        cve_ids=details.get("cve_ids") or [],
                         session_id=details.get("session_id"),
                         username=details.get("username"),
                         password_found=details.get("password"),
                         evidence=details.get("evidence", ""),
                         execution_trace=state.get("execution_trace", []),
                         iteration=step_iteration,
-                    )
+                        **chain_graph.exploit_location(details, analysis.chain_findings),
+                        code_locations=_exploit_code["code_locations"],
+                        evidence_basis=_exploit_code["evidence_basis"],
+                        sibling_finding_ids=chain_graph.confirming_ids(analysis.chain_findings, _EXPLOIT_OVERLAP_TYPES),
+                        skill=state.get("attack_path_type", ""),
+                        route_exposure_on=get_setting('ROUTE_EXPOSURE_ENABLED', False),
+                        promote=get_setting('AGENT_VULN_PROMOTION', True),
+                        known_secrets=chain_graph.analysis_secrets(analysis),
+                        chat_secrets=chain_graph.state_secrets(state.get("target_info")),
+                    ))
                     logger.info(f"[{user_id}/{project_id}/{session_id}] Exploit success detected - ChainFinding created")
                 except Exception as e:
                     logger.error(f"[{user_id}/{project_id}/{session_id}] Failed to record exploit success: {e}")
 
-            # 5. Fire-and-forget: write other ChainFindings (skip exploit-related if already recorded)
-            _EXPLOIT_OVERLAP_TYPES = {"exploit_success", "access_gained", "credential_found"}
+            # 5. Fire-and-forget: write other ChainFindings, skipping the
+            # exploit-related ones only when the exploit success above was
+            # queued: without it they are the step's only record of the outcome.
+            step_ok = pending_step.get("success") is True
             for cf in (analysis.chain_findings or []):
-                if analysis.exploit_succeeded and cf.finding_type in _EXPLOIT_OVERLAP_TYPES:
+                if exploit_queued and cf.finding_type in _EXPLOIT_OVERLAP_TYPES:
                     continue
                 _ctx = get_agent_context(state)
                 chain_graph.fire_record_finding(
@@ -1625,6 +1655,13 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
                     agent_id=_ctx["agent_id"],
                     source_agent=_ctx["agent_name"],
                     fireteam_id=_ctx["fireteam_id"],
+                    weakness=cf.weakness, url=cf.url, http_method=cf.http_method,
+                    parameter=cf.parameter, port=cf.port, cwe_ids=cf.cwe_ids,
+                    code_locations=cf.code_locations, evidence_basis=cf.evidence_basis,
+                    step_success=step_ok,
+                    promote=get_setting('AGENT_VULN_PROMOTION', True),
+                    known_secrets=chain_graph.analysis_secrets(analysis),
+                    chat_secrets=chain_graph.state_secrets(state.get("target_info")),
                 )
 
             # 6. Fire-and-forget: write ChainFailure if failed
@@ -1728,6 +1765,7 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
     # Process plan wave outputs — uses same output_analysis as single-tool path
     if has_pending_plan_outputs:
         plan_steps = pending_plan.get("steps", [])
+        _wave_tools = [s.get("tool_name") for s in plan_steps if isinstance(s, dict)]
         analysis = decision.output_analysis  # Same field as single-tool
         plan_iteration = iteration - 1
 
@@ -1788,6 +1826,8 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
             merged_target = merged_target.merge_from(new_target)
 
             # Chain findings (once, from combined analysis)
+            _code_locations.apply(analysis.chain_findings, _wave_tools,
+                                  (state.get("execution_trace") or []) + [s for s in plan_steps if isinstance(s, dict)])
             if analysis.chain_findings:
                 for cf in analysis.chain_findings:
                     finding_dict = cf.model_dump() if hasattr(cf, 'model_dump') else (cf if isinstance(cf, dict) else {})
@@ -1938,12 +1978,16 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
                 )
 
         # Neo4j exploit success (mirrors single-tool path)
+        _EXPLOIT_OVERLAP_TYPES = {"exploit_success", "access_gained", "credential_found"}
+        exploit_queued = False
         if analysis and analysis.exploit_succeeded and analysis.exploit_details and phase == "exploitation":
             last_step_id = new_trace_entries[-1]["step_id"] if new_trace_entries else None
             if last_step_id:
                 details = analysis.exploit_details
+                _exploit_code = _code_locations.for_exploit(analysis.chain_findings, _EXPLOIT_OVERLAP_TYPES,
+                                                            details.get("weakness") or "", _wave_tools)
                 try:
-                    chain_graph.fire_record_exploit_success(
+                    exploit_queued = bool(chain_graph.fire_record_exploit_success(
                         neo4j_uri, neo4j_user, neo4j_password,
                         chain_id=session_id,
                         step_id=last_step_id,
@@ -1952,14 +1996,23 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
                         attack_type=details.get("attack_type", state.get("attack_path_type", "cve_exploit")),
                         target_ip=details.get("target_ip", merged_target.primary_target),
                         target_port=details.get("target_port"),
-                        cve_ids=details.get("cve_ids", merged_target.vulnerabilities),
+                        cve_ids=details.get("cve_ids") or [],
                         session_id=details.get("session_id"),
                         username=details.get("username"),
                         password_found=details.get("password"),
                         evidence=details.get("evidence", ""),
                         execution_trace=state.get("execution_trace", []) + new_trace_entries,
                         iteration=plan_iteration,
-                    )
+                        **chain_graph.exploit_location(details, analysis.chain_findings),
+                        code_locations=_exploit_code["code_locations"],
+                        evidence_basis=_exploit_code["evidence_basis"],
+                        sibling_finding_ids=chain_graph.confirming_ids(analysis.chain_findings, _EXPLOIT_OVERLAP_TYPES),
+                        skill=state.get("attack_path_type", ""),
+                        route_exposure_on=get_setting('ROUTE_EXPOSURE_ENABLED', False),
+                        promote=get_setting('AGENT_VULN_PROMOTION', True),
+                        known_secrets=chain_graph.analysis_secrets(analysis),
+                        chat_secrets=chain_graph.state_secrets(state.get("target_info")),
+                    ))
                     logger.info(f"[{user_id}/{project_id}/{session_id}] Wave exploit success detected - ChainFinding created")
                 except Exception as e:
                     logger.error(f"[{user_id}/{project_id}/{session_id}] Failed to record wave exploit success: {e}")
@@ -1967,11 +2020,14 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
         # Neo4j chain findings (linked to last step — step already exists from sync write)
         if analysis and new_trace_entries:
             last_step_id = new_trace_entries[-1]["step_id"]
-            # Skip exploit-related findings if exploit success already recorded (mirrors single-tool)
-            _EXPLOIT_OVERLAP_TYPES = {"exploit_success", "access_gained", "credential_found"}
+            # Skip exploit-related findings only when the exploit success above
+            # was queued (mirrors single-tool).
             _ctx = get_agent_context(state)
+            # The findings hang off the wave's last step, whichever tool
+            # produced them, so proof reads the whole wave.
+            wave_ok = chain_graph.wave_succeeded(plan_steps)
             for cf in (analysis.chain_findings or []):
-                if analysis.exploit_succeeded and cf.finding_type in _EXPLOIT_OVERLAP_TYPES:
+                if exploit_queued and cf.finding_type in _EXPLOIT_OVERLAP_TYPES:
                     continue
                 chain_graph.fire_record_finding(
                     neo4j_uri, neo4j_user, neo4j_password,
@@ -1988,6 +2044,13 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
                     agent_id=_ctx["agent_id"],
                     source_agent=_ctx["agent_name"],
                     fireteam_id=_ctx["fireteam_id"],
+                    weakness=cf.weakness, url=cf.url, http_method=cf.http_method,
+                    parameter=cf.parameter, port=cf.port, cwe_ids=cf.cwe_ids,
+                    code_locations=cf.code_locations, evidence_basis=cf.evidence_basis,
+                    step_success=wave_ok,
+                    promote=get_setting('AGENT_VULN_PROMOTION', True),
+                    known_secrets=chain_graph.analysis_secrets(analysis),
+                    chat_secrets=chain_graph.state_secrets(state.get("target_info")),
                 )
 
         # Update state

@@ -29,8 +29,10 @@ class CodeFixSettings(BaseModel):
     # chosen, and the session refuses to start rather than guess one.
     model: str = ""
     max_iterations: int = 100
+    #: The one cap on a tool result the model reads.
     tool_output_max_chars: int = 20000
-    model_context_window: int = 200000
+    #: None: the window of the model in use (compaction.context_window_of).
+    model_context_window: Optional[int] = None
 
 
 class CodeFixState:
@@ -46,8 +48,8 @@ class CodeFixState:
         self.real_actor_user_id: Optional[str] = None
         self.project_id: str = ""
         self.session_id: str = ""
-        # Identifies the per-job CodeFix build sandbox (T6/E10). Set in
-        # CodeFixOrchestrator.run(); used to route github_bash into the sandbox.
+        # Names the session's build sandbox and worktree (T6/E10): set by
+        # CodeFixOrchestrator._fix() from codefix_job_id(); github_bash runs there.
         self.job_id: str = ""
         self.repo_path: Optional[Path] = None
         self.repo_url: str = ""

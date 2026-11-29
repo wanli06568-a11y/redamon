@@ -37,7 +37,7 @@ export const BUILTIN_RESERVED_TOOL_NAMES: ReadonlySet<string> = new Set([
   'execute_amass', 'execute_arjun', 'execute_ffuf', 'execute_gau',
   'execute_jsluice', 'execute_katana', 'execute_wpscan',
   'execute_nmap', 'execute_nuclei', 'kali_shell', 'execute_playwright',
-  'execute_hydra', 'metasploit_console', 'msf_restart', 'execute_masscan',
+  'execute_hydra', 'metasploit_console', 'msf_restart', 'execute_masscan', 'wordlists',
   // Workspace filesystem tools
   'fs_read', 'fs_read_many', 'fs_stat', 'fs_write', 'fs_edit', 'fs_multi_edit',
   'fs_undo_edit', 'fs_delete', 'fs_move', 'fs_copy', 'fs_mkdir', 'fs_chmod',
@@ -45,6 +45,9 @@ export const BUILTIN_RESERVED_TOOL_NAMES: ReadonlySet<string> = new Set([
   'fs_symbols', 'fs_symlink_read', 'fs_hash', 'fs_diff', 'fs_extract', 'fs_archive',
   // Background-job tools
   'job_spawn', 'job_status', 'job_wait', 'job_cancel', 'job_list',
+  // White-box code tools (agentic/code_intel), offered only in a white-box session
+  'code_analyst', 'code_brief', 'code_routes', 'code_locate', 'code_tree', 'code_find',
+  'code_grep', 'code_read', 'code_symbols', 'code_definition', 'code_references', 'code_coverage',
 ])
 
 /** Server IDs reserved by system MCP servers - user IDs must not collide. */

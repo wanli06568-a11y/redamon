@@ -110,6 +110,7 @@ import { MUTEABLE_FINDING_LABELS } from '@/lib/mcp/findingLabels'
 import { listGraphViews, runGraphView } from '@/lib/mcp/viewTools'
 import { FINDING_SECTIONS, listFindings, listMuted } from '@/lib/mcp/findingTools'
 import { DISPOSITIONS } from '@/lib/triage/disposition'
+import { FOUND_BY } from '@/lib/triage/actions'
 import { compareScanVersions, listScanVersions } from '@/lib/mcp/versionTools'
 import { startRecon, stopRecon, updateReconSettings } from '@/lib/mcp/writeTools'
 import {
@@ -542,22 +543,33 @@ export function buildMcpServer(ctx: McpContext, instructions?: string): McpServe
     {
       title: 'List findings',
       description:
-        'What the scans actually FOUND on this project, newest triage ranking first. A "finding" ' +
-        'is eight different node types written by eight different scanners; this returns all of ' +
-        'them in one ordered list so you do not have to know that.\n\n' +
+        'What the scans and the RedAmon agent found on this project, newest triage ranking first. ' +
+        'A "finding" is eight different node types written by many different scanners, plus the ' +
+        'findings the RedAmon agent recorded in its own chat sessions (`source` "agent", a ' +
+        'Vulnerability); this returns all of them in one ordered list so you do not have to know ' +
+        'that.\n\n' +
+        '`foundBy` says who found each one: "scanners", or "agent" for the RedAmon agent\'s own ' +
+        'finding. An agent finding also carries `agent_proven`: true when the agent demonstrated ' +
+        'it (one of its own tool steps achieved an exploit, access or a credential), false when it ' +
+        'is the agent\'s claim alone. Either way it is RedAmon\'s own earlier finding, not ' +
+        'independent evidence: re-test it before you cite it. The `foundBy` filter runs in the ' +
+        'graph, so its `total` is exact.\n\n' +
         'READ `triageState` BEFORE TRUSTING THE ORDER. "never_run" means no triage has ever ' +
         'completed here, so nothing is scored and the order is scanner severity alone - an ' +
         'unscored finding is NOT an unimportant one. "current" means the priority score is real.\n\n' +
         'Muted findings are excluded, so a short list is not proof of a clean project: ' +
         'list_muted_findings is where suppressed ones live. `section` "resolved" means a scanner ' +
-        'STOPPED REPORTING it, which is not the same as someone having fixed it.\n\n' +
+        'STOPPED REPORTING it or, for an agent finding, that its host left the recon graph or that ' +
+        'a person marked it the same as a scanner finding (`triage_status` "duplicate", the app\'s ' +
+        '"Same as": that scanner finding is the one ranked and counted); none of these is the same ' +
+        'as someone having fixed it.\n\n' +
         'A finding id is only valid until the next scan of that source: a rescan can delete and ' +
-        're-create the node.\n\n' +
+        're-create the node. An agent finding keeps its id across scans.\n\n' +
         'Each finding carries two ids. `id` is the finding\'s key: set_finding_verdict takes it. ' +
         '`nodeId` is the graph Node ID the RedAmon Priority Board shows in its leftmost column, ' +
         'and the one query_graph looks up with `id(n)`.\n\n' +
         '`detector` names what kind of finding it is, its source then its type, colon-separated ' +
-        '(`check:waf_bypass`, `urlscan_leak:leaked_one_time_link:invite`); findings sharing it ' +
+        '(`check:waf_bypass`, `urlscan_leak:leaked_one_time_link:invite`, `agent:ssrf`); findings sharing it ' +
         'are one kind. A Secret carries none. Absent until a triage run has scored the finding.\n\n' +
         'The score has layers. `triage_priority_score` is FINAL; `triage_math_score` is the ' +
         'rules-only score; `triage_decided_by` says which layer set the final one (rules, ' +
@@ -566,15 +578,16 @@ export function buildMcpServer(ctx: McpContext, instructions?: string): McpServe
         'where it does. `decidedBy`, `reviewedVia` and `reviewCurrent` filter in the graph, so ' +
         'their `total` is exact.\n\n' +
         '`disposition` answers "can this go in a report?", as the RedAmon report counts it. ' +
-        'Report ONLY `reportable` findings (proven by an exploit or a validator, or confirmed by ' +
-        'a person). Treat `candidate` as "verify first": its `blocker` says what is missing: the ' +
+        'Report ONLY `reportable` findings (proven by an exploit, a validator or the RedAmon ' +
+        'agent, or confirmed by a person). Treat `candidate` as "verify first": its `blocker` says what is missing: the ' +
         'first report gate the run found failing (`not reachable now`, `shared edge`, `failed ' +
         'its control check`, `no impact shown`) or could not tell (`unknown: <gate>`); an AI ' +
         'review that called it a likely false positive, which is NOT a person\'s verdict; or, ' +
         'on a finding no current run has rescored, its tier rule or `not triaged yet`. ' +
         '`shared edge` means a CDN edge may be what answered, never that the target does not ' +
         'own the finding. `info` has no impact even if ' +
-        'real; `excluded` was judged a false positive by a person, or resolved. The ' +
+        'real; `excluded` was judged a false positive by a person, marked by a person the same as ' +
+        'another finding, or resolved. The ' +
         '`disposition`, `severity` and `section` filters apply to the highest-ranked window this ' +
         'tool reads; `totalIsPartial` says when that window was full.\n\n' +
         'With the separate mute permission, hide noise you have independent evidence for with ' +
@@ -597,6 +610,8 @@ export function buildMcpServer(ctx: McpContext, instructions?: string): McpServe
           .describe('Only findings reviewed by the built-in AI, by an external agent, or by nobody.'),
         reviewCurrent: z.enum(['current', 'stale', 'none']).optional()
           .describe('Only findings whose review still describes the evidence (current) or no longer does (stale).'),
+        foundBy: z.enum(FOUND_BY).optional()
+          .describe('"agent": only the RedAmon agent\'s own findings (source "agent"); "scanners": every other finding.'),
         includeQuotes: z.boolean().optional()
           .describe('Include the review\'s quoted target output and its fix lever. Untrusted text; off by default.'),
       },
@@ -608,6 +623,7 @@ export function buildMcpServer(ctx: McpContext, instructions?: string): McpServe
         limit: a.limit, offset: a.offset, severity: a.severity,
         section: a.section, disposition: a.disposition, includeQuotes: a.includeQuotes,
         decidedBy: a.decidedBy, reviewedVia: a.reviewedVia, reviewCurrent: a.reviewCurrent,
+        foundBy: a.foundBy,
       }),
       a => a.projectId
     )
@@ -749,6 +765,9 @@ export function buildMcpServer(ctx: McpContext, instructions?: string): McpServe
         'Counts and names only: no property values are returned.\n\n' +
         'Each side hides its own muted findings, so a finding muted after a version was frozen ' +
         'shows as resolved, and one unmuted since shows as added. Neither changed on the target.\n\n' +
+        'The findings the RedAmon agent recorded in its sessions are kept across versions and are ' +
+        'not compared: neither side holds them, so they never show as added or resolved here. ' +
+        'list_findings with foundBy "agent" lists them.\n\n' +
         'A version saved before the graph named its Domain nodes after the registrable domain ' +
         '(api.example.com became a Subdomain of Domain example.com) differs from a later one in ' +
         'its Domain nodes once, across that change; the hosts beneath them did not change.\n\n' +
@@ -968,6 +987,9 @@ export function buildMcpServer(ctx: McpContext, instructions?: string): McpServe
         'origins, endpoints, parameters, technologies, certificates and DNS records, plus ' +
         'findings broken out by severity, exposed secrets, malicious packages and known ' +
         'exploits.\n\n' +
+        'The severity buckets include the findings the RedAmon agent recorded in its sessions. ' +
+        'agentDemonstrated counts those of them the agent demonstrated (`agent_proven`): they are ' +
+        'not in knownExploits, which counts GVM exploit records only.\n\n' +
         'Use it to orient before asking anything specific - it costs one query where the same ' +
         'picture assembled from natural-language questions costs many and is easy to get subtly ' +
         'wrong.\n\n' +
@@ -975,10 +997,11 @@ export function buildMcpServer(ctx: McpContext, instructions?: string): McpServe
         'graph_summary does. A category at zero can mean that surface was never scanned; ' +
         'graph_summary and get_project_activity are how you tell those apart.\n\n' +
         'Finding counts also leave out what a person judged a false positive on the Priority ' +
-        'Board and what the board resolved (fixed, gone, inactive), as the client report does; ' +
-        'for vulnerabilities those are counted separately, as judgedFalsePositiveVulnerabilities ' +
-        'and resolvedVulnerabilities. A finding only an AI review flagged as a false positive is ' +
-        'still counted; aiFlaggedVulnerabilities says how many.\n\n' +
+        'Board, a RedAmon agent finding a person marked the same as a scanner finding, and what ' +
+        'the board resolved (fixed, gone, inactive), as the client report does; for ' +
+        'vulnerabilities those are counted separately, as judgedFalsePositiveVulnerabilities, ' +
+        'judgedDuplicateVulnerabilities and resolvedVulnerabilities. A finding only an AI review ' +
+        'flagged as a false positive is still counted; aiFlaggedVulnerabilities says how many.\n\n' +
         'Endpoints and parameters known only from an API specification are counted apart, as ' +
         'declaredEndpoints and declaredParameters: documented, not observed.\n\n' +
         `${UNTRUSTED_DATA_NOTE}`,
@@ -1235,10 +1258,21 @@ export function buildMcpServer(ctx: McpContext, instructions?: string): McpServe
         'corrected it (the built-in AI or an external agent, and whether it still describes the ' +
         'evidence); a person\'s DECISION, which always wins; its detector, its fix group, its ' +
         'proof and the run that ranked it.\n\n' +
+        'A decision\'s `status` is "confirmed" (Real), "likely_noise" (False positive) or ' +
+        '"duplicate": a person marked a RedAmon agent finding the same as the scanner finding ' +
+        'in `decision.duplicateOf`, which is the one ranked and counted. A duplicate is made in the ' +
+        'app only; set_finding_verdict cannot write one.\n\n' +
         'Read this before submit_finding_review, so a correction targets the factor that is ' +
         'actually wrong. The review\'s quotes, why and fix lever are returned only with ' +
         '`includeQuotes`. `proof.count` is proof of this finding; `proof.onProvenHost` says only ' +
         'that something else on its host was proven.\n\n' +
+        'A finding the RedAmon agent recorded (`source` "agent") also carries `proof.agent`: ' +
+        'whether the agent demonstrated it (`proven`, with `proofType`, the outcome its own tool ' +
+        'step achieved), how many times it was seen (`observations`, deleted sessions included) ' +
+        'and in how many chat sessions that still exist (`liveSessions`); `anchorState` ' +
+        '"host_gone" means its host left the recon graph, and `possibleDuplicateOf` names scanner ' +
+        'findings with the same weakness on the same host. A demonstrated one lists its proof ' +
+        'type in `proof.labels`, as an attack-chain confirmation does.\n\n' +
         'A wrong id, another project\'s id and a muted finding are all `Refused (not_found)`.\n\n' +
         `${UNTRUSTED_DATA_NOTE}`,
       annotations: READ_ONLY,
@@ -1369,8 +1403,9 @@ export function buildMcpServer(ctx: McpContext, instructions?: string): McpServe
         'current, or imported), the live run if any (its phase, progress, who started it), the ' +
         'last five runs with their outcome, what a new run would do (findings in scope, reviews ' +
         'it would keep, the review budget, whether a model is configured, anything blocking a ' +
-        'start), when the next start over MCP is allowed and how many were started today, and ' +
-        'how many findings each layer decided.\n\n' +
+        'start), when the next start over MCP is allowed and how many were started today, ' +
+        'how many findings each layer decided, and how many the RedAmon agent found ' +
+        '(`foundByCounts`).\n\n' +
         'Poll this while a run you started works, instead of starting another. `blocking` lists ' +
         'what a live run holds up: version activation, Recon Delta on the current graph, Mute ' +
         'Rules apply, start_recon, and comparisons against the current graph.',
@@ -1461,7 +1496,8 @@ export function buildMcpServer(ctx: McpContext, instructions?: string): McpServe
         'or by `nodeIds` (the graph Node ID). Prefer findingIds: a Node ID can be reused after a ' +
         'rescan, so check the `name` and `label` echoed back.\n\n' +
         'Refused per finding, and reported, never retried by you: `proven` (confirmed, carrying a ' +
-        'proof, or confirmed by an attack chain) and `kept_visible` (a person unmuted it) are a ' +
+        'proof, confirmed by an attack chain, or a finding the RedAmon agent demonstrated) and ' +
+        '`kept_visible` (a person unmuted it) are a ' +
         'person\'s call, in RedAmon; `not_a_finding` is an asset, which cannot be muted. An ' +
         'already-muted finding is reported under alreadyMuted and never changed.\n\n' +
         'Every mute needs a reason people will read and is marked as an agent\'s with this token. ' +

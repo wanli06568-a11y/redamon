@@ -1,10 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { forbiddenResponse, requirePermission } from '@/lib/authz/guards'
+import { CODE_SOURCE_BUNDLE_PATH, importCodeSource } from '@/lib/projectExport/codeSource'
 import { projectQuotaRefusal } from '@/lib/authz/quotas'
 import { Prisma } from '@prisma/client'
 import prisma from '@/lib/prisma'
 import { getGraphSession } from '@/app/api/graph/neo4j'
 import { clearProjectGraph, restoreGraph } from '@/lib/graphRestore'
+import { REANCHOR_FAILED_WARNING, reanchorAgentVulnerabilities } from '@/lib/agentVulnReanchor'
 import { REFERENCE_LINKS_BUNDLE_PATH } from '@/lib/graphReferenceLinks'
 import JSZip from 'jszip'
 import { randomUUID } from 'crypto'
@@ -120,6 +122,8 @@ interface ExportedRemediation {
   cveIds: string[]
   cweIds: string[]
   capecIds: string[]
+  /** Absent in an export made before the column existed: the default [] applies. */
+  codeLocations?: string[]
   evidence: string
   attackChainPath: string
   exploitAvailable: boolean
@@ -446,7 +450,26 @@ export async function POST(request: NextRequest) {
       // (the node is not in this database, or the record failed validation).
       neo4jReferenceLinks: 0,
       neo4jReferenceLinksSkipped: 0,
+      codeSource: 0,
       artifacts: 0,
+    }
+
+    // White-box source settings (never code): re-validated, stored with no snapshot.
+    let codeSourceNote: string | null = null
+    const codeSourceFile = zip.file(CODE_SOURCE_BUNDLE_PATH)
+    if (codeSourceFile) {
+      try {
+        const result = await importCodeSource(newProject.id, JSON.parse(await codeSourceFile.async('text')), userId)
+        if (result.imported) {
+          stats.codeSource = 1
+          codeSourceNote = 'The source code settings were imported without any code: open Project Settings > Source Code and attach to take a snapshot.'
+        } else {
+          codeSourceNote = `The source code settings were not imported (${result.reason}).`
+        }
+      } catch (e) {
+        console.warn('Could not import the source code settings:', e)
+        codeSourceNote = 'The source code settings could not be read and were not imported.'
+      }
     }
 
     // Import conversations
@@ -859,6 +882,7 @@ export async function POST(request: NextRequest) {
     // Absent from bundles exported before manifest 1.1.0. Each record is
     // validated by the restore, which only ever MATCHes a reference node.
     const linksFile = zip.file(REFERENCE_LINKS_BUNDLE_PATH)
+    let reanchorFailed = false
 
     if (nodesFile) {
       const nodes: ExportedNode[] = JSON.parse(await nodesFile.async('text'))
@@ -904,6 +928,9 @@ export async function POST(request: NextRequest) {
         } finally {
           await session.close()
         }
+        // The agent's findings came with their parent edges, but a re-anchor is
+        // idempotent and cheap, and an export taken mid-recon has none.
+        reanchorFailed = !(await reanchorAgentVulnerabilities(newProject.id, userId)).ok
       }
     }
 
@@ -951,6 +978,8 @@ export async function POST(request: NextRequest) {
       ...skillToggleNotes,
       ...scope.warnings,
       ...modelNotes,
+      ...(reanchorFailed ? [REANCHOR_FAILED_WARNING] : []),
+      ...(codeSourceNote ? [codeSourceNote] : []),
     ]
 
     return NextResponse.json({

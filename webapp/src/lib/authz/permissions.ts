@@ -1,6 +1,6 @@
 /**
  * The permission registry: every permission a person can hold (feature document §5.1-§5.12,
- * 99 ids), with what the policy, the UI and the upgrade need to know about each one.
+ * 101 ids), with what the policy, the UI and the upgrade need to know about each one.
  *
  * One vocabulary for route checks, the permission screens, MCP token scopes and the built-in
  * sets (PE-02): `assertKnownPermission` rejects any other string. The plugin platform keeps its
@@ -152,6 +152,8 @@ const REGISTRY = {
   'project:share': entry('member', 'instance', 'M', 'Share your projects and manage their members.', NEW_FEATURE),
   'project:settings': project('W', 'Edit the recon pipeline and agent settings of a project.', { mcpScopes: ['recon:settings'] }),
   'project:rescope': project('M', "Change a project's targets and scope.", { mcpScopes: ['project:rescope'] }),
+  // Attaching code sends it to the owner's model (the brief) and to every white-box session's model.
+  'project:source_code': project('W+A', "Attach, refresh and remove the project's source code for white-box sessions, and rebuild its brief (spends the owner's model credits).", NEW_FEATURE),
   'engagement:authorize': project('M', 'Record engagement authorizations.', { mcpScopes: ['engagement:authorize'] }),
   'roe:read': project('R', 'Read the rules of engagement document.'),
   'roe:manage': project('M', 'Upload, replace, remove and parse the rules of engagement document.'),
@@ -187,6 +189,9 @@ const REGISTRY = {
   'agent:kali_exec': project('W+X', "Run commands in the Kali sandbox over MCP. Each person's commands run in their own Kali sandbox.", { sandboxShared: false, mcpScopes: ['kali:exec'] }),
   'agent:assistants': project('W+A', 'Use the text-to-Cypher and command assistants (spends LLM credits).'),
   'agent:conversations_share': project('W+A', 'Share your conversations with the members of the project.', NEW_FEATURE),
+  // White-box mode reads the project's attached source code through the agent's answers, so it is
+  // its own decision, apart from chatting.
+  'agent:white_box': project('W+A', "Switch your own conversations to white-box, where the agent reads the project's attached source code.", NEW_FEATURE),
   'navigator:use': project('R',
     "Ask AI Navigator about RedAmon's documentation and about this project's data. It reads only " +
     'what you may read, runs on your own model, and on a project shared with you only when its owner allows it.',
@@ -196,6 +201,8 @@ const REGISTRY = {
   'workspace:read': project('R*', "Browse, preview, download and archive the agent's workspace."),
   'workspace:write': project('W', 'Upload, create folders, rename, delete and reset in the workspace; cancel background jobs.'),
   'workspace:import': project('W', 'Import into the workspace from a URL or GitHub.'),
+  'logs:read': project('R*', "List, view, download and zip this project's scan, agent, triage and CodeFix logs you may read.", NEW_FEATURE),
+  'logs:delete': project('M', "Delete this project's logs. The record of who ran what goes with them.", NEW_FEATURE),
 
   // §5.8 Graph, Insights and analytics
   'graph:read': project('R', 'See the graph, the Insights dashboards and attack chains.', { mcpScopes: ['recon:read'] }),

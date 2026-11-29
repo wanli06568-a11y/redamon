@@ -83,6 +83,9 @@ export interface TriageFinding {
   name: string
   severity: string
   source: string
+  /** An unconfirmed agent lead (graphMute.agentCandidateConfirmedOrNA fails): the board lists it,
+   *  the report and Insights do not count it. Absent from an agent older than the field. */
+  agent_lead?: boolean | null
   [key: string]: unknown
 }
 
@@ -196,7 +199,7 @@ export async function listTriageFindings(
   userId: string,
   projectId: string,
   limit: number,
-  filters: { decided_by?: string; reviewed_via?: string; review_current?: string } = {}
+  filters: { decided_by?: string; reviewed_via?: string; review_current?: string; found_by?: string } = {}
 ): Promise<TriageFindingsResult> {
   const body = await callTriage('list_findings', userId, projectId, { limit, ...filters })
   const findings = Array.isArray(body.findings) ? (body.findings as TriageFinding[]) : null

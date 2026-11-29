@@ -153,6 +153,49 @@ describe('the board', () => {
     expect(await res.json()).not.toHaveProperty('facets')
   })
 
+  test('Found by is pushed down to the page and its exact total', async () => {
+    for (const value of ['agent', 'scanners']) {
+      h.fetch.mockReset()
+      h.fetch.mockResolvedValueOnce(answer({ findings: [{ id: 'agent-1' }], total: 6 }))
+      h.fetch.mockResolvedValueOnce(answer({ total: 9, found_by: { agent: 6, scanners: 3 } }))
+      const res = await getFindings(get('findings', `&foundBy=${value}`))
+      expect(res.status).toBe(200)
+      expect(sentBody(0)).toMatchObject({ op: 'list_findings', user_id: OWNER, found_by: value })
+      expect(await res.json()).toMatchObject({ total: 6, facets: { found_by: { agent: 6, scanners: 3 } } })
+    }
+  })
+
+  test('an unknown Found by is a 400 naming the choices, before the agent is called', async () => {
+    for (const q of ['&foundBy=everyone', '&foundBy=Agent', '&foundBy=scanner']) {
+      const res = await getFindings(get('findings', q))
+      expect(res.status).toBe(400)
+      expect((await res.json()).error).toBe('foundBy must be one of agent, scanners')
+    }
+    expect(h.fetch).not.toHaveBeenCalled()
+  })
+
+  test('agentUntriaged is lifted out of the facets for the run-triage hint', async () => {
+    h.fetch.mockResolvedValueOnce(answer({ findings: [], total: 0 }))
+    h.fetch.mockResolvedValueOnce(answer({ total: 4, found_by: { agent: 3, scanners: 1 }, agent_untriaged: 2 }))
+    const body = await (await getFindings(get('findings'))).json()
+    expect(body.agentUntriaged).toBe(2)
+    expect(body.facets).toEqual({ total: 4, found_by: { agent: 3, scanners: 1 } })
+    // Read only: nothing but the list and the facets went to the agent, no run.
+    expect(h.fetch.mock.calls.map((_, i) => sentBody(i).op)).toEqual(['list_findings', 'triage_facets'])
+  })
+
+  test('without facets there is no agentUntriaged, never a made-up zero', async () => {
+    h.fetch.mockResolvedValueOnce(answer({ findings: [], total: 0 }))
+    h.fetch.mockResolvedValueOnce(answer({ error: 'boom' }, 500))
+    expect(await (await getFindings(get('findings'))).json()).not.toHaveProperty('agentUntriaged')
+  })
+
+  test('an agent older than the field sends none, and the route invents none', async () => {
+    h.fetch.mockResolvedValueOnce(answer({ findings: [], total: 0 }))
+    h.fetch.mockResolvedValueOnce(answer({ total: 0, decided_by: { person: 0 } }))
+    expect(await (await getFindings(get('findings'))).json()).not.toHaveProperty('agentUntriaged')
+  })
+
   test('an imported project with no runs falls back to its findings\' run id', async () => {
     h.latestRun.mockResolvedValue(null)
     h.fetch.mockResolvedValueOnce(answer({
@@ -199,5 +242,66 @@ describe('the verdict', () => {
     expect(res.status).toBe(409)
     expect(await res.json()).toMatchObject({ code: 'busy' })
     expect(h.fetch).not.toHaveBeenCalled()
+  })
+})
+
+describe('the "Same as" verdict', () => {
+  const AGENT_ID = 'agent-' + 'a'.repeat(40)
+  const sameAs = (extra: Record<string, unknown> = {}) =>
+    postVerdict(post({ projectId: PROJECT, nodeId: AGENT_ID, label: 'Vulnerability', status: 'duplicate',
+                       duplicateOf: 'nuclei-sqli-1', duplicateOfLabel: 'Vulnerability', ...extra }))
+
+  test('names the recon finding to the agent, and is audited with it', async () => {
+    const res = await sameAs({ reason: 'the scanner found it first' })
+    expect(res.status).toBe(200)
+    expect(sentBody()).toMatchObject({
+      op: 'human_verdict', node_id: AGENT_ID, status: 'duplicate', reason: 'the scanner found it first',
+      duplicate_of: 'nuclei-sqli-1', duplicate_of_label: 'Vulnerability', user_id: OWNER,
+    })
+    expect(sentBody().source).toBeUndefined()
+    await new Promise((r) => setTimeout(r, 0))
+    expect(h.audit).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'triage.verdict', targetId: AGENT_ID,
+      after: expect.objectContaining({ status: 'duplicate', duplicateOf: 'nuclei-sqli-1',
+                                       duplicateOfLabel: 'Vulnerability' }),
+    }))
+  })
+
+  test('the label is optional', async () => {
+    await sameAs({ duplicateOfLabel: undefined })
+    expect(sentBody().duplicate_of).toBe('nuclei-sqli-1')
+    expect('duplicate_of_label' in sentBody()).toBe(false)
+  })
+
+  test('without a well-formed target, or with a target on another status, nothing is sent', async () => {
+    for (const body of [
+      { duplicateOf: undefined }, { duplicateOf: '' }, { duplicateOf: 'not an id!' },
+      { duplicateOfLabel: 'Domain' }, { status: 'confirmed' }, { status: 'likely_noise', duplicateOf: undefined },
+    ]) {
+      const res = await sameAs(body)
+      expect(res.status, JSON.stringify(body)).toBe(400)
+    }
+    expect(h.fetch).not.toHaveBeenCalled()
+  })
+
+  test("the agent's refusals reach the board in words, never as a 404", async () => {
+    for (const reason of ['not_agent', 'duplicate_target_not_found', 'duplicate_target_agent',
+                          'duplicate_self', 'duplicate_target_muted']) {
+      h.fetch.mockResolvedValueOnce(answer({ updated: false, reason, label: 'Vulnerability' }))
+      const res = await sameAs()
+      expect(res.status, reason).toBe(409)
+      const body = await res.json()
+      expect(body.code).toBe(reason)
+      expect(body.error).toMatch(/Nothing was written\.$/)
+    }
+    h.fetch.mockResolvedValueOnce(answer({ updated: false, reason: 'duplicate_target_ambiguous',
+                                           labels: ['Secret', 'Vulnerability'] }))
+    const res = await sameAs()
+    expect(await res.json()).toMatchObject({ code: 'duplicate_target_ambiguous', labels: ['Secret', 'Vulnerability'] })
+  })
+
+  test('no MCP tool can write one: the MCP verdicts stay the three', async () => {
+    const { VERDICT_STATUSES } = await import('@/lib/mcp/verdictTools')
+    expect([...VERDICT_STATUSES]).toEqual(['confirmed', 'likely_noise', 'unreviewed'])
   })
 })

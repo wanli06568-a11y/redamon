@@ -680,6 +680,7 @@ export const DOWNGRADE_COLUMNS = [
   { table: 'act_as_audit', column: 'reason', step: '2.1', unset: 'NULL', lost: 'the reason given for each act-as session' },
   { table: 'act_as_audit', column: 'duration_minutes', step: '2.1', unset: 'NULL', lost: 'the length asked for each act-as session' },
   { table: 'act_as_audit', column: 'ended_by', step: '2.1', unset: 'NULL', lost: 'who or what ended each act-as session' },
+  { table: 'projects', column: 'agent_vuln_promotion', step: null, feature: 'Agent findings on the Priority Board', unset: 'true', lost: "each project's switch that keeps the agent's chat findings off the Priority Board (on again after a re-upgrade)" },
   ...[
     ['ip_hostname_mode', "'ip_only'", "each IP-mode project's hostname policy"],
     ['ip_hostname_include', "'{}'", 'the hostnames an IP-mode project scans'],
@@ -690,6 +691,24 @@ export const DOWNGRADE_COLUMNS = [
     ['ip_hostname_passive_max_names', '500', 'how many names the passive expansion keeps at most'],
   ].map(([column, unset, lost]) => ({ table: 'projects', column, step: null, feature: 'IP hostname modes', unset, lost })),
   { table: 'projects', column: 'naabu_run_timeout', step: null, feature: 'Naabu run timeout (recon audit R-9)', unset: '1800', lost: "each project's Naabu run timeout" },
+  ...[
+    ['recon', 'full recon'],
+    ['partial_recon', 'partial recon'],
+    ['gvm', 'GVM'],
+    ['github_hunt', 'GitHub hunt'],
+    ['trufflehog', 'TruffleHog'],
+    ['supply_chain', 'supply-chain'],
+    ['ai_attack', 'AI attack-surface'],
+    ['agent', 'agent chat'],
+    ['triage', 'Triage'],
+    ['codefix', 'CodeFix'],
+  ].flatMap(([group, label]) => [
+    [`log_${group}_enabled`, 'true', `each project's switch for saving its ${label} logs (on again after a re-upgrade)`],
+    [`log_${group}_level`, "'normal'", `each project's ${label} log level (Normal again after a re-upgrade)`],
+    [`log_${group}_retention_days`, '30', `how many days each project keeps its ${label} logs (30 again after a re-upgrade)`],
+  ]).map(([column, unset, lost]) => ({ table: 'projects', column, step: null, feature: 'Logs management', unset, lost })),
+  { table: 'remediations', column: 'affected_asset_count', step: null, feature: 'CypherFix affected-asset total', unset: '0', lost: "how many hosts each fix item affects (the five it lists stay; the next triage run counts them again)" },
+  { table: 'remediations', column: 'agent_heartbeat_at', step: null, feature: 'CypherFix one session per fix item', unset: 'NULL', lost: "when each running CodeFix session last checked in (the older release does not stop a second session on the same item)" },
   ...[
     ['storage_mode', "'live'", 'whether each tradecraft resource keeps its pages (Stored) or reads them live'],
     ['forced_type', "''", "each tradecraft resource's forced site type"],

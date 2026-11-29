@@ -1,5 +1,6 @@
 import { useState, useCallback, useEffect, useLayoutEffect, useRef } from 'react'
 import type { Conversation, ConversationWithMessages } from '@/hooks/useConversations'
+import type { AgentVulnerabilityMode } from '@/lib/agentVulnerabilities/types'
 import { ApiError } from '@/lib/apiError'
 import type {
   TodoItem,
@@ -9,7 +10,7 @@ import type {
   ToolConfirmationTool,
   FireteamMemberAwaitingConfirmationPayload,
 } from '@/lib/websocket-types'
-import type { ChatItem, Message, FileDownloadItem, Phase } from '../types'
+import type { ChatItem, Message, FileDownloadItem, Phase, PendingChatOpen } from '../types'
 import type {
   ThinkingItem, ToolExecutionItem, PlanWaveItem, DeepThinkItem, FireteamItem, FireteamMemberPanel, FireteamMemberStatus,
 } from '../AgentTimeline'
@@ -159,7 +160,7 @@ interface ConversationRestorationDeps {
   // From useConversations
   loadConversation: (id: string) => Promise<ConversationWithMessages | null>
   /** False when the delete failed: the chat on screen is then kept. */
-  deleteConversation: (id: string) => Promise<boolean | void>
+  deleteConversation: (id: string, mode?: AgentVulnerabilityMode) => Promise<boolean | void>
   /** The ApiError when the list could not be read. */
   fetchConversations: () => Promise<Conversation[] | ApiError | undefined>
   /** Shows a failure the person would otherwise not see (a toast). */
@@ -197,6 +198,14 @@ interface ConversationRestorationDeps {
   updateConvMeta: (updates: Record<string, unknown>) => Promise<void>
   // Main component
   handleNewChat: () => void
+  // A chat to open from elsewhere ("Open chat" on an agent finding, a ?chat= link).
+  pendingChatOpen?: PendingChatOpen | null
+  onPendingChatOpenConsumed?: () => void
+}
+
+/** The viewer's own conversation for `sessionId`: a chat belongs to its author, so another person's is never opened from a link. */
+export function ownConversationFor(list: Conversation[], sessionId: string): Conversation | undefined {
+  return list.find((c) => c.sessionId === sessionId && (c.access ? c.access.mine : true))
 }
 
 export function useConversationRestoration(deps: ConversationRestorationDeps) {
@@ -215,6 +224,7 @@ export function useConversationRestoration(deps: ConversationRestorationDeps) {
     pendingApprovalToolId: pendingApprovalToolIdRef, pendingApprovalWaveId: pendingApprovalWaveIdRef,
     setActiveSkill, updateConvMeta,
     handleNewChat, notifyError,
+    pendingChatOpen, onPendingChatOpenConsumed,
   } = deps
 
   const [conversationId, setConversationId] = useState<string | null>(null)
@@ -1211,6 +1221,29 @@ export function useConversationRestoration(deps: ConversationRestorationDeps) {
     // the PREVIOUS project's session, so coming back opened a new chat instead of it.
   }, [loadConversation, onSwitchSession, projectId, userId, setActiveSkill, updateConvMeta, handleNewChat])
 
+  // A chat asked for from elsewhere: opened from the viewer's own list, once per request.
+  const handledChatTokenRef = useRef<number | null>(null)
+  useEffect(() => {
+    if (!pendingChatOpen || handledChatTokenRef.current === pendingChatOpen.token) return
+    handledChatTokenRef.current = pendingChatOpen.token
+    const { sessionId: wanted } = pendingChatOpen
+    void (async () => {
+      const list = await fetchConversations()
+      if (list instanceof ApiError) {
+        notifyError?.(`Could not open the chat: ${list.message}`)
+      } else {
+        const conv = ownConversationFor(Array.isArray(list) ? list : [], wanted)
+        if (conv) {
+          setShowHistory(false)
+          await handleSelectConversation(conv)
+        } else {
+          notifyError?.('That chat is not one of your sessions in this project, or it was deleted.')
+        }
+      }
+      onPendingChatOpenConsumed?.()
+    })()
+  }, [pendingChatOpen, fetchConversations, handleSelectConversation, notifyError, onPendingChatOpenConsumed])
+
   // Called when the agent socket (re)connects. If we just restored a running
   // session, re-read it now that the backend has flushed its persist queue and
   // reconcile so the timeline is complete. Guarded by session so a resync can't
@@ -1262,10 +1295,10 @@ export function useConversationRestoration(deps: ConversationRestorationDeps) {
     handleNewChat()
   }, [handleNewChat])
 
-  const handleDeleteConversation = useCallback(async (id: string) => {
+  const handleDeleteConversation = useCallback(async (id: string, mode: AgentVulnerabilityMode = 'keep') => {
     // A failed delete leaves the conversation in place; clearing the chat would
     // only hide it until the next poll brings it back.
-    if ((await deleteConversation(id)) === false) return
+    if ((await deleteConversation(id, mode)) === false) return
     onRefetchGraph?.()
     if (id === conversationId || id === readOnlyView?.conversationId) {
       pendingResyncConvRef.current = null

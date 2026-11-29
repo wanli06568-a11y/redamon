@@ -4,7 +4,8 @@
  *   reportable  proven (an exploit or a validator showed it), or a person confirmed it
  *   candidate   might be real; its `blocker` says what is missing
  *   info        no impact, even if real
- *   excluded    a person judged it a false positive, or a rule resolved it
+ *   excluded    a person judged it a false positive or the same as another
+ *               finding ("Same as"), or a rule resolved it
  *
  * A Priority Board run (score model v3.10+) stores the answer on the node,
  * `triage_disposition` and `triage_blocker`, and every reader shows that. For a
@@ -54,7 +55,7 @@ export const DISPOSITION_MEANINGS: Record<Disposition, string> = {
   reportable: 'Proven (an exploit or a validator showed it), or a person confirmed it.',
   candidate: 'Might be real. Verify it before reporting it.',
   info: 'No impact, even if real.',
-  excluded: 'A person judged it a false positive, or it was resolved (fixed, gone, inactive).',
+  excluded: 'A person judged it a false positive or the same as another finding, or it was resolved (fixed, gone, inactive).',
 }
 
 /** The heading the severity breakdowns carry: a scanner's severity is a claim. */
@@ -66,6 +67,13 @@ export const TIER_RULE_NO_IMPACT = 'nothing here has any impact'
 
 export const BLOCKER_NOT_TRIAGED = 'not triaged yet'
 export const BLOCKER_AI_FALSE_POSITIVE = 'AI review: likely false positive'
+/**
+ * An agent finding nothing demonstrated: named in place of its unknown gates,
+ * since "unknown: controlled" says nothing about a claim no control check can
+ * test. A failed gate is still named first. Never embedded in Cypher (it has an
+ * apostrophe); the Cypher half reads it only as a stored blocker.
+ */
+export const BLOCKER_AGENT_CLAIM = "the agent's claim, not demonstrated"
 
 /** The four gates, in the order a blocker names them (score_model.GATES). */
 export const GATES = ['reachable_now', 'attributed', 'controlled', 'impactful'] as const
@@ -127,6 +135,7 @@ function infoSeverity(p: DispositionProps): boolean {
 interface StoredInputs {
   gates: Record<Gate, boolean | null> | null
   publicClientKey: boolean
+  agentClaim: boolean
 }
 
 /** The run's tier inputs, as score_model.TierInputs.from_dict reads them. */
@@ -135,7 +144,9 @@ function storedInputs(p: DispositionProps): StoredInputs {
   if (typeof raw === 'string') {
     try { raw = JSON.parse(raw) } catch { raw = null }
   }
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { gates: null, publicClientKey: false }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { gates: null, publicClientKey: false, agentClaim: false }
+  }
   const inputs = raw as Record<string, unknown>
   const g = inputs.gates
   const gates = g && typeof g === 'object' && !Array.isArray(g)
@@ -144,14 +155,17 @@ function storedInputs(p: DispositionProps): StoredInputs {
       return [k, typeof v === 'boolean' ? v : null]
     })) as Record<Gate, boolean | null>
     : null
-  return { gates, publicClientKey: inputs.public_client_key === true }
+  return { gates, publicClientKey: inputs.public_client_key === true, agentClaim: inputs.agent_claim === true }
 }
 
-/** The first gate that failed, else the first unknown one; null if all passed or none was measured. */
-function gateBlocker(gates: Record<Gate, boolean | null> | null): string | null {
+/**
+ * The first gate that failed, else the first unknown one, which for an agent's
+ * claim is BLOCKER_AGENT_CLAIM; null if all passed or none was measured.
+ */
+function gateBlocker(gates: Record<Gate, boolean | null> | null, agentClaim: boolean): string | null {
   if (!gates) return null
   for (const g of GATES) if (gates[g] === false) return GATE_BLOCKERS[g].failed
-  for (const g of GATES) if (gates[g] === null) return GATE_BLOCKERS[g].unknown
+  for (const g of GATES) if (gates[g] === null) return agentClaim ? BLOCKER_AGENT_CLAIM : GATE_BLOCKERS[g].unknown
   return null
 }
 
@@ -169,7 +183,7 @@ function storedDisposition(p: DispositionProps): DispositionResult | null {
  */
 export function readSideDisposition(p: DispositionProps): DispositionResult {
   const bucket = reportBucket(p)
-  if (bucket === 'resolved' || bucket === 'person_false_positive') {
+  if (bucket === 'resolved' || bucket === 'person_false_positive' || bucket === 'person_duplicate') {
     return { disposition: 'excluded', blocker: null }
   }
   const rule = tierRuleOf(p)
@@ -182,12 +196,15 @@ export function readSideDisposition(p: DispositionProps): DispositionResult {
     return { disposition: 'info', blocker: null }
   }
   if (bucket === 'ai_flagged') return { disposition: 'candidate', blocker: BLOCKER_AI_FALSE_POSITIVE }
-  return { disposition: 'candidate', blocker: gateBlocker(inputs.gates) || rule || BLOCKER_NOT_TRIAGED }
+  return {
+    disposition: 'candidate',
+    blocker: gateBlocker(inputs.gates, inputs.agentClaim) || rule || BLOCKER_NOT_TRIAGED,
+  }
 }
 
 export function disposition(p: DispositionProps): DispositionResult {
   const bucket = reportBucket(p)
-  if (bucket === 'resolved' || bucket === 'person_false_positive') {
+  if (bucket === 'resolved' || bucket === 'person_false_positive' || bucket === 'person_duplicate') {
     return { disposition: 'excluded', blocker: null }
   }
   return storedDisposition(p) ?? readSideDisposition(p)
@@ -293,16 +310,19 @@ function toCount(val: unknown): number {
  * Every unmuted finding of a project, by disposition, for the headline of the
  * report and Insights. The same finding set as `queryJudgedFindings`. Null,
  * never zeros, when the query fails: "0 reportable" would be a claim.
+ *
+ * Keyed on both tenant keys: `uid` is the project's OWNER (the report passes
+ * `Project.userId`, Insights `auth.access.project.userId`).
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export async function queryDispositionSummary(session: any, pid: string): Promise<DispositionSummary | null> {
+export async function queryDispositionSummary(session: any, pid: string, uid: string): Promise<DispositionSummary | null> {
   try {
     const res = await session.run(
       `MATCH (n:${MUTEABLE_FINDING_LABELS.join('|')})
-       WHERE n.project_id = $pid AND ${notMuted('n')} AND ${agentCandidateConfirmedOrNA('n')}
+       WHERE n.user_id = $uid AND n.project_id = $pid AND ${notMuted('n')} AND ${agentCandidateConfirmedOrNA('n')}
        WITH ${dispositionCypher('n')} AS disposition, ${blockerCypher('n')} AS blocker
        RETURN disposition, blocker, count(*) AS total`,
-      { pid }
+      { pid, uid }
     )
     const summary: DispositionSummary = { reportable: 0, candidate: 0, info: 0, excluded: 0, blockers: [] }
     const byBlocker = new Map<string, number>()

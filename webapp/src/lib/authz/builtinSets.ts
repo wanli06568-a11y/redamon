@@ -49,7 +49,18 @@ const PROJECT_LIFECYCLE: PermissionId[] = ['project:create', 'project:import', '
  * would hand it to Automation (accounts that drive RedAmon over MCP do not use the UI).
  */
 const NAVIGATOR: PermissionId[] = ['navigator:use']
-const NAMED = new Set<PermissionId>([...SELF_SERVICE, ...READS, ...SCANS, ...EXPLOITATION, ...AGENT, ...PLUGINS, ...PROJECT_LIFECYCLE, ...NAVIGATOR])
+/**
+ * Deleting logs removes the record of who ran what (LOGS_MANAGEMENT §9.1): named so it does not fall
+ * into WRITES, which Automation takes whole. The sets built from MEMBER_SIDE still hold it.
+ */
+const LOG_DELETE: PermissionId[] = ['logs:delete']
+/**
+ * Attaching the project's source code for white-box sessions sends it to the owner's model and spends
+ * the owner's credits on the brief: a UI decision, named so it does not fall into WRITES, which would
+ * hand it to Automation. The sets built from MEMBER_SIDE still hold it.
+ */
+const SOURCE_CODE: PermissionId[] = ['project:source_code']
+const NAMED = new Set<PermissionId>([...SELF_SERVICE, ...READS, ...SCANS, ...EXPLOITATION, ...AGENT, ...PLUGINS, ...PROJECT_LIFECYCLE, ...NAVIGATOR, ...LOG_DELETE, ...SOURCE_CODE])
 const WRITES = MEMBER_SIDE.filter((p) => !NAMED.has(p))
 
 function only(...groups: ReadonlyArray<readonly PermissionId[]>): readonly PermissionId[] {

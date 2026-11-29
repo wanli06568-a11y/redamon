@@ -5,12 +5,14 @@ import json
 import logging
 import os
 import re
+import uuid
 from typing import Optional
 
 import httpx
 
 from cypherfix_errors import safe_error
 from llm_builder import provider_error_details
+from logging_config import bind_route, debug_logging, finish_route, run_log_policy, update_route_meta
 from prompt_safety import wrap_untrusted
 from .state import TriageState, TriageFinding, RemediationDraft
 from .tools import TriageNeo4jToolManager
@@ -112,6 +114,9 @@ class TriageOrchestrator:
         self.review_failures = 0
         self.review_failure: dict = {}
         self.llm_setup_failure: dict = {}
+        #: The key of this run's log file; the TriageRun id, once authorize answers.
+        self.log_id = ""
+        self._log_run_id = ""
 
     async def run(self, state: TriageState) -> TriageState:
         """Authorise, work in memory, publish once, always record the outcome."""
@@ -119,7 +124,16 @@ class TriageOrchestrator:
         status = "failed"
         error_class = ""
 
+        # The run's own log, projects/<pid>/triage/<ts>_<log_id>.log. The TriageRun
+        # id exists only once authorize answers, so the file is keyed apart, and a
+        # run refused before that still leaves its log. Its policy is the project's
+        # Triage switch and level, never a chat's from the task that started it; the
+        # settings load first, so a run whose log is off writes nothing at all.
+        self.log_id = uuid.uuid4().hex
         settings = await load_cypherfix_settings(self.project_id)
+        bind_route(self.project_id, "triage", self.log_id, policy=run_log_policy(settings))
+        logger.info(f"Triage run started (log {self.log_id})")
+
         state["settings"] = settings
         # `llm_model` is the key load_cypherfix_settings actually returns.
         # Reading "model" silently yielded "" everywhere it was used: the
@@ -169,17 +183,21 @@ class TriageOrchestrator:
                 # of leaving it `running` for ten minutes.
                 try:
                     await authorizing
+                    self._note_authorized()
                 except Exception:                                 # noqa: BLE001
                     pass
                 raise
             except TriageRunAborted as refused:
                 await self._notify("on_start_refused", refused.reason)
                 raise
+            self._note_authorized()
             await self._notify("on_authorized", self.run_client.run_id or "")
             self.run_client.start_heartbeat()
 
-            # [A] SCORE. Deterministic, no LLM, nothing written.
+            # [A] SCORE. Deterministic, no LLM, nothing written. The re-anchor
+            # before it writes only agent findings' anchors, which the score reads.
             await self._phase("scoring", "Scoring findings...", 10)
+            await self._reanchor_agent_vulnerabilities()
             scored = await self._score(state)
             state["verdicts"] = scored
             summary["scored"] = len(scored)
@@ -289,6 +307,16 @@ class TriageOrchestrator:
                 except Exception:                                 # noqa: BLE001
                     pass
                 self._log_run_event(status, summary, error_class)
+                finish_route(self.project_id, "triage", self.log_id,
+                             "completed" if status.startswith("completed") else "failed",
+                             **({"triage_run_id": self._log_run_id} if self._log_run_id else {}))
+
+    def _note_authorized(self) -> None:
+        """The TriageRun id goes in the log's meta as soon as authorize answers."""
+        self._log_run_id = (self.run_client.run_id if self.run_client else "") or ""
+        if self._log_run_id:
+            update_route_meta(self.project_id, "triage", self.log_id,
+                              triage_run_id=self._log_run_id)
 
     async def _phase(self, phase: str, description: str, progress: int) -> None:
         """Announce a phase to the tab, and to the webapp with the next heartbeat."""
@@ -542,11 +570,16 @@ class TriageOrchestrator:
             review.render_finding(row, row.get("_bundle") or "") for row in batch)
         payload = wrap_untrusted(rendered, "FINDINGS_AND_EVIDENCE")
         asked = {row["id"]: row for row in batch}
+        prompt = review.build_review_prompt(payload)
+        debug = debug_logging()
+        if debug:
+            logger.debug(f"Review prompt ({len(batch)} findings):\n"
+                         f"{review.REVIEW_SYSTEM_PROMPT}\n\n{prompt}")
 
         try:
             response = await self._call_llm(
                 review.REVIEW_SYSTEM_PROMPT,
-                [{"role": "user", "content": review.build_review_prompt(payload)}],
+                [{"role": "user", "content": prompt}],
             )
         except Exception as e:                                    # noqa: BLE001
             logger.warning(f"Review batch failed ({e.__class__.__name__}); "
@@ -555,6 +588,8 @@ class TriageOrchestrator:
             if not self.review_failure:
                 self.review_failure = provider_error_details(e)
             return {}
+        if debug:
+            logger.debug(f"Review reply ({len(batch)} findings):\n{self._response_text(response)}")
 
         answers = {}
         for item in self._extract_json_array(self._response_text(response)):
@@ -673,6 +708,26 @@ class TriageOrchestrator:
 
     # ── Step A: score every finding, in memory ────────────────────────────
 
+    async def _reanchor_agent_vulnerabilities(self) -> None:
+        """The safety net under the recon, activation and import re-anchors: the
+        agent findings left with no parent, or none as specific as
+        they name, are re-attached before the score reads their parent. Never
+        writes `updated_at`, and never fails the run."""
+        try:
+            # The client is built in the thread too: its first build runs the schema DDL.
+            stats = await asyncio.to_thread(
+                lambda: self._graph_client().reanchor_agent_vulnerabilities(
+                    self.user_id, self.project_id, unsettled_only=True))
+        except Exception as e:                                    # noqa: BLE001
+            logger.warning(f"Agent findings not re-anchored ({type(e).__name__}); scoring goes on")
+            return
+        if stats.get("unanchored"):
+            logger.warning(f"Agent findings re-anchored: {stats['unanchored']} of "
+                           f"{stats.get('selected', 0)} have no recon node to hang off")
+        elif stats.get("selected"):
+            logger.info(f"Agent findings re-anchored: {stats['selected']} "
+                        f"({stats.get('moved', 0)} moved)")
+
     async def _score(self, state: TriageState) -> list:
         """Read the graph and score it. Writes NOTHING.
 
@@ -781,7 +836,7 @@ class TriageOrchestrator:
             "_bundle": bundle,
             "triage_status": row.get("triage_status"),
             "triage_source": row.get("triage_source"),
-            "proof": (facts.proof_by_host.get(result.host) or None) if facts else None,
+            "proof": score_model.host_proof(row, facts, result.host),
             "model_version": score_model.SCORE_MODEL_VERSION,
             "base": score_model.BaseLayer.from_result(result),
             "_row": row,

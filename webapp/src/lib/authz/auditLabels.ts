@@ -90,6 +90,7 @@ export const AUDIT_ACTION_LABELS: Readonly<Record<string, Readonly<AuditLabel>>>
     'project.roe.download': 'Downloaded the Rules of Engagement document',
     'project.roe.replace': 'Replaced the Rules of Engagement',
     'project.roe.remove': 'Removed the Rules of Engagement',
+    'project.logs.delete': "Deleted some of the project's logs",
     'roe.parse': 'Parsed a Rules of Engagement document',
     'node_filters.saved': 'Saved the node filters',
     'node_filters.mode_changed': 'Changed the node filter mode',
@@ -124,8 +125,15 @@ export const AUDIT_ACTION_LABELS: Readonly<Record<string, Readonly<AuditLabel>>>
     'muted_nodes.muted': 'Muted a finding',
     'muted_nodes.multi_muted': 'Muted several findings',
     'muted_nodes.unmuted': 'Unmuted a finding',
+    'agent_vulnerabilities.deleted': 'Deleted the agent findings of a deleted session',
   }),
   ...g('agent', {
+    // White-box mode: the project's source code, who attached it and which model it was sent to.
+    'source_code.attach': "Attached the project's source code for white-box sessions",
+    'source_code.refresh': "Refreshed the project's source code",
+    'source_code.remove': "Removed the project's source code",
+    'source_code.brief_rebuild': "Rebuilt the source code's brief",
+    'agent.white_box_enabled': 'Switched a conversation to white-box',
     'agent.approval': 'Answered an agent phase approval',
     'agent.tool_confirmation': 'Answered an agent tool confirmation',
     'agent.decision_refused': 'An answer to the agent was refused when it was made',
