@@ -5869,7 +5869,10 @@ _test_run_section() {
     info "=== section: $name  (image: $image, tier: $tier) ==="
     local cov_args=""
     if [[ "$tier" == "coverage" ]]; then
-        cov_args="--cov $covpkg --cov-floor ${REDAMON_COV_FLOOR:-0}"
+        # Sourced here, not at the top: every other command, and the bash 3.2 suite's
+        # copy of redamon.sh alone, must run without tooling/ beside it.
+        source "$SCRIPT_DIR/tooling/coverage-floors.sh"
+        cov_args="--cov $covpkg --cov-floor ${REDAMON_COV_FLOOR:-$(redamon_coverage_floor "$name")}"
         tier="all"
     fi
     [[ -n "$exclude" ]] && cov_args="$cov_args --exclude $exclude"
