@@ -499,7 +499,34 @@ def limits(envelope: int, cpu_count: Optional[int]) -> dict:
 # why no cap_drop and no no-new-privileges.
 CAP_ADD = ("NET_ADMIN", "NET_RAW")
 SECURITY_OPT = ("seccomp=unconfined",)
-DNS = ("8.8.8.8", "8.8.4.4")
+DEFAULT_DNS = ("8.8.8.8", "8.8.4.4")
+
+
+def sandbox_dns(raw: Optional[str]) -> tuple:
+    """The resolvers pinned into every sandbox, from KALI_SANDBOX_DNS.
+
+    Unset, the public pair every sandbox has always had. Behind a VPN that
+    answers DNS only on its own resolver those answer nothing, so the operator
+    names resolvers instead (comma-separated IP addresses), or writes `host`
+    to pin none: the sandbox's embedded resolver then forwards to the Docker
+    daemon's, which follows the host's network. An entry that is not an IP
+    address would stop every sandbox from starting, so it is dropped, and a
+    value with none left is the default.
+    """
+    import ipaddress
+    value = (raw or "").strip()
+    if value.lower() == "host":
+        return ()
+    kept = []
+    for item in value.split(","):
+        try:
+            kept.append(str(ipaddress.ip_address(item.strip())))
+        except ValueError:
+            continue
+    return tuple(dict.fromkeys(kept)) or DEFAULT_DNS
+
+
+DNS = sandbox_dns(os.environ.get("KALI_SANDBOX_DNS"))
 RESTART_POLICY = MappingProxyType({"Name": "no"})
 
 HEALTH_PROBE_PORTS = (8000, 8002, 8003, 8004, 8005, 8013, 8015, 8016)

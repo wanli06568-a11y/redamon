@@ -599,6 +599,10 @@ services:
       KALI_SANDBOX_MAX_CONCURRENT: ${KALI_SANDBOX_MAX_CONCURRENT:-}
       KALI_SANDBOX_PORT_POOL: ${KALI_SANDBOX_PORT_POOL:-}
       KALI_SANDBOX_PORT_HOLD_HOURS: ${KALI_SANDBOX_PORT_HOLD_HOURS:-}
+      # Resolvers for spawned sandboxes and for puredns, both optional; see
+      # .env.example. Unset, each keeps the resolvers it always used.
+      KALI_SANDBOX_DNS: ${KALI_SANDBOX_DNS:-}
+      REDAMON_RECON_RESOLVERS: ${REDAMON_RECON_RESOLVERS:-}
       # Existing knob, now applied to each person's sandbox terminal.
       TERMINAL_MAX_SESSIONS: ${TERMINAL_MAX_SESSIONS:-}
       # Inbound API auth: the orchestrator validates this on every request (except

@@ -1328,6 +1328,31 @@ def _refresh_shared_resolvers(src: Path, shared: Path) -> None:
         print(f"[!][Puredns] Could not refresh the shared resolver list: {e}")
 
 
+def _operator_resolvers() -> list:
+    """The resolvers an operator names for puredns in REDAMON_RECON_RESOLVERS,
+    comma-separated IP addresses, deduplicated in order.
+
+    Behind a VPN that answers DNS only on its own resolver, the bundled public
+    list and puredns' default trusted resolvers are all unreachable, and the
+    validation step then rejects every name ("No valid domains remaining").
+    Empty or unset, puredns runs as it always has. An entry that is not an IP
+    address is dropped and counted, never written into the resolver file.
+    """
+    import ipaddress
+    kept, dropped = [], 0
+    for item in os.environ.get("REDAMON_RECON_RESOLVERS", "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            kept.append(str(ipaddress.ip_address(item)))
+        except ValueError:
+            dropped += 1
+    if dropped:
+        print(f"[!][Puredns] REDAMON_RECON_RESOLVERS: ignored {dropped} entr{'y' if dropped == 1 else 'ies'} that are not IP addresses")
+    return list(dict.fromkeys(kept))
+
+
 # Why puredns was meant to run and did not, as the coverage note words it.
 _PUREDNS_SKIP_REASONS = {
     "breaker_open": "paused after repeated failures",
@@ -1401,11 +1426,25 @@ def run_puredns_resolve(subdomains: list, domain: str, settings: dict = None) ->
     output_file = data_dir / f"puredns_output_{domain}_{run_id}.txt"
     resolver_src = Path("/app/recon/data/resolvers.txt")
     resolver_shared = data_dir / "resolvers.txt"
+    # The operator's list is this run's own file: the shared list is every
+    # scan's, and replacing it would outlive this run.
+    operator_resolvers = _operator_resolvers()
+    operator_file = data_dir / f"puredns_resolvers_{domain}_{run_id}.txt"
 
-    _refresh_shared_resolvers(resolver_src, resolver_shared)
-    if not resolver_shared.exists():
-        print(f"[!][Puredns] No resolver list found — skipping")
-        return _puredns_skipped(subdomains, "no_resolvers")
+    if operator_resolvers:
+        operator_file.write_text("\n".join(operator_resolvers) + "\n", encoding="utf-8")
+        resolver_args = ['-r', f'/data/{operator_file.name}',
+                         # puredns checks names again against a SEPARATE trusted
+                         # list, public resolvers by default, which the same VPN
+                         # blocks: both lists are the operator's.
+                         '--resolvers-trusted', f'/data/{operator_file.name}']
+        print(f"[*][Puredns] Using the {len(operator_resolvers)} resolver(s) set in REDAMON_RECON_RESOLVERS")
+    else:
+        _refresh_shared_resolvers(resolver_src, resolver_shared)
+        if not resolver_shared.exists():
+            print(f"[!][Puredns] No resolver list found — skipping")
+            return _puredns_skipped(subdomains, "no_resolvers")
+        resolver_args = ['-r', '/data/resolvers.txt']
 
     # Write input subdomain list
     with open(input_file, 'w') as f:
@@ -1416,7 +1455,7 @@ def run_puredns_resolve(subdomains: list, domain: str, settings: dict = None) ->
         '-v', f'{data_dir}:/data',
         docker_image,
         'resolve', f'/data/{input_file.name}',
-        '-r', '/data/resolvers.txt',
+        *resolver_args,
         '--write', f'/data/{output_file.name}',
         '-q',
     ]
@@ -1465,7 +1504,7 @@ def run_puredns_resolve(subdomains: list, domain: str, settings: dict = None) ->
         return _puredns_skipped(subdomains, "error")
     finally:
         # Cleanup temp files (may be root-owned from Docker)
-        for tmp in [input_file, output_file]:
+        for tmp in [input_file, output_file] + ([operator_file] if operator_resolvers else []):
             try:
                 tmp.unlink(missing_ok=True)
             except PermissionError:

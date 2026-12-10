@@ -4815,7 +4815,7 @@ fields:
     traffic: active
     roe_capped: false
     mcp: never
-    validator: free_text
+    validator: project_file
     deny_reason: upload-managed
     group: not-tuning
     written_by: "/api/js-recon/[projectId]/custom-files"
@@ -4830,7 +4830,7 @@ fields:
     traffic: active
     roe_capped: false
     mcp: never
-    validator: free_text
+    validator: project_file
     deny_reason: upload-managed
     group: not-tuning
     written_by: "/api/js-recon/[projectId]/custom-files"
@@ -4845,7 +4845,7 @@ fields:
     traffic: active
     roe_capped: false
     mcp: never
-    validator: free_text
+    validator: project_file
     deny_reason: upload-managed
     group: not-tuning
     written_by: "/api/js-recon/[projectId]/custom-files"
@@ -4859,7 +4859,7 @@ fields:
     traffic: active
     roe_capped: false
     mcp: never
-    validator: free_text
+    validator: project_file
     deny_reason: upload-managed
     group: wordlist
     written_by: "/api/js-recon/[projectId]/custom-files"
@@ -4874,7 +4874,7 @@ fields:
     traffic: active
     roe_capped: false
     mcp: never
-    validator: free_text
+    validator: project_file
     deny_reason: upload-managed
     group: not-tuning
     written_by: "/api/js-recon/[projectId]/custom-files"
@@ -5176,7 +5176,7 @@ fields:
     traffic: active
     roe_capped: false
     mcp: never
-    validator: free_text
+    validator: project_file_name
     deny_reason: upload-managed
     group: wordlist
     written_by: "/api/js-recon/[projectId]/upload"
@@ -10038,9 +10038,14 @@ fields:
     coerce: strip_list
     group: scope
     meaning: >-
-      Hosts seeded into the scan in addition to whatever discovery finds. Part of
-      the engagement scope, so it is write-once. Empty entries are dropped and
-      every entry is whitespace-stripped at load.
+      The single-domain target's subdomain prefixes, each stored with a trailing
+      dot ("www.", "eu.api."); the entry "." is the target name itself. Empty
+      means every subdomain discovery finds, and NOT the target name unless "."
+      is listed. With any prefix listed only those names are scanned and
+      subdomain discovery is skipped. The project form starts a new project with
+      "."; a project created over the API or MCP gets exactly the list it sends.
+      Part of the engagement scope, so it is write-once. Empty entries are
+      dropped and every entry is whitespace-stripped at load.
   subdomainTakeoverEnabled:
     tool: takeover
     runtime_key: "SUBDOMAIN_TAKEOVER_ENABLED"

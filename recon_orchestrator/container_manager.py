@@ -153,6 +153,14 @@ def _governor_overrides() -> dict:
     return {k: os.environ[k] for k in GOVERNOR_KNOBS if (os.environ.get(k) or "").strip()}
 
 
+def _recon_resolver_overrides() -> dict:
+    """The operator's puredns resolvers, forwarded to a recon container only
+    when set, so an unset knob leaves puredns exactly as it always ran
+    (domain_recon._operator_resolvers)."""
+    val = (os.environ.get("REDAMON_RECON_RESOLVERS") or "").strip()
+    return {"REDAMON_RECON_RESOLVERS": val} if val else {}
+
+
 def sibling_host_path(host_path: str, name: str) -> str:
     """Return the sibling ``name`` of ``host_path`` on the DOCKER HOST filesystem.
 
@@ -1451,6 +1459,7 @@ class ContainerManager:
                     **_urlscan_lab_overrides(project_id),
                     **_secret_hmac_env(),
                     **_governor_overrides(),
+                    **_recon_resolver_overrides(),
                     "RECON_RUN_ID": recon_run_id,
                     # Scan Timeline telemetry only (see start_recon docstring).
                     "SCAN_MODE": scan_mode or "",
@@ -2890,6 +2899,7 @@ class ContainerManager:
                     **_urlscan_lab_overrides(project_id),
                     **_secret_hmac_env(),
                     **_governor_overrides(),
+                    **_recon_resolver_overrides(),
                     "UPDATE_GRAPH_DB": "true",
                     "HOST_RECON_OUTPUT_PATH": f"{recon_path}/output",
                     # Required for nuclei custom-template support: build_nuclei_command
