@@ -81,7 +81,9 @@ UPDATE_PENDING_FILE="$SCRIPT_DIR/.update-pending"
 # leak past down/clean/purge — and hold the capture_* volumes purge tries to drop.
 SPAWNED_CONTAINER_NAME_FILTERS=(--filter "name=redamon-ai-attack-" --filter "name=redamon-local-llm" --filter "name=redamon-codefix-" --filter "name=redamon-capture-proxy" --filter "name=redamon-traffic-ingest")
 # The on-demand local LLM image (pulled at runtime, not built) + its models volume.
-LOCAL_LLM_IMAGE="${LOCAL_LLM_IMAGE:-ollama/ollama:latest}"
+# By digest, like every image (versions/pins.json); compose and the orchestrator
+# name the same one.
+LOCAL_LLM_IMAGE="${LOCAL_LLM_IMAGE:-ollama/ollama@sha256:8079c3b9ed3c128e1eb2f5f59157f5ad895b7050eb8a9fcd4c06f496b282c3fd}"
 LOCAL_LLM_VOLUME="${LOCAL_LLM_VOLUME:-redamon_llm_models}"
 
 # Colors
@@ -464,8 +466,7 @@ preflight_disk_gate() {
         error "Not enough disk space for the ${what}: ${free}GB free on ${path}, need ~${required_gb}GB."
         error "RedAmon's images total ~70GB on disk and the build needs working room on top."
         error "Reclaim space, then re-run:"
-        error "    docker builder prune -af     # build cache (usually the biggest win)"
-        error "    docker image prune -af       # unused images"
+        error "    ./redamon.sh prune           # unused build cache and old image versions"
         error "    docker system df             # see what is actually using space"
         error "Override with REDAMON_SKIP_DISK_GATE=1 (the build may then fail part-way)."
         return 1
@@ -476,7 +477,7 @@ preflight_disk_gate() {
     local comfortable=$(( required_gb + required_gb / 2 ))
     if [[ "$free" -lt "$comfortable" ]]; then
         warn "Disk is tight: ${free}GB free on ${path} (~${comfortable}GB recommended for the ${what})."
-        warn "  Free some space soon: docker builder prune -af"
+        warn "  Free some space soon: ./redamon.sh prune"
     fi
     return 0
 }
@@ -1293,6 +1294,126 @@ prune_stale_build_cache() {
     reclaimed="$(printf '%s\n' "$out" | awk '/^Total:/ {print $NF}' | tail -1)"
     if [[ -n "$reclaimed" && "$reclaimed" != "0B" ]]; then
         info "Reclaimed ${reclaimed} of stale build cache (disable: REDAMON_NO_AUTO_PRUNE=1)"
+    fi
+    return 0
+}
+
+# The images RedAmon runs but never builds (versions/pins.json, kind "image": the
+# recon tools, GVM, Postgres, Neo4j, Ollama, the alpine helper) are pulled by digest,
+# so they carry no tag. Docker's classic image store (overlay2) counts an untagged
+# image as dangling, and `docker image prune` deletes it whenever no container uses
+# it: between scans that is every recon tool, so each build's cleanup deleted them
+# and the next scan downloaded them again. The containerd store keeps them, and also
+# keeps every version a pin bump supersedes, since its old digest still names it.
+# Hence a local tag on each pinned image before any prune, and the superseded
+# digest-only versions removed by name.
+PINNED_IMAGE_TAG="redamon-pinned"
+
+# One line per pinned runtime image: <repo> TAB <digest> TAB <floating ref> TAB <group>.
+# The floating ref is the upstream tag the pin tracks, which is what install pulled
+# before the images were pinned. Fails, printing nothing, without python3 or the pins.
+_pinned_runtime_images() {
+    local pins="$SCRIPT_DIR/versions/pins.json"
+    [[ -f "$pins" ]] && command -v python3 >/dev/null 2>&1 || return 1
+    python3 - "$pins" <<'PY'
+import json, re, sys
+try:
+    with open(sys.argv[1]) as f:
+        pins = json.load(f)["pins"]
+except Exception:
+    sys.exit(1)
+rows = 0
+for pin in pins.values():
+    track = str(pin.get("track", ""))
+    if pin.get("kind") != "image" or not track.startswith("docker-tag "):
+        continue
+    floating = track[len("docker-tag "):].strip()
+    repo, sep, tag = floating.rpartition(":")
+    digest = str(pin.get("values", {}).get("digest", ""))
+    if not sep or "/" in tag or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        continue
+    print(f"{repo}\t{digest}\t{floating}\t{pin.get('group', '')}")
+    rows += 1
+sys.exit(0 if rows else 1)
+PY
+}
+
+# Tag each pinned image this host has as <repo>:redamon-pinned. When a release bumps
+# a pin the tag moves to the new digest once that is pulled, which leaves the old
+# version to the prune (classic store) or to _remove_superseded_pinned_images.
+_protect_pinned_images() {
+    local pins repo digest _rest
+    pins="$(_pinned_runtime_images)" || return 1
+    while IFS=$'\t' read -r repo digest _rest; do
+        docker image inspect "$repo@$digest" >/dev/null 2>&1 || continue
+        docker tag "$repo@$digest" "$repo:$PINNED_IMAGE_TAG" >/dev/null 2>&1 || true
+    done <<< "$pins"
+    return 0
+}
+
+# Older versions of a pinned image that only a digest names: what a pin bump leaves on
+# the containerd store. The classic store lists none of them here; its prune removes
+# them. Library images (alpine, postgres, neo4j) are skipped because other projects on
+# the host pull them too, and `docker rmi` refuses an image a container uses.
+_remove_superseded_pinned_images() {
+    local pins listing repo digest old _rest
+    pins="$(_pinned_runtime_images)" || return 0
+    listing="$(docker images --digests --format '{{.Repository}} {{.Tag}} {{.Digest}}' 2>/dev/null)" || return 0
+    while IFS=$'\t' read -r repo digest _rest; do
+        [[ "$repo" == */* ]] || continue
+        while IFS= read -r old; do
+            [[ -n "$old" ]] || continue
+            docker rmi "$repo@$old" >/dev/null 2>&1 || true
+        done < <(awk -v r="$repo" -v keep="$digest" \
+                     '$1 == r && $2 == "<none>" && $3 ~ /^sha256:/ && $3 != keep {print $3}' <<< "$listing")
+    done <<< "$pins"
+    return 0
+}
+
+# Dangling images, after a build. Without the pin list it cannot tell a pinned image
+# from a leftover, so it removes nothing.
+prune_dangling_images() {
+    if ! _protect_pinned_images; then
+        info "Old image versions kept: reading versions/pins.json needs python3."
+        return 0
+    fi
+    _remove_superseded_pinned_images
+    docker image prune -f >/dev/null 2>&1 || true
+}
+
+# Before the images were pinned, install pulled the recon tools and GVM by a floating
+# tag (projectdiscovery/nuclei:latest, gvmd:stable). They run by digest now, so those
+# copies are never used again, and a tagged image is never dangling. Library images
+# are left alone as above. Returns 1 while a container still uses one of them.
+UNPINNED_IMAGES_MARKER="$SCRIPT_DIR/.unpinned-images-removed"
+_remove_unpinned_images() {
+    local pins repo digest floating group left=0 removed=0
+    pins="$(_pinned_runtime_images)" || return 1
+    # A floating copy that IS the pinned digest then only loses its old tag.
+    _protect_pinned_images || return 1
+    while IFS=$'\t' read -r repo digest floating group; do
+        [[ "$group" == recon-tools || "$group" == gvm ]] || continue
+        [[ "$repo" == */* ]] || continue
+        docker image inspect "$floating" >/dev/null 2>&1 || continue
+        if docker rmi "$floating" >/dev/null 2>&1; then
+            removed=$((removed + 1))
+        else
+            left=$((left + 1))
+        fi
+    done <<< "$pins"
+    if [[ "$removed" -gt 0 ]]; then
+        info "Removed ${removed} tool image(s) pulled by tag before versions were pinned."
+    fi
+    [[ "$left" -eq 0 ]]
+}
+
+# Once per checkout, after install or update has recreated the containers on the
+# pinned images. The marker waits until no container uses an old copy any more.
+_remove_unpinned_images_once() {
+    [[ -f "$UNPINNED_IMAGES_MARKER" || "${REDAMON_NO_AUTO_PRUNE:-}" == "1" ]] && return 0
+    command -v docker >/dev/null 2>&1 || return 0
+    if _remove_unpinned_images; then
+        touch "$UNPINNED_IMAGES_MARKER" 2>/dev/null || true
     fi
     return 0
 }
@@ -3386,24 +3507,40 @@ _recon_tool_images() {
     done < <(sed -n '/^IMAGES=(/,/^)/s/^[[:space:]]*"\([^"]*\)".*/\1/p' "$SCRIPT_DIR/recon/entrypoint.sh")
 }
 
+# Every local reference to an image whose repository matches the regex $1:
+# repo:tag, or repo@digest for an image pulled by digest only, which Docker lists
+# with the tag <none> (compose pulls every pinned `name:tag@sha256:` that way).
+_image_refs_matching() {
+    docker images --digests --format '{{.Repository}} {{.Tag}} {{.Digest}}' \
+        | awk -v re="$1" '$1 ~ re {
+              if ($2 != "<none>") print $1 ":" $2
+              else if ($3 != "<none>") print $1 "@" $3
+          }' \
+        | sort -u
+}
+
+# The tags _protect_pinned_images added, on whatever repository.
+_pinned_tag_refs() {
+    docker images --format '{{.Repository}} {{.Tag}}' 2>/dev/null \
+        | awk -v t="$PINNED_IMAGE_TAG" '$2 == t {print $1 ":" $2}' \
+        | sort -u
+}
+
+# The locally built images, the Greenbone images, the recon tool images
+# recon/entrypoint.sh pulls, the on-demand Ollama image the orchestrator
+# pulls for the AI Attack Surface judge, and every redamon-pinned tag: on the
+# classic store `docker rmi repo@digest` only untags while that tag names the
+# image. `docker rmi` runs here, not under xargs, so a test's `docker` stub is
+# the one called.
 remove_redamon_images() {
-    # Remove locally-built redamon images
-    docker images --format '{{.Repository}}:{{.Tag}}' \
-        | grep '^redamon-' \
-        | xargs -r docker rmi 2>/dev/null || true
-
-    # Remove GVM / Greenbone images
-    docker images --format '{{.Repository}}:{{.Tag}}' \
-        | grep 'registry.community.greenbone.net' \
-        | xargs -r docker rmi 2>/dev/null || true
-
-    # Remove the recon tool images (pulled at runtime by recon/entrypoint.sh) and
-    # the on-demand local LLM (Ollama) the orchestrator pulls for the AI Attack
-    # Surface judge/attacker.
     local img
     while IFS= read -r img; do
         docker rmi "$img" 2>/dev/null || true
-    done < <(_recon_tool_images; printf '%s\n' "$LOCAL_LLM_IMAGE")
+    done < <(_image_refs_matching '^redamon-'
+             _image_refs_matching '^registry\.community\.greenbone\.net/'
+             _recon_tool_images
+             printf '%s\n' "$LOCAL_LLM_IMAGE"
+             _pinned_tag_refs)
 }
 
 pull_gvm_images() {
@@ -3994,7 +4131,7 @@ cmd_install() {
     # container, and at this point in install NOTHING is running yet -- it would
     # delete the whole tool set that was just built (tool images are build-only and
     # never run) and the core images too, immediately after paying for them.
-    docker image prune -f >/dev/null 2>&1 || true
+    prune_dangling_images
 
     # AFTER the tool build: the sync runs inside the analyzer image, so calling
     # it earlier silently skipped on a fresh install and left the offline OSV
@@ -4032,6 +4169,7 @@ cmd_install() {
     plugins_converge || exit 1
     # Every image was just built from this checkout, which finishes any stopped update.
     rm -f "$UPDATE_PENDING_FILE"
+    _remove_unpinned_images_once
 
     # Show "ready" banner before the KB prompt so the user knows the app
     # is already usable (they can Ctrl+C the KB question and start working).
@@ -4477,9 +4615,6 @@ cmd_update() {
             else
                 _ensure_pentest_net
                 _update_apply_env
-                # A completed update, so the daily Metasploit refresh too: sandboxes
-                # run with Metasploit's own auto-update off.
-                _kali_msf_refresh
             fi
             return
         fi
@@ -4659,7 +4794,7 @@ cmd_update() {
 
     # Clean up dangling images left by rebuilds
     if [[ ${#rebuild_core[@]} -gt 0 || ${#rebuild_tools[@]} -gt 0 ]]; then
-        docker image prune -f >/dev/null 2>&1 || true
+        prune_dangling_images
     fi
 
     # Only now: the images are built and the operator has not said no, so an update
@@ -4797,8 +4932,6 @@ cmd_update() {
         exit 1
     fi
 
-    [[ "$kali_build_failed" == true ]] || _kali_msf_refresh   # not a third build of what just failed twice
-
     echo ""
     if [[ "$kali_build_failed" != true ]]; then
         success "Updated to v${new_version}!"
@@ -4828,6 +4961,7 @@ cmd_update() {
 
     _urlscan_backfill_once
     _old_page_cache_volume_remove_once
+    _remove_unpinned_images_once
 
     # HTTP Traffic Capture. Order matters, and it is the reverse of what it looks
     # like: the capture pair is spawned BY THE ORCHESTRATOR, so it must be
@@ -4857,27 +4991,6 @@ cmd_update() {
         error "  Once it builds, run ./redamon.sh update again: it builds the image and finishes this update."
         exit 1
     fi
-}
-
-# Per-user sandboxes start with Metasploit's auto-update off and take its modules
-# from the Kali image, so an update refreshes them at most once a day: when the
-# image's redamon.msf_refresh label is not today's UTC date, only the image's last
-# layers are rebuilt with today's stamp (mcp/kali-sandbox/Dockerfile). The stamp is
-# made here, exported for that one build and written nowhere; an MSF_REFRESH_STAMP
-# in .env or the environment is never used, and the label is only compared with it.
-# Outside rebuild_tools, so it never raises the update's full-build disk gate, and
-# best-effort like the capture rebuild: a failed build keeps the image it had.
-_kali_msf_refresh() {
-    local stamp label
-    stamp="$(date -u +%Y%m%d)"
-    label="$(docker image inspect -f '{{ index .Config.Labels "redamon.msf_refresh" }}' \
-        redamon-kali-sandbox:latest 2>/dev/null)" || return 0
-    [[ "$label" == "$stamp" ]] && return 0
-    info "Refreshing the Metasploit modules of the Kali sandbox image (once a day)..."
-    if ! MSF_REFRESH_STAMP="$stamp" compose_build --profile tools build kali-sandbox; then
-        warn "The Metasploit refresh of the Kali sandbox image failed; sandboxes keep the current image. The next update retries it."
-    fi
-    return 0
 }
 
 # Populate the offline OSV database volume (supply-chain feature). Lazy and
@@ -5233,7 +5346,7 @@ cmd_up() {
     local disk_warn_gb; disk_warn_gb="$(_disk_reserve_gb "$(_docker_disk_path)")"
     if [[ -n "$free_gb" && "$free_gb" -lt "$disk_warn_gb" ]]; then
         warn "Only ${free_gb}GB free on the Docker filesystem (want ~${disk_warn_gb}GB). Scans and the database need room."
-        warn "  Reclaim space with: docker builder prune -af"
+        warn "  Reclaim space with: ./redamon.sh prune"
         # Below the absolute floor this stops being advisory: Postgres and Neo4j
         # fail hard when the filesystem fills under them, and a scan writing into
         # a volume is how that happens.
@@ -5358,6 +5471,61 @@ cmd_clean() {
     success "All RedAmon containers and images removed. Volumes preserved."
     echo ""
     info "To reinstall: ./redamon.sh install"
+}
+
+# On demand, for a small disk: the cleanup install and update run after a build, plus
+# the build cache that a failed build or a hand-run `docker compose build` left
+# (prune_stale_build_cache runs only after redamon.sh's own build succeeds). Plain
+# `builder prune`, never `-a`: what `-a` adds is the cache of the images' own layers,
+# which stay on disk anyway, so it frees nothing more and makes the next build cold.
+cmd_prune() {
+    local yes=false
+    case "${1:-}" in
+        "") ;;
+        -y|--yes) yes=true ;;
+        *) error "Unknown option: $1 (usage: ./redamon.sh prune [--yes])"; exit 1 ;;
+    esac
+    if ! docker info >/dev/null 2>&1; then
+        error "Docker is not running."
+        exit 1
+    fi
+
+    info "This removes what RedAmon does not need to run:"
+    echo "    - Docker build cache that is not part of an image (left by a failed or hand-run build)"
+    echo "    - old versions of RedAmon's images, and tool images pulled by tag before versions were pinned"
+    info "Running services, your data and the images RedAmon runs are kept."
+    warn "The build cache belongs to the whole Docker host: other projects' unused cache goes too."
+    warn "If an install or update failed, its retry builds from the start."
+    if [[ "$yes" != true ]]; then
+        local confirm=""
+        read -erp "Continue? [y/N] " confirm || true
+        if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+            info "Cancelled."
+            return 0
+        fi
+    fi
+
+    local path before after images_out="" cache_out="" images_total cache_total
+    path="$(_docker_disk_path)"
+    before="$(_disk_free_gb "$path")"
+    if _protect_pinned_images; then
+        _remove_superseded_pinned_images
+        if _remove_unpinned_images; then
+            touch "$UNPINNED_IMAGES_MARKER" 2>/dev/null || true
+        fi
+        images_out="$(docker image prune -f 2>/dev/null)" || true
+    else
+        warn "Old image versions kept: reading versions/pins.json needs python3."
+    fi
+    cache_out="$(docker builder prune -f 2>/dev/null)" || true
+    after="$(_disk_free_gb "$path")"
+
+    images_total="$(awk -F': *' '/^Total reclaimed space:/ {print $2}' <<< "$images_out" | tail -1)"
+    cache_total="$(awk '/^Total:/ {print $NF}' <<< "$cache_out" | tail -1)"
+    success "Build cache freed: ${cache_total:-0B}. Dangling images freed: ${images_total:-0B}."
+    if [[ -n "$before" && -n "$after" ]]; then
+        info "Free on ${path}: ${after}GB (was ${before}GB)."
+    fi
 }
 
 cmd_purge() {
@@ -5848,6 +6016,8 @@ cmd_help() {
     echo -e "  ${GREEN}up dev${NC}           Start in dev mode (hot-reload, auto-detects GVM mode)"
     echo -e "  ${GREEN}down${NC}             Stop services (preserves data)"
     echo -e "  ${GREEN}clean${NC}            Remove containers and images (keeps data)"
+    echo -e "  ${GREEN}prune${NC}            Free disk: unused build cache and old image versions; keeps data, running"
+    echo -e "                   services and the images RedAmon runs (--yes: no prompt)"
     echo -e "  ${GREEN}purge${NC}            Remove everything including all data"
     echo -e "  ${GREEN}status${NC}           Show running services, version, GVM, and KB state"
     echo -e "  ${GREEN}migrate-layout${NC}   Move data left at pre-6.9 paths (runs automatically on update/up)"
@@ -5859,6 +6029,9 @@ cmd_help() {
     echo -e "  ${GREEN}supply-chain-sync [ecos]${NC}  Populate the offline OSV DB (default: npm; e.g. 'npm PyPI Go')"
     echo -e "  ${GREEN}sca-intel-sync [--force|--seed-only]${NC}  Populate the supply-chain incident intel (supplychainattack.org; --seed-only installs the bundled offline copy, no network)"
     echo -e "  ${GREEN}test [tier]${NC}      Run the test suite: unit (default) | integration | live | all | coverage"
+    echo -e "  ${GREEN}versions${NC}         List every pinned image, tool and lock this checkout installs (--group, --json, --kali-drift)"
+    echo -e "  ${GREEN}verify${NC}           Check that the code, the built images and the running containers match the pins"
+    echo -e "                   (--static: no Docker; --tag pinned: inspect redamon-*:pinned)"
     echo -e "  ${GREEN}help${NC}             Show this help message"
     echo ""
     echo -e "${BOLD}Examples:${NC}"
@@ -5871,13 +6044,38 @@ cmd_help() {
     echo "  ./redamon.sh update --preview # See what an update changes for accounts; pulls and builds, restarts nothing"
     echo "  ./redamon.sh up               # Start after reboot"
     echo "  ./redamon.sh up dev           # Dev mode with hot-reload (auto-detects GVM)"
+    echo "  ./redamon.sh prune            # Free disk space RedAmon does not need"
     echo "  ./redamon.sh create-admin     # Create the admin login (or reset it)"
     echo "  ./redamon.sh reset-password   # Reset a user's password"
     echo "  ./redamon.sh set-root a@b.c   # Make a@b.c the instance's Root"
     echo "  ./redamon.sh kb build lite    # Build Knowledge Base"
     echo "  ./redamon.sh kb update        # Refresh all KB sources"
     echo "  ./redamon.sh kb stats         # Show KB chunk counts"
+    echo "  ./redamon.sh versions         # What this checkout pins (images, tools, locks)"
+    echo "  ./redamon.sh verify           # Built and running images match the pins?"
     echo ""
+}
+
+# ---------------------------------------------------------------------------
+# Pinned versions (versions/pins.json; docs/readmes/README.VERSIONS.md)
+# ---------------------------------------------------------------------------
+# install and update build and pull only what this checkout pins; these two
+# commands only read. `versions` needs python3 alone, `verify` also asks Docker
+# what is built, pulled and running.
+_versions_need_python() {
+    command -v python3 >/dev/null 2>&1 && return 0
+    error "python3 is needed for this command (its standard library only)"
+    return 1
+}
+
+cmd_versions() {
+    _versions_need_python || return 1
+    python3 "$SCRIPT_DIR/versions/report.py" "$@"
+}
+
+cmd_verify() {
+    _versions_need_python || return 1
+    python3 "$SCRIPT_DIR/versions/verify.py" "$@"
 }
 
 # ---------------------------------------------------------------------------
@@ -5960,6 +6158,9 @@ _test_missing_input() {
 _test_run_section() {
     local name="$1" image="$2" workdir="$3" pypath="$4" testpaths="$5" covpkg="$6" exclude="$7"
     local tier="$8"
+    # REDAMON_TEST_IMAGE_TAG runs the gate against another build of every section
+    # (e.g. images built as :pinned beside the running :latest stack).
+    [[ "$image" == *:* ]] || image="$image:${REDAMON_TEST_IMAGE_TAG:-latest}"
     if ! docker image inspect "$image" >/dev/null 2>&1; then
         _test_missing_input "$name" "$image is not built" \
             "./redamon.sh install  (or: docker compose build ${image#redamon-})" "$tier"
@@ -6229,7 +6430,7 @@ _env_note_retired_kali_keys() {
         grep -qE "^[[:space:]]*(export[[:space:]]+)?${key}=[[:space:]]*[^[:space:]]" "$env_file" 2>/dev/null || continue
         case "$key" in
             *_HOST_PORT|MCP_*_PORT) why="it moved a port of the shared Kali container, and no person's sandbox publishes that port" ;;
-            MSF_AUTO_UPDATE|NUCLEI_AUTO_UPDATE) why="a sandbox never updates itself: update refreshes the Kali image's Metasploit daily and the orchestrator the shared nuclei templates" ;;
+            MSF_AUTO_UPDATE|NUCLEI_AUTO_UPDATE) why="a sandbox never updates itself: its Metasploit modules are the Kali image's, built from the pinned versions, and the orchestrator updates the shared nuclei templates" ;;
             MSF_PROJECT_LEASE_IDLE_S) why="each person's Kali sandbox has a fixed environment, with the default handover time" ;;
             *) why="each person's Kali sandbox has fixed limits and no mode switch" ;;
         esac
@@ -6281,18 +6482,13 @@ _kali_image_tag_once() {
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
 cd "$SCRIPT_DIR"
 
-# The Kali image's Metasploit refresh stamp is _kali_msf_refresh's alone. Set empty
-# here, it outranks a value in .env or the caller's environment for every other
-# build compose runs (the build argument is "${MSF_REFRESH_STAMP:-}").
-export MSF_REFRESH_STAMP=""
-
 # #163: clamp the plugin runner's `cpus:` cap to the host's core count for EVERY
 # command that can touch Docker. Done here rather than inside each command
 # because `install`, `update` and the password/KB helpers all reach
 # `docker compose up` by different routes, and a cap above the core count
 # aborts the whole `up`. `help` is excluded so it stays offline.
 case "${1:-help}" in
-    help|--help|-h) ;;
+    help|--help|-h|versions|verify) ;;
     *) export_cpu_caps ;;
 esac
 
@@ -6333,6 +6529,7 @@ case "${1:-help}" in
         [[ "${_REORG_MOVED:-0}" -eq 0 ]] && success "Layout is already up to date; nothing to migrate."
         ;;
     clean)   cmd_clean ;;
+    prune)   shift; cmd_prune "$@" ;;
     purge)   cmd_purge ;;
     status)  cmd_status ;;
     kb)
@@ -6356,6 +6553,8 @@ case "${1:-help}" in
     supply-chain-sync) shift; cmd_supply_chain_sync "$@" ;;
     sca-intel-sync) shift; cmd_sca_intel_sync "$@" ;;
     test)           shift; cmd_test "${1:-unit}" ;;
+    versions)       shift; cmd_versions "$@" ;;
+    verify)         shift; cmd_verify "$@" ;;
     help|--help|-h) cmd_help ;;
     *)
         error "Unknown command: $1"
