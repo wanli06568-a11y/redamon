@@ -556,6 +556,23 @@ _GVM_DATA_CONTAINERS=8
 # Over-committing here is safe in a way it would not be for a service: these are
 # one-shot containers that exit before any scan is admitted.
 _GVM_DATA_MIN_MB=512
+# gvmd's limit must also hold its import of the VT feed. With an empty VT table (a
+# first start, or a rebuild of gvmd's data) gvmd loads every VT from ospd-openvas
+# in one pass, beside its SCAP import. Measured in December 2026 (196,449 VTs, no
+# swap): 3661 MiB of cgroup memory at the peak of a first start, ~3.2 GiB for the
+# VT import alone, ~0.5 GiB at rest. gvmd's proportional share is below that on
+# every host under ~41 GB without swap: the kernel kills gvmd at its cap, gvmd
+# starts the import over, and the VT table stays empty for good while the
+# container looks healthy (#268). Like _GVM_DATA_MIN_MB this is set by the feed,
+# not by the host, so it binds on most real hosts. It is a floor on gvmd's
+# CEILING, applied after the burst and budgeted by the burst clamp, never a claim
+# on the guaranteed services budget: the peak lasts only as long as the import.
+# A first start was killed at 2710 MiB and finished at 4096 MiB with 435 MiB to
+# spare (and the peak counts page cache the kernel reclaims before it kills).
+# Raising it raises GVM's minimum host size (allocate_memory refuses a host whose
+# other services leave no room for it): 4608 would refuse a 10 GB VM. A feed
+# that outgrows it shows in `./redamon.sh status`, which names the pin that fixes it.
+_GVMD_MIN_MB=4096
 _MEM_SPEC_KB="KB_REFRESH:150:512:b"
 # The plugin runner (supervisor + one worker per plugin version). Its floor fits the
 # supervisor and one worker at rest; workers are also capped one by one with RLIMIT_AS
@@ -856,7 +873,7 @@ allocate_memory() {
     #
     # so `os + reserved + SUM(burst ceilings) <= MemTotal + swap` holds by
     # construction at every host size and every profile combination.
-    local reserved_total=0 burst_fair=0
+    local reserved_total=0 burst_fair=0 gvmd_fair=0
     for (( i = 0; i < n; i++ )); do
         case "${_ALLOC_TIERS[$i]}" in
             # TRANSIENT: one-shot containers that exit before the stack is in
@@ -866,16 +883,30 @@ allocate_memory() {
             # 24 MB and OOM-killed the feed copy (#176). Excluded from both sides
             # of the cushion equation.
             t) ;;
-            b) burst_fair=$(( burst_fair + _ALLOC_MB[i] )) ;;
+            b) burst_fair=$(( burst_fair + _ALLOC_MB[i] ))
+               [[ "${_ALLOC_NAMES[$i]}" == "GVMD" ]] && gvmd_fair="${_ALLOC_MB[$i]}" ;;
             *) reserved_total=$(( reserved_total + _ALLOC_MB[i] )) ;;
         esac
     done
-    local cushion max_burst
+    local cushion max_burst others gvmd_short=0
     local swap_mb; swap_mb="$(_swap_total_mb)"
     [[ "$swap_mb" =~ ^[0-9]+$ ]] || swap_mb=0   # never let an empty read poison the sum
     cushion=$(( total + swap_mb - os_mb - reserved_total ))
     if [[ "$burst_fair" -gt 0 && "$cushion" -gt 0 ]]; then
         max_burst=$(( cushion * 100 / burst_fair ))
+        # gvmd's ceiling is raised to _GVMD_MIN_MB after the burst. Where that raise
+        # binds, budget gvmd at the raised value: the other burst services share
+        # what is left, so the worst case still fits.
+        if [[ "$gvmd_fair" -gt 0 && $(( gvmd_fair * max_burst / 100 )) -lt "$_GVMD_MIN_MB" ]]; then
+            others=$(( burst_fair - gvmd_fair ))
+            if [[ "$others" -gt 0 && "$cushion" -gt "$_GVMD_MIN_MB" ]]; then
+                max_burst=$(( (cushion - _GVMD_MIN_MB) * 100 / others ))
+            else
+                max_burst=100
+            fi
+            # Below 100% even the bare shares do not fit beside the import.
+            gvmd_short=$(( others + _GVMD_MIN_MB - cushion ))
+        fi
         [[ "$max_burst" -lt 100 ]] && max_burst=100
         [[ "$burst_pct" -gt "$max_burst" ]] && burst_pct="$max_burst"
     fi
@@ -887,6 +918,9 @@ allocate_memory() {
         [[ "${_ALLOC_TIERS[$i]}" == "b" ]] && cur=$(( cur * burst_pct / 100 ))
         [[ "$cur" -gt "$blast_mb" ]] && cur="$blast_mb"
         [[ "$cur" -lt "$floor" ]] && cur="$floor"
+        # Never below what the VT feed import needs; the clamp above budgeted it.
+        # Not on the infeasible path, which hands out floors only.
+        [[ "${_ALLOC_NAMES[$i]}" == "GVMD" && "$cur" -lt "$_GVMD_MIN_MB" ]] && cur="$_GVMD_MIN_MB"
         _ALLOC_MB[$i]="$cur"
     done
 
@@ -900,6 +934,12 @@ allocate_memory() {
     if [[ "$pool_short" -gt 0 ]]; then
         _ALLOC_FEASIBLE=0
         _ALLOC_SHORTFALL_MB="$pool_short"
+    fi
+    # Nor a host where the other services, at their bare shares, leave no room for
+    # gvmd's VT import: GVM would start there and never import its feed.
+    if [[ "$gvmd_short" -gt 0 ]]; then
+        _ALLOC_FEASIBLE=0
+        _ALLOC_SHORTFALL_MB=$(( _ALLOC_SHORTFALL_MB + gvmd_short ))
     fi
 
     _mem_export_all
@@ -1299,7 +1339,7 @@ prune_stale_build_cache() {
 }
 
 # The images RedAmon runs but never builds (versions/pins.json, kind "image": the
-# recon tools, GVM, Postgres, Neo4j, Ollama, the alpine helper) are pulled by digest,
+# recon tools, Postgres, Neo4j, Ollama, the alpine helper) are pulled by digest,
 # so they carry no tag. Docker's classic image store (overlay2) counts an untagged
 # image as dangling, and `docker image prune` deletes it whenever no container uses
 # it: between scans that is every recon tool, so each build's cleanup deleted them
@@ -1367,7 +1407,33 @@ _remove_superseded_pinned_images() {
         done < <(awk -v r="$repo" -v keep="$digest" \
                      '$1 == r && $2 == "<none>" && $3 ~ /^sha256:/ && $3 != keep {print $3}' <<< "$listing")
     done <<< "$pins"
+    _remove_dropped_pin_copies "$pins" "$listing"
     return 0
+}
+
+# An image whose pin was dropped keeps the redamon-pinned tag an earlier release gave
+# it, and that tag would hold its old copy on disk for good: the GVM images, pinned by
+# digest in 8.0.5 and 8.0.6 and pulled by tag again since Greenbone's registry deletes
+# old digests (#271). The tag goes, and so do the repo's digest-only copies, except a
+# digest a current tag also names. `docker rmi` refuses a copy a container still uses.
+#   $1: _pinned_runtime_images' rows   $2: `docker images --digests` as "repo tag digest"
+_remove_dropped_pin_copies() {
+    local pins="$1" listing="$2" repo old dropped
+    dropped="$(awk -v t="$PINNED_IMAGE_TAG" '$2 == t {print $1}' <<< "$listing" | sort -u \
+               | grep -vxF -f <(cut -f1 <<< "$pins") || true)"
+    while IFS= read -r repo; do
+        [[ -n "$repo" ]] || continue
+        docker rmi "$repo:$PINNED_IMAGE_TAG" >/dev/null 2>&1 || true
+        [[ "$repo" == */* ]] || continue
+        while IFS= read -r old; do
+            [[ -n "$old" ]] || continue
+            docker rmi "$repo@$old" >/dev/null 2>&1 || true
+        done < <(awk -v r="$repo" -v t="$PINNED_IMAGE_TAG" '
+                     $1 != r || $3 !~ /^sha256:/ {next}
+                     $2 == "<none>" || $2 == t {old[$3] = 1; next}
+                     {current[$3] = 1}
+                     END {for (d in old) if (!(d in current)) print d}' <<< "$listing" | sort)
+    done <<< "$dropped"
 }
 
 # Dangling images, after a build. Without the pin list it cannot tell a pinned image
@@ -1381,9 +1447,10 @@ prune_dangling_images() {
     docker image prune -f >/dev/null 2>&1 || true
 }
 
-# Before the images were pinned, install pulled the recon tools and GVM by a floating
-# tag (projectdiscovery/nuclei:latest, gvmd:stable). They run by digest now, so those
-# copies are never used again, and a tagged image is never dangling. Library images
+# Before the images were pinned, install pulled the recon tools by a floating tag
+# (projectdiscovery/nuclei:latest). They run by digest now, so those copies are never
+# used again, and a tagged image is never dangling. The GVM images run by tag again,
+# so their tagged copies are the live ones and are not listed here. Library images
 # are left alone as above. Returns 1 while a container still uses one of them.
 UNPINNED_IMAGES_MARKER="$SCRIPT_DIR/.unpinned-images-removed"
 _remove_unpinned_images() {
@@ -1392,7 +1459,7 @@ _remove_unpinned_images() {
     # A floating copy that IS the pinned digest then only loses its old tag.
     _protect_pinned_images || return 1
     while IFS=$'\t' read -r repo digest floating group; do
-        [[ "$group" == recon-tools || "$group" == gvm ]] || continue
+        [[ "$group" == recon-tools ]] || continue
         [[ "$repo" == */* ]] || continue
         docker image inspect "$floating" >/dev/null 2>&1 || continue
         if docker rmi "$floating" >/dev/null 2>&1; then
@@ -2583,28 +2650,44 @@ _refuse_stale_images() {
     return 0
 }
 
-# _stale_webapp_base <old head> <new head>. Nothing to pull (the two are equal), but
-# the webapp image was built for an earlier release: a manual `git pull`, which
-# leaves no marker. Sets STALE_WEBAPP_BASE to the commit that first wrote that
-# release into VERSION, so the update rebuilds everything changed since (a build from
-# a later commit of that release only makes the diff a superset). Empty when there
-# was something to pull, or the image's release is unknown or current; returns 1,
-# naming the rebuild, when that release is not in this checkout's history.
+# _stale_webapp_base <old head> <new head>. The webapp image was built for a release
+# older than the one the update starts from: a manual `git pull`, which leaves no
+# marker, before this update or instead of one. Sets STALE_WEBAPP_BASE to the commit
+# that first wrote that release into VERSION, so the update rebuilds everything
+# changed since (a build from a later commit of that release only makes the diff a
+# superset). Diffing from the old head alone left the images the manual pull changed
+# on the release before it. Empty when the image's release is unknown, current, or
+# the one the update starts from. With nothing to pull, a release not in this
+# checkout's history returns 1, naming the rebuild; with something pulled it only
+# warns, since the pull's own diff is still rebuilt.
 _stale_webapp_base() {
     STALE_WEBAPP_BASE=""
-    [[ "$1" == "$2" ]] || return 0
-    local have want commit=""
+    local have want from="" commit="" tip=HEAD
     have="$(_webapp_image_version)"
     want="$(get_version)"
     [[ -n "$have" && "$have" != "$want" ]] || return 0
+    if [[ "$1" != "$2" ]]; then
+        tip="$1"
+        from="$(git -C "$SCRIPT_DIR" show "$1:VERSION" 2>/dev/null | tr -d '[:space:]')" || from=""
+        [[ -n "$from" && "$have" != "$from" ]] || return 0
+    fi
     # Not `| head -n1`: under pipefail git's SIGPIPE would fail the whole lookup.
     commit="$(git -C "$SCRIPT_DIR" log --reverse --format=%H -G"^${have//./\\.}\$" -- VERSION 2>/dev/null)" || commit=""
     commit="${commit%%$'\n'*}"
     if [[ -n "$commit" ]] \
         && [[ "$(git -C "$SCRIPT_DIR" show "${commit}:VERSION" 2>/dev/null | tr -d '[:space:]')" == "$have" ]] \
-        && git -C "$SCRIPT_DIR" merge-base --is-ancestor "$commit" HEAD 2>/dev/null; then
-        info "Nothing to pull, but the webapp image was built for v${have}: rebuilding what changed since then."
+        && git -C "$SCRIPT_DIR" merge-base --is-ancestor "$commit" "$tip" 2>/dev/null; then
+        if [[ -n "$from" ]]; then
+            info "The webapp image was built for v${have}, before v${from} this update starts from: rebuilding what changed since v${have}."
+        else
+            info "Nothing to pull, but the webapp image was built for v${have}: rebuilding what changed since then."
+        fi
         STALE_WEBAPP_BASE="$commit"
+        return 0
+    fi
+    if [[ -n "$from" ]]; then
+        warn "The webapp image was built for v${have}, which is not an earlier release of this checkout:"
+        warn "  this update rebuilds only what changed since v${from}."
         return 0
     fi
     error "Nothing to pull, but the webapp image was built for v${have} and this checkout is v${want},"
@@ -2612,6 +2695,60 @@ _stale_webapp_base() {
     error "    REDAMON_VERSION=${want} docker compose build docker-broker recon-orchestrator agent webapp"
     error "    ./redamon.sh up"
     return 1
+}
+
+# _baked_files_differ <image|container> <ref> <scratch dir> (<path inside> <path in checkout>)...
+# True only when a file it could read differs from the checkout's: a missing image or
+# container, or one built before the file was baked into it, is not called stale.
+_baked_files_differ() {
+    local kind="$1" ref="$2" tmp="$3" from="" differs=1
+    shift 3
+    if [[ "$kind" == container ]]; then
+        from="$ref"
+    else
+        # --pull never: these images are built here, and a missing one must not be
+        # looked up on a registry under the same name.
+        from="$(docker create --pull never "$ref" 2>/dev/null)" || from=""
+    fi
+    [[ -n "$from" ]] || return 1
+    while [[ $# -ge 2 ]]; do
+        rm -f "$tmp/baked" "$tmp/baked.tar"
+        # As a tar on stdout, which the shell writes: a snap-confined docker client
+        # cannot write a path outside the home directory itself.
+        if [[ -f "$SCRIPT_DIR/$2" ]] && docker cp "$from:$1" - > "$tmp/baked.tar" 2>/dev/null \
+            && tar -xOf "$tmp/baked.tar" > "$tmp/baked" 2>/dev/null \
+            && ! cmp -s "$tmp/baked" "$SCRIPT_DIR/$2"; then
+            differs=0
+            break
+        fi
+        shift 2
+    done
+    [[ "$kind" == container ]] || docker rm -v "$from" >/dev/null 2>&1 || true
+    return "$differs"
+}
+
+# The services whose image bakes a file this checkout has changed since it was built.
+# A scan runs the checkout's recon code on the recon image's entrypoint and Python
+# packages, and the broker decides which tool images that code may run, so either one
+# built from other code fails scans (a refused tool image, a pull of a retired tag).
+# Read from the files, not a version label: a release that leaves them alone keeps an
+# older image current, and the diff `update` maps misses a manual pull or a build that
+# failed. The broker is read from its container first: a rebuilt image changes
+# nothing until the container is recreated. Prints the compose services.
+_stale_baked_services() {
+    local tmp stale=""
+    tmp="$(mktemp -d 2>/dev/null)" || return 0
+    if _baked_files_differ image redamon-recon:latest "$tmp" \
+            /app/entrypoint.sh recon/entrypoint.sh \
+            /app/.image-inputs/requirements.lock recon/requirements.lock; then
+        stale="recon"
+    fi
+    if _baked_files_differ container redamon-docker-broker "$tmp" /app/broker.py services/docker_broker/broker.py \
+        || _baked_files_differ image redamon-docker-broker:latest "$tmp" /app/broker.py services/docker_broker/broker.py; then
+        stale="${stale:+$stale }docker-broker"
+    fi
+    rm -rf "$tmp"
+    printf '%s' "$stale"
 }
 
 # Stops install, update and up on an engine the plugin networks cannot run on, before
@@ -3576,11 +3713,19 @@ remove_redamon_images() {
              _pinned_tag_refs)
 }
 
+# A pull error the same pull will hit again: the registry no longer serves the image,
+# or refuses it. Retrying one only adds minutes before the same failure (#271).
+_pull_error_is_permanent() {
+    grep -qiE 'not found|manifest unknown|denied|unauthorized|does not exist' <<< "$1"
+}
+
+# Returns 1, never exits, when an image could not be pulled: GVM comes from a registry
+# RedAmon does not control, and its callers still start the core services without it.
 pull_gvm_images() {
     # GVM images are large (~250MB each) and can fail with "unexpected EOF"
     # due to a known Docker+Go 1.24 bug (moby/moby#49513) and Greenbone
-    # registry instability. Pull individually with retries.
-    local max_retries=5
+    # registry instability. Pull individually, retrying an error that can pass.
+    local max_retries=5 svc
     local gvm_services
     gvm_services=$(docker compose config --services 2>/dev/null | grep '^gvm-')
 
@@ -3609,49 +3754,54 @@ pull_gvm_images() {
     fi
 
     info "Pulling GVM images (with retry)..."
-    local failed=()
-    for svc in $gvm_services; do
-        local attempt=1
-        while [[ $attempt -le $max_retries ]]; do
-            if docker compose pull "$svc" 2>/dev/null; then
+    local failed=() reasons=() attempt out reason eof=false permanent=false
+    # gvmd has no gvm- prefix.
+    for svc in $gvm_services gvmd; do
+        attempt=1
+        while true; do
+            if out="$(docker compose pull "$svc" 2>&1)"; then
                 break
             fi
-            if [[ $attempt -lt $max_retries ]]; then
-                warn "Pull failed for $svc (attempt $attempt/$max_retries), retrying..."
+            reason="$(grep -v '^[[:space:]]*$' <<< "$out" | tail -n1 || true)"
+            if _pull_error_is_permanent "$out"; then
+                permanent=true
+            elif [[ $attempt -lt $max_retries ]]; then
+                warn "Pull failed for $svc (attempt $attempt/$max_retries), retrying: ${reason:-no error message}"
                 sleep 5
+                attempt=$((attempt + 1))
+                continue
             fi
-            ((attempt++))
-        done
-        if [[ $attempt -gt $max_retries ]]; then
+            [[ "$out" == *"unexpected EOF"* ]] && eof=true
             failed+=("$svc")
-        fi
-    done
-
-    # Also pull gvmd separately (no gvm- prefix)
-    local attempt=1
-    while [[ $attempt -le $max_retries ]]; do
-        if docker compose pull gvmd 2>/dev/null; then
+            reasons+=("$svc: ${reason:-no error message}")
             break
-        fi
-        if [[ $attempt -lt $max_retries ]]; then
-            warn "Pull failed for gvmd (attempt $attempt/$max_retries), retrying..."
-            sleep 3
-        fi
-        ((attempt++))
+        done
     done
-    if [[ $attempt -gt $max_retries ]]; then
-        failed+=(gvmd)
-    fi
 
     if [[ ${#failed[@]} -gt 0 ]]; then
-        error "Failed to pull after $max_retries attempts: ${failed[*]}"
+        error "Could not pull these GVM images: ${failed[*]}"
+        for reason in "${reasons[@]}"; do
+            error "  $reason"
+        done
         echo ""
-        echo -e "  ${YELLOW}This is often caused by a Docker+Go 1.24 bug (moby/moby#49513).${NC}"
-        echo -e "  ${YELLOW}Try: echo '{\"max-concurrent-downloads\":1}' | sudo tee /etc/docker/daemon.json${NC}"
-        echo -e "  ${YELLOW}Then: sudo systemctl restart docker && ./redamon.sh up${NC}"
-        exit 1
+        if [[ "$permanent" == true ]]; then
+            echo -e "  ${YELLOW}The registry does not serve these images (or refuses them): retrying will not help.${NC}"
+            echo -e "  ${YELLOW}If this RedAmon is not the latest release, ./redamon.sh update brings the current image names.${NC}"
+        fi
+        if [[ "$eof" == true ]]; then
+            echo -e "  ${YELLOW}An 'unexpected EOF' is often a Docker+Go 1.24 bug (moby/moby#49513).${NC}"
+            echo -e "  ${YELLOW}Try: echo '{\"max-concurrent-downloads\":1}' | sudo tee /etc/docker/daemon.json${NC}"
+            echo -e "  ${YELLOW}Then: sudo systemctl restart docker && ./redamon.sh up${NC}"
+        fi
+        return 1
     fi
     success "All GVM images pulled successfully."
+}
+
+# The callers' line when pull_gvm_images failed: the core services start without GVM.
+_warn_starting_without_gvm() {
+    warn "Starting without GVM: the core services run, GVM scans cannot."
+    warn "  ./redamon.sh up pulls the GVM images again."
 }
 
 # Run `docker compose up -d` and, when it fails, say WHY if the cause is a feed
@@ -4073,15 +4223,6 @@ cmd_install() {
     # that break the NEXT update. Say so at the point the mistake is made.
     _warn_root_owned_runtime_files
 
-    # Gate BEFORE any Docker work. `install` used to build 16 images (30-60 min)
-    # and only then discover the host was too small, because the RAM gate lived
-    # in cmd_up and install ends in a raw `docker compose up -d`. `update` never
-    # ran it at all.
-    if ! preflight_ram_gate; then exit 1; fi
-    if ! preflight_disk_gate "$DISK_FULL_BUILD_GB" "install"; then exit 1; fi
-
-    ensure_wiki_checkout
-
     local version
     version="$(get_version)"
     info "Installing RedAmon v${version}..."
@@ -4123,6 +4264,22 @@ cmd_install() {
             info "Mode: CPU-only PyTorch build (no NVIDIA container runtime detected)"
         fi
     fi
+    # The dispatch sized every service before the markers above existed, so a first
+    # `install --gvm` started GVM on the compose fallbacks, sized everything else as
+    # if GVM were not there, and wrote a .env block without GVM (#268). Size the
+    # stack again for the profiles this install runs.
+    export_resource_caps
+
+    # Gate BEFORE any Docker work, and after the sizing above, so `--gvm` and
+    # `--kbase` are gated with their services counted. `install` used to build 16
+    # images (30-60 min) and only then discover the host was too small, because the
+    # RAM gate lived in cmd_up and install ends in a raw `docker compose up -d`.
+    # `update` never ran it at all.
+    if ! preflight_ram_gate; then exit 1; fi
+    if ! preflight_disk_gate "$DISK_FULL_BUILD_GB" "install"; then exit 1; fi
+
+    ensure_wiki_checkout
+
     _kb_export_env
     _gpu_export_env      # freeze CPU/CUDA torch decision into .torch-variant
     _gpu_compose_overlay # honor the frozen GPU decision at runtime (inert on CPU)
@@ -4174,8 +4331,10 @@ cmd_install() {
     ensure_sca_intel
 
     # Pull GVM images with retry (large images, unreliable registry)
-    if [[ "$gvm_mode" == "true" ]]; then
-        pull_gvm_images
+    local gvm_start="$gvm_mode"
+    if [[ "$gvm_mode" == "true" ]] && ! pull_gvm_images; then
+        gvm_start=false
+        _warn_starting_without_gvm
     fi
 
     # Before the first `up`: it loads the plugins overlay into COMPOSE_FILE.
@@ -4185,7 +4344,7 @@ cmd_install() {
     info "Starting services..."
     _retire_shared_kali
     _ensure_pentest_net
-    if [[ "$gvm_mode" == "true" ]]; then
+    if [[ "$gvm_start" == "true" ]]; then
         gvm_up_or_diagnose --force-recreate
     else
         # shellcheck disable=SC2086
@@ -4252,6 +4411,7 @@ cmd_install() {
         # announced first; best-effort (never aborts the install).
         reconcile_gvm_admin_password
         warn "GVM/OpenVAS feed sync takes ~30 minutes on first run."
+        warn "  ./redamon.sh status shows when the VT feed is imported, or why it is stuck."
         echo -e "  ${CYAN}GVM credentials:${NC} admin / (see GVM_PASSWORD in .env)"
     fi
 }
@@ -4643,14 +4803,19 @@ cmd_update() {
                 error "    ./redamon.sh up"
                 exit 1
             fi
-            success "Already up to date (v$(get_version))."
-            if [[ "$preview_only" == true ]]; then
-                info "Nothing to preview: there is no new version to apply."
-            else
-                _ensure_pentest_net
-                _update_apply_env
+            local stale_baked
+            stale_baked="$(_stale_baked_services)"
+            if [[ -z "$stale_baked" ]]; then
+                success "Already up to date (v$(get_version))."
+                if [[ "$preview_only" == true ]]; then
+                    info "Nothing to preview: there is no new version to apply."
+                else
+                    _ensure_pentest_net
+                    _update_apply_env
+                fi
+                return
             fi
-            return
+            info "Nothing to pull, but these images were built from other code than this checkout: ${stale_baked}. Rebuilding them."
         fi
 
         # Self-heal across versions: re-exec the freshly-pulled script so the
@@ -4692,6 +4857,14 @@ cmd_update() {
 
     local rebuild_capture=false rebuild_plugins=false
     _map_tool_changes "$changed_files"
+    # The diff cannot see an image a manual pull or a failed build left behind.
+    local stale_svc
+    for stale_svc in $(_stale_baked_services); do
+        case "$stale_svc" in
+            recon) [[ " ${rebuild_tools[*]-} " == *" recon "* ]] || rebuild_tools+=(recon) ;;
+            *) [[ " ${rebuild_core[*]-} " == *" $stale_svc "* ]] || rebuild_core+=("$stale_svc") ;;
+        esac
+    done
     if [[ "$rebuild_plugins" != "true" ]] && ! docker image inspect "$PLUGINS_RUNNER_IMAGE" >/dev/null 2>&1; then
         rebuild_plugins=true
     fi
@@ -4750,21 +4923,25 @@ cmd_update() {
 
     # Rebuild tool-profile images. A tool image is build-only (not a running core
     # service), so a failure here must NOT abort the rest of the update (core
-    # services, broker, auth key). Warn and continue; the existing tool image keeps
-    # working until its build is fixed. The Kali image is the exception at the end:
-    # every person's sandbox starts from it and speaks the new release's protocol,
-    # so the update still finishes but fails, and the shared container stays.
-    local kali_build_failed=false
+    # services, broker, auth key): it continues, and fails at the end naming the
+    # image, with the marker kept so the next `update` builds it. A scan runs this
+    # checkout's code on the tool images, so one left on the old release is not a
+    # finished update: the recon image's entrypoint then calls broker routes the new
+    # broker no longer has. The shared Kali container stays while the Kali image has
+    # not built: every person's sandbox starts from it and speaks the new protocol.
+    local kali_build_failed=false tool_build_failed=() tool
     if [[ ${#rebuild_tools[@]} -gt 0 ]]; then
         info "Rebuilding tool images: ${rebuild_tools[*]}"
         if ! compose_build --profile tools build "${rebuild_tools[@]}"; then
-            warn "One or more tool images failed to build (${rebuild_tools[*]}); continuing with the core update. Re-run the build later: docker compose --profile tools build ${rebuild_tools[*]}"
+            warn "One or more tool images failed to build (${rebuild_tools[*]}); building each alone to find which, then continuing with the core update."
             # The status does not name the image that failed, and a failed batch skips
-            # the batches after it: building the Kali image alone settles it, a cache
-            # hit when it did build. No prune: it would drop the partial cache of the
+            # the batches after it: building each image alone settles it, a cache hit
+            # for one that did build. No prune: it would drop the partial cache of the
             # image that failed, which its retry resumes from.
-            if [[ " ${rebuild_tools[*]} " == *" kali-sandbox "* ]] \
-                && ! REDAMON_NO_AUTO_PRUNE=1 compose_build --profile tools build kali-sandbox; then
+            for tool in "${rebuild_tools[@]}"; do
+                REDAMON_NO_AUTO_PRUNE=1 compose_build --profile tools build "$tool" || tool_build_failed+=("$tool")
+            done
+            if [[ " ${tool_build_failed[*]-} " == *" kali-sandbox "* ]]; then
                 kali_build_failed=true
             fi
         fi
@@ -4890,18 +5067,23 @@ cmd_update() {
         if [[ -z "$gvm_svcs" ]]; then
             warn "No gvm-* services in the compose config; skipping GVM convergence."
         else
-            local gvm_flags=()
+            local gvm_flags=() gvm_pulled=true
             if [[ "$rebuild_all" == "true" ]]; then
                 info "Recreating GVM containers to apply compose changes..."
-                pull_gvm_images true
+                pull_gvm_images true || gvm_pulled=false
                 gvm_flags=(--force-recreate)
             else
                 info "Converging GVM containers onto the current resource caps..."
             fi
             # Non-fatal: an update must still finish, bump the version and run its
             # own stack verification even if GVM itself will not come up.
-            # shellcheck disable=SC2086
-            gvm_up_or_diagnose "${gvm_flags[@]}" $gvm_svcs || warn "GVM stack did not converge -- see above; core services are unaffected."
+            if [[ "$gvm_pulled" != "true" ]]; then
+                warn "GVM was not updated: its containers are left as they were; the core services are updated."
+                warn "  ./redamon.sh up pulls the GVM images again."
+            else
+                # shellcheck disable=SC2086
+                gvm_up_or_diagnose "${gvm_flags[@]}" $gvm_svcs || warn "GVM stack did not converge -- see above; core services are unaffected."
+            fi
         fi
     fi
 
@@ -4953,9 +5135,9 @@ cmd_update() {
         plugins_converge || exit 1
     fi
     # Everything the release changed is built and applied; what remains is a health
-    # check. Not the Kali image when it failed: the marker stays, so the next `update`
+    # check. Not a tool image that failed: the marker stays, so the next `update`
     # builds it and finishes this one.
-    [[ "$kali_build_failed" == true ]] || rm -f "$UPDATE_PENDING_FILE"
+    [[ ${#tool_build_failed[@]} -gt 0 ]] || rm -f "$UPDATE_PENDING_FILE"
 
     # An update that leaves the stack down must not report success. This is the
     # exact gap the v6.1.1 -> v6.4.1 field report hit: the update finished, said
@@ -4969,15 +5151,23 @@ cmd_update() {
     fi
 
     echo ""
-    if [[ "$kali_build_failed" != true ]]; then
+    if [[ ${#tool_build_failed[@]} -eq 0 ]]; then
         success "Updated to v${new_version}!"
-    else
+    elif [[ "${tool_build_failed[*]}" == kali-sandbox ]]; then
         warn "Updated to v${new_version}, all but the Kali sandbox image (see the end of this output)."
+    else
+        warn "Updated to v${new_version}, all but these tool images: ${tool_build_failed[*]} (see the end of this output)."
     fi
     if [[ ${#rebuild_core[@]} -gt 0 || ${#rebuild_tools[@]} -gt 0 ]]; then
-        local rebuilt_list="${rebuild_core[*]:+${rebuild_core[*]} }${rebuild_tools[*]}"
-        [[ "$kali_build_failed" == true ]] && rebuilt_list="${rebuilt_list/kali-sandbox/kali-sandbox (failed)}"
-        echo -e "  ${CYAN}Rebuilt:${NC}  ${rebuilt_list}"
+        local rebuilt_list="${rebuild_core[*]:+${rebuild_core[*]} }"
+        for tool in ${rebuild_tools[@]+"${rebuild_tools[@]}"}; do
+            if [[ " ${tool_build_failed[*]-} " == *" $tool "* ]]; then
+                rebuilt_list="${rebuilt_list}${tool} (failed) "
+            else
+                rebuilt_list="${rebuilt_list}${tool} "
+            fi
+        done
+        echo -e "  ${CYAN}Rebuilt:${NC}  ${rebuilt_list% }"
     fi
     if [[ ${#restart_only[@]} -gt 0 ]]; then
         echo -e "  ${CYAN}Restarted:${NC} ${restart_only[*]}"
@@ -5019,11 +5209,22 @@ cmd_update() {
     ensure_capture_proxy_running
 
     # Last, so the deploy (and anyone scripting this) cannot read the update as done.
-    if [[ "$kali_build_failed" == true ]]; then
+    if [[ ${#tool_build_failed[@]} -gt 0 ]]; then
+        local others=()
+        for tool in "${tool_build_failed[@]}"; do
+            [[ "$tool" == kali-sandbox ]] || others+=("$tool")
+        done
         echo ""
-        error "The Kali sandbox image did not build: each person's sandbox starts from the previous image (none starts"
-        error "  where there was none), and the shared Kali container redamon-kali, if this host still has it, was kept."
-        error "  The build's own output says why: docker compose --profile tools build kali-sandbox"
+        if [[ "$kali_build_failed" == true ]]; then
+            error "The Kali sandbox image did not build: each person's sandbox starts from the previous image (none starts"
+            error "  where there was none), and the shared Kali container redamon-kali, if this host still has it, was kept."
+        fi
+        if [[ ${#others[@]} -gt 0 ]]; then
+            error "These tool images did not build and still hold the previous release: ${others[*]}."
+            error "  Scans that run them use the old image, and a scan refuses to start while the recon image"
+            error "  does not match this checkout's code."
+        fi
+        error "  The build's own output says why: docker compose --profile tools build ${tool_build_failed[*]}"
         error "  Once it builds, run ./redamon.sh update again: it builds the image and finishes this update."
         UPDATE_FINISH_TOLD=true
         exit 1
@@ -5298,8 +5499,12 @@ cmd_up_dev() {
     _retire_shared_kali
     _ensure_pentest_net
 
-    if [[ "$gvm_flag" == "true" ]]; then
-        pull_gvm_images
+    local gvm_start="$gvm_flag"
+    if [[ "$gvm_flag" == "true" ]] && ! pull_gvm_images; then
+        gvm_start=false
+        _warn_starting_without_gvm
+    fi
+    if [[ "$gvm_start" == "true" ]]; then
         # shellcheck disable=SC2086
         docker compose $DEV_COMPOSE $GPU_COMPOSE_ARGS $PLUGINS_COMPOSE_ARGS up -d
     else
@@ -5408,13 +5613,15 @@ cmd_up() {
     info "Starting RedAmon (GVM: ${gvm_mode})..."
 
     # Pull GVM images with retry (large images, unreliable registry)
-    if [[ "$gvm_mode" == "true" ]]; then
-        pull_gvm_images
+    local gvm_start="$gvm_mode"
+    if [[ "$gvm_mode" == "true" ]] && ! pull_gvm_images; then
+        gvm_start=false
+        _warn_starting_without_gvm
     fi
 
     _retire_shared_kali
     _ensure_pentest_net
-    if [[ "$gvm_mode" == "true" ]]; then
+    if [[ "$gvm_start" == "true" ]]; then
         gvm_up_or_diagnose
     else
         # shellcheck disable=SC2086
@@ -5745,6 +5952,77 @@ _status_memory_report() {
     fi
 }
 
+# The containers the GVM feed check reads (tests point them at a copy of the stack).
+_GVMD_CONTAINER=redamon-gvm-gvmd
+_GVM_PG_CONTAINER=redamon-gvm-postgres
+
+# The VTs in gvmd's database; empty when it cannot be read (gvmd still creating it).
+_gvm_vt_count() {
+    docker exec "$_GVM_PG_CONTAINER" psql -U gvmd -d gvmd -tAc 'SELECT count(*) FROM nvts' \
+        2>/dev/null | tr -dc '0-9' || true
+}
+
+# The processes the kernel killed in gvmd's container for its memory cap since the
+# container started (cgroup v2, else v1); empty when it cannot be read.
+_gvmd_oom_kills() {
+    docker exec "$_GVMD_CONTAINER" sh -c \
+        'cat /sys/fs/cgroup/memory.events 2>/dev/null || cat /sys/fs/cgroup/memory/memory.oom_control 2>/dev/null' \
+        2>/dev/null | awk '$1 == "oom_kill" { print $2; exit }' || true
+}
+
+# gvmd holds no VTs until it has imported the VT feed, and a memory cap below what
+# that import needs kills it partway, over and over, while the container still
+# looks healthy and scans wait for scan configs that never come (#268). Say which:
+# imported, still on its way, or stuck, with the fix for the last.
+_status_gvm_feed_report() {
+    is_gvm_enabled || return 0
+    local state cap_bytes cap_mb vts kills want_mb want_gb fix
+    read -r state cap_bytes <<< "$(docker inspect -f '{{.State.Status}} {{.HostConfig.Memory}}' \
+        "$_GVMD_CONTAINER" 2>/dev/null)"
+    # Not running: the container table above already says so.
+    [[ "$state" == "running" ]] || return 0
+    [[ "$cap_bytes" =~ ^[0-9]+$ ]] || cap_bytes=0
+    cap_mb=$(( cap_bytes / 1048576 ))
+
+    echo ""
+    echo -e "  ${CYAN}GVM feed:${NC}"
+    vts="$(_gvm_vt_count)"
+    if [[ -z "$vts" ]]; then
+        echo -e "    ${YELLOW}gvmd's database cannot be read yet${NC} (gvmd is still starting)"
+        return 0
+    fi
+    if [[ "$vts" -gt 0 ]]; then
+        echo -e "    ${GREEN}${vts} VTs imported${NC}"
+        return 0
+    fi
+
+    kills="$(_gvmd_oom_kills)"
+    [[ "$kills" =~ ^[0-9]+$ ]] || kills=0
+    if [[ "$kills" -eq 0 && ( "$cap_mb" -eq 0 || "$cap_mb" -ge "$_GVMD_MIN_MB" ) ]]; then
+        echo -e "    ${YELLOW}0 VTs imported so far.${NC} gvmd imports the VT feed after the SecInfo data: ~30 min on a first start."
+        return 0
+    fi
+
+    # A cap of 1.5x the one that failed, and never below the import's own floor.
+    want_mb=$(( cap_mb * 3 / 2 ))
+    [[ "$want_mb" -lt "$_GVMD_MIN_MB" ]] && want_mb="$_GVMD_MIN_MB"
+    want_gb=$(( (want_mb + 1023) / 1024 ))
+    if _mem_pinned GVMD_MEM; then
+        fix="GVMD_MEM is pinned in .env at $(_env_knob GVMD_MEM): raise it to ${want_gb}g, then run ./redamon.sh up"
+    elif [[ "$cap_mb" -lt "$_GVMD_MIN_MB" ]]; then
+        fix="Run ./redamon.sh up: it recreates gvmd with at least ${_GVMD_MIN_MB}MB"
+    else
+        fix="Add GVMD_MEM=${want_gb}g to .env, outside the memory governor's block, then run ./redamon.sh up"
+    fi
+    if [[ "$kills" -gt 0 ]]; then
+        echo -e "    ${RED}VT feed NOT imported:${NC} 0 VTs, and the kernel killed gvmd ${kills} time(s) at its memory cap (${cap_mb}MB)."
+        echo -e "    gvmd starts the import over each time and never finishes it. ${fix}."
+    else
+        echo -e "    ${RED}VT feed will not import:${NC} 0 VTs, and gvmd's memory cap (${cap_mb}MB) is below the ${_GVMD_MIN_MB}MB its import needs."
+        echo -e "    ${fix}."
+    fi
+}
+
 # The MB this service should have, from the allocation just computed.
 _status_expected_mb() {
     local svc="$1" i n=${#_ALLOC_NAMES[@]} key
@@ -5870,6 +6148,8 @@ cmd_status() {
 
     _status_memory_report
 
+    _status_gvm_feed_report
+
     # Orchestrator-spawned AI containers (NOT compose-managed, so absent above):
     # the on-demand local LLM + any in-flight AI Attack Surface scan containers.
     local spawned
@@ -5897,6 +6177,11 @@ _status_update_report() {
     if [[ -n "$image" && "$image" != "$version" ]]; then
         warn "The webapp image was built for v${image}, but this checkout is v${version}: the code changed without a rebuild."
         warn "  Run ./redamon.sh update to rebuild it."
+    fi
+    image="$(_stale_baked_services)"
+    if [[ -n "$image" ]]; then
+        warn "These images were built from other code than this checkout: ${image}. Scans may fail or refuse to start."
+        warn "  Run ./redamon.sh update to rebuild them."
     fi
     return 0
 }

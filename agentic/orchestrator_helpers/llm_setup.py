@@ -135,6 +135,25 @@ def _anthropic_sends_temperature(model_id: str) -> bool:
     return not _anthropic_sdk_refuses_sampling() and _anthropic_supports_temperature(model_id)
 
 
+def _bedrock_sends_temperature(model_id: str) -> bool:
+    """Claude on Bedrock follows the Anthropic list (Converse is AWS's API, so the
+    SDK's API version plays no part); the Claude name follows ``anthropic.`` in
+    every Bedrock id (``us.anthropic.claude-opus-5-5``,
+    ``anthropic.claude-haiku-4-5-20251001-v1:0``)."""
+    _, is_claude, name = model_id.partition("anthropic.")
+    return not is_claude or _anthropic_supports_temperature(name)
+
+
+def _bedrock_model(model_id: str, region: str, temperature: float | None) -> dict:
+    """The model and temperature arguments of a ChatBedrockConverse."""
+    from orchestrator_helpers.bedrock_models import bedrock_call_id
+    call_id = bedrock_call_id(model_id, region)
+    return {
+        "model": call_id,
+        "temperature": temperature if _bedrock_sends_temperature(call_id) else None,
+    }
+
+
 # OpenAI reasoning families accept only the default temperature (1) and reject
 # 0 with HTTP 400 "Only the default (1) value is supported". Matched by prefix
 # so dated/variant ids (gpt-6-luna, o3-mini-2025-01-31) are covered. Like the
@@ -338,10 +357,11 @@ def setup_llm(
             _guard_anthropic_http(llm)
         elif ptype == "bedrock":
             from langchain_aws import ChatBedrockConverse
+            region = custom_llm_config.get("awsRegion", "us-east-1")
             bedrock_kwargs = dict(
-                model=custom_llm_config.get("modelIdentifier", api_model),
-                region_name=custom_llm_config.get("awsRegion", "us-east-1"),
-                temperature=custom_llm_config.get("temperature", 0),
+                **_bedrock_model(custom_llm_config.get("modelIdentifier", api_model), region,
+                                 custom_llm_config.get("temperature", 0)),
+                region_name=region,
                 max_tokens=custom_llm_config.get("maxTokens", 16384),
             )
             bearer = custom_llm_config.get("awsBearerToken") or None
@@ -525,10 +545,9 @@ def setup_llm(
             # Long-term Bedrock API key (bearer auth). Takes precedence over
             # IAM keys if both are supplied — the UI surfaces one or the other.
             llm = ChatBedrockConverse(
-                model=api_model,
+                **_bedrock_model(api_model, aws_region, 0),
                 region_name=aws_region,
                 bedrock_api_key=aws_bearer_token,
-                temperature=0,
             )
         else:
             if not aws_access_key_id or not aws_secret_access_key:
@@ -537,11 +556,10 @@ def setup_llm(
                     "(set IAM access key + secret, or a Bedrock long-term API key)"
                 )
             llm = ChatBedrockConverse(
-                model=api_model,
+                **_bedrock_model(api_model, aws_region, 0),
                 region_name=aws_region,
                 aws_access_key_id=aws_access_key_id,
                 aws_secret_access_key=aws_secret_access_key,
-                temperature=0,
             )
 
     elif provider == "anthropic":
@@ -699,8 +717,11 @@ def _client_cache(orchestrator) -> LlmClientCache:
     return cache
 
 
-def apply_project_settings(orchestrator, project_id: str) -> None:
+def apply_project_settings(orchestrator, project_id: str, session_id: str | None = None) -> None:
     """Load the project's settings and bind THIS run's model client to the task.
+
+    The model is the chat's own (`session_id`, Conversation.agentModel), else the
+    project's: two chats of one project can run on two models, or providers, at once.
 
     The client is the cache entry of the run's own model id, provider fingerprint
     and owner. A run whose model cannot be built gets no client, never another
@@ -708,7 +729,7 @@ def apply_project_settings(orchestrator, project_id: str) -> None:
     synchronous, so the binding is atomic for this task; nodes, Fireteam members
     and text-to-Cypher read it through `current_llm`.
     """
-    settings = load_project_settings(project_id)
+    settings = load_project_settings(project_id, session_id)
 
     # HTTP traffic capture (Phase 1): the per-project routing gate is now read
     # from the (task-isolated) CAPTURE_PROXY_ENABLED setting at tool-execution
