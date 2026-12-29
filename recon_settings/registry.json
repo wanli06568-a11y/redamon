@@ -1622,7 +1622,7 @@
    "unit": "seconds"
   },
   "attackSkillConfig": {
-   "default": "{\"builtIn\":{\"cve_exploit\":false,\"brute_force_credential_guess\":false,\"phishing_social_engineering\":false,\"denial_of_service\":false,\"sql_injection\":true,\"xss\":true,\"ssrf\":true,\"rce\":true,\"deserialization\":false,\"path_traversal\":true,\"access_control\":true,\"http_request_smuggling\":false,\"xxe\":true,\"crypto_attack\":true},\"user\":{}}",
+   "default": "{\"builtIn\":{\"cve_exploit\":false,\"brute_force_credential_guess\":false,\"phishing_social_engineering\":false,\"denial_of_service\":false,\"sql_injection\":false,\"xss\":false,\"ssrf\":false,\"rce\":false,\"deserialization\":false,\"path_traversal\":false,\"access_control\":false,\"http_request_smuggling\":false,\"xxe\":false,\"crypto_attack\":false},\"user\":{}}",
    "form_section": "AttackSkillsSection",
    "group": "agent",
    "has_default": true,
@@ -8524,7 +8524,7 @@
    "traffic": "active",
    "type": "string",
    "unit": "none",
-   "validator": "free_text"
+   "validator": "port_count"
   },
   "masscanWait": {
    "bounds": {
@@ -8949,7 +8949,7 @@
    "traffic": "active",
    "type": "string",
    "unit": "none",
-   "validator": "free_text"
+   "validator": "port_count"
   },
   "naabuVerifyPorts": {
    "default": true,
@@ -9173,7 +9173,14 @@
    "traffic": "active",
    "type": "string",
    "unit": "none",
-   "validator": "free_text"
+   "values": [
+    "T0",
+    "T1",
+    "T2",
+    "T3",
+    "T4",
+    "T5"
+   ]
   },
   "nmapVersionDetection": {
    "default": true,

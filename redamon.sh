@@ -129,6 +129,18 @@ _env_get() {
     grep -E "^${key}=" "$file" 2>/dev/null | head -1 | cut -d= -f2- || true
 }
 
+# Where the webapp is on this host, for the messages that name it. WEBAPP_PORT is
+# read as compose reads it to publish the port: the environment first, else the last
+# line of .env, without quotes or an inline comment; blank is the default.
+_webapp_url() {
+    local port="${WEBAPP_PORT:-}"
+    if [[ -z "$port" && -f "$SCRIPT_DIR/.env" ]]; then
+        port="$(grep -E '^WEBAPP_PORT=' "$SCRIPT_DIR/.env" 2>/dev/null | tail -1 | cut -d= -f2- \
+                | sed -E 's/[[:space:]]+#.*$//' | tr -d "[:space:]\"'" || true)"
+    fi
+    echo "http://localhost:${port:-3000}"
+}
+
 # ---------------------------------------------------------------------------
 # Adaptive build parallelism (memory-safe Docker builds)
 # ---------------------------------------------------------------------------
@@ -3499,7 +3511,7 @@ cmd_create_admin() {
     print_banner
     check_prerequisites
     if ! _wait_for_webapp 150; then   # ~5 min: this is an explicit, user-driven call
-        error "Webapp is not responding at http://localhost:3000/api/health."
+        error "Webapp is not responding at $(_webapp_url)/api/health."
         error "Start the stack first ('./redamon.sh up'), then re-run './redamon.sh create-admin'."
         exit 1
     fi
@@ -3525,7 +3537,7 @@ cmd_set_root() {
     print_banner
     check_prerequisites
     if ! _wait_for_webapp 150; then
-        error "Webapp is not responding at http://localhost:3000/api/health."
+        error "Webapp is not responding at $(_webapp_url)/api/health."
         error "Start the stack first ('./redamon.sh up'), then re-run './redamon.sh set-root $email'."
         exit 1
     fi
@@ -4368,7 +4380,7 @@ cmd_install() {
     echo ""
     echo -e "  ${GREEN}${BOLD}==========================================================${NC}"
     echo -e "  ${GREEN}${BOLD}  RedAmon v${version} is ready!${NC}"
-    echo -e "  ${GREEN}${BOLD}  Open ${CYAN}http://localhost:3000${GREEN}${BOLD} in your browser${NC}"
+    echo -e "  ${GREEN}${BOLD}  Open ${CYAN}$(_webapp_url)${GREEN}${BOLD} in your browser${NC}"
     echo -e "  ${GREEN}${BOLD}==========================================================${NC}"
     echo ""
 
@@ -5175,7 +5187,7 @@ cmd_update() {
     if [[ ${#rebuild_core[@]} -eq 0 && ${#rebuild_tools[@]} -eq 0 && ${#restart_only[@]} -eq 0 ]]; then
         info "No container images or source code needed updating."
     fi
-    echo -e "  ${CYAN}Webapp:${NC}  http://localhost:3000"
+    echo -e "  ${CYAN}Webapp:${NC}  $(_webapp_url)"
     echo ""
 
     # Auth/db secrets are generated earlier (before the container recreate) so
@@ -5524,7 +5536,7 @@ cmd_up_dev() {
     echo ""
     echo -e "  ${GREEN}${BOLD}==========================================================${NC}"
     echo -e "  ${GREEN}${BOLD}  RedAmon DEV is ready!${NC}"
-    echo -e "  ${GREEN}${BOLD}  Open ${CYAN}http://localhost:3000${GREEN}${BOLD} in your browser (hot-reload)${NC}"
+    echo -e "  ${GREEN}${BOLD}  Open ${CYAN}$(_webapp_url)${GREEN}${BOLD} in your browser (hot-reload)${NC}"
     echo -e "  ${GREEN}${BOLD}==========================================================${NC}"
     echo ""
 
@@ -5639,7 +5651,7 @@ cmd_up() {
     echo ""
     echo -e "  ${GREEN}${BOLD}==========================================================${NC}"
     echo -e "  ${GREEN}${BOLD}  RedAmon is ready!${NC}"
-    echo -e "  ${GREEN}${BOLD}  Open ${CYAN}http://localhost:3000${GREEN}${BOLD} in your browser${NC}"
+    echo -e "  ${GREEN}${BOLD}  Open ${CYAN}$(_webapp_url)${GREEN}${BOLD} in your browser${NC}"
     echo -e "  ${GREEN}${BOLD}==========================================================${NC}"
     echo ""
 
@@ -5824,7 +5836,12 @@ cmd_purge() {
     docker network rm "${_proj}_pentest-net" >/dev/null 2>&1 || true
     # Per-run TruffleHog scratch dirs (job file + findings before publication).
     # One per project+source, so bounded — but `purge` claims to leave nothing.
-    rm -rf /tmp/redamon/trufflehog_* >/dev/null 2>&1 || true
+    # (/tmp/redamon/trufflehog_* is where releases before 8.1.1 kept them.)
+    rm -rf /tmp/redamon-trufflehog/trufflehog_* /tmp/redamon/trufflehog_* >/dev/null 2>&1 || true
+    # The volumes the Docker broker mounts host folders through. Removing one
+    # removes the volume only, never the folder it stands for.
+    docker volume ls -q --filter 'name=^redamon-bind-' 2>/dev/null \
+        | xargs -r docker volume rm >/dev/null 2>&1 || true
     # JS Recon's TruffleHog stage dirs: copies of a target's JavaScript, which a
     # run removes itself unless its container was killed or crashed.
     rm -rf /tmp/redamon/js_recon_th_* >/dev/null 2>&1 || true
