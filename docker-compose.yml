@@ -329,6 +329,9 @@ services:
     build:
       context: .
       dockerfile: recon/Dockerfile
+      args:
+        # The hash of core-plugins/installed.json, from redamon.sh: the image's label for it.
+        REDAMON_CORE_RECORD: "${REDAMON_CORE_RECORD:-}"
     image: redamon-recon:latest
     profiles: ["tools"]
 
@@ -531,6 +534,11 @@ services:
       # start without a readable registry, so a wrong path here is a failed scan
       # and not a silently different one.
       - ./recon_settings:/app/recon_settings:ro
+      # The Core plugin contract and its loader: imported here, and bound into every spawned
+      # recon container beside the recon source.
+      - ./core_hooks:/app/core_hooks:ro
+      # The installed Core plugins. The loader opens only the ones the build record names.
+      - ./core-plugins:/opt/redamon/core-plugins:ro
       - ./scanners/gvm_scan:/app/gvm_scan:ro
       - ./scanners/gvm_scan/output:/app/gvm_scan/output:rw
       - ./scanners/github_secret_hunt:/app/github_secret_hunt:ro
@@ -1071,6 +1079,8 @@ services:
   webapp:
     build:
       context: ./webapp
+      additional_contexts:
+        core_plugins: ./core-plugins
       args:
         REDAMON_VERSION: "${REDAMON_VERSION:-0.0.0}"
     container_name: redamon-webapp
@@ -1186,6 +1196,7 @@ services:
       PLUGINS_CATALOG_URL: ${PLUGINS_CATALOG_URL:-https://raw.githubusercontent.com/samugit83/redamon-plugins/master/catalog.json}
       PLUGINS_DOWNLOAD_HOSTS: ${PLUGINS_DOWNLOAD_HOSTS:-github.com,objects.githubusercontent.com,release-assets.githubusercontent.com,raw.githubusercontent.com}
       PLUGINS_EXTRA_TRUSTED_KEYS: ${PLUGINS_EXTRA_TRUSTED_KEYS:-}
+      REDAMON_CORE_DEV_KEYS: ${REDAMON_CORE_DEV_KEYS:-}
       # The public origin the plugin routes' same-origin check accepts. Empty locally;
       # behind the single-host nginx, deploy.sh seeds it (nginx drops the port from Host).
       PLUGINS_ALLOWED_ORIGIN: ${PLUGINS_ALLOWED_ORIGIN:-}
@@ -1227,6 +1238,9 @@ services:
       # Dedicated secret (NOT AUTH_SECRET) so agent-side exposure can't forge
       # login cookies. Empty → no ticket minted, and the agent refuses the socket.
       AGENT_WS_TICKET_SECRET: "${AGENT_WS_TICKET_SECRET:-}"
+      # The vault's master key, as a PATH into the read-only secrets/vault bind below, never the key
+      # itself (an environment value shows in `docker inspect`). Read by src/lib/vault/crypto.ts only.
+      REDAMON_VAULT_KEY: /run/secrets/redamon_vault/redamon_vault.key
       # Backend services (server-side API routes → internal docker network)
       RECON_ORCHESTRATOR_URL: http://recon-orchestrator:8010
       # Sent as X-Orchestrator-Key on every orchestrator call (server-side only).
@@ -1281,6 +1295,11 @@ services:
       # HTTP traffic capture (Phase 1): read offloaded bodies for the /traffic
       # detail view + ref-counted body GC on delete/retention. rw for the GC.
       - capture_bodies:/capture-bodies
+      # The vault's master key, the webapp's alone (tests/test_vault_key_only_in_webapp.py). A folder,
+      # not a compose file secret: git creates it (its .gitkeep), so the webapp is created and starts
+      # without the key, and only the vault answers vault_key_missing. Short syntax, so Docker never
+      # refuses a missing folder. redamon.sh's ensure_vault_key writes the key and grants uid 1001.
+      - ./secrets/vault:/run/secrets/redamon_vault:ro
     depends_on:
       postgres:
         condition: service_healthy

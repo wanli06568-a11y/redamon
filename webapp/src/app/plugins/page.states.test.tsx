@@ -39,7 +39,7 @@ function entry(state: PluginEntry['state'], over: Partial<PluginEntry> = {}): Pl
         revokedReason: state === 'revoked' ? 'Sends transcripts out.' : null, operationKind: null, lastError: state === 'failed' ? 'worker_failed: the worker is failed' : null,
       }
   return {
-    id: 'echo', displayName: 'Echo', description: 'The test fixture.', inCatalog: true, state, installed,
+    id: 'echo', displayName: 'Echo', description: 'The test fixture.', inCatalog: true, state, runtime: 'sandboxed', access: 'public', installed,
     available: { version: '1.1.0', dataVersion: 1, platform: '>=1.0.0 <2.0.0', permissions: PERMS },
     update: null, installBlocked: null, ...over,
   }
@@ -251,11 +251,12 @@ describe('card states, as an admin', () => {
     expect((await card()).getByText(/Sends transcripts out\./)).toBeTruthy()
   })
 
-  test('the card carries the plugin badge, the versions and what it may do', async () => {
+  test('the card carries its two badges, the versions and what it may do', async () => {
     page = model([entry('ready', { update: { version: '1.1.0', newPermissions: [], migratesData: false } })])
     show()
     const c = await card()
-    expect(c.getByTitle('RedAmon plugin')).toBeTruthy()
+    expect(c.getByText('Sandboxed')).toBeTruthy()
+    expect(c.getByText('Public')).toBeTruthy()
     expect(c.getByText(/Installed 1\.0\.0/)).toBeTruthy()
     expect(c.getByText(/1\.1\.0 available/)).toBeTruthy()
     expect(c.getByText(PERMISSION_TEXT['session:read'].title)).toBeTruthy()

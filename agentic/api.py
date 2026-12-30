@@ -60,6 +60,7 @@ from utils import forget_tunnel_status, get_session_count
 from websocket_api import (WebSocketManager, websocket_endpoint, MessageType,
                            CLOSE_SCOPES, PROXIED_SOCKETS, SOCKET_KINDS, close_sockets,
                            subscribe_sandbox_status, unsubscribe_sandbox_status)
+import core_plugins
 import sandbox_hold
 import workspace_fs
 import job_runner
@@ -155,6 +156,9 @@ async def lifespan(app: FastAPI):
         )
     else:
         logger.info(f"RoE parse prompt matches the loaded registry ({_boot_digest[:12]})")
+
+    if core_plugins.result().plugins or core_plugins.result().refused:
+        logger.info("Core plugins: %s", json.dumps(core_plugins.status()))
 
     logger.info("RedAmon Agent API ready (WebSocket)")
 
@@ -1804,10 +1808,15 @@ async def all_agent_sessions():
     socket is open, and the admin behind an act-as run (WebSocketManager.all_sessions).
     Master key only and fail-closed: it names every user's sessions, and a session id
     is what /agent-session/stop needs. 503 when the manager is not up.
+
+    `codefix_projects`: the projects with a CodeFix run not yet torn down, which a restart of
+    this agent would cut off too.
     """
     if not ws_manager:
         return JSONResponse(content={"error": "agent not ready"}, status_code=503)
-    return {"sessions": ws_manager.all_sessions()}
+    from cypherfix_codefix.runs import open_runs
+    return {"sessions": ws_manager.all_sessions(),
+            "codefix_projects": sorted({run.project_id for run in open_runs()})}
 
 
 @app.get("/agent-sessions/count", tags=["Sessions"], dependencies=[Depends(require_configured_master_auth)])
@@ -2945,12 +2954,13 @@ async def workspace_delete(
     projectId: str = Query(...),
     path: str = Query(...),
     recursive: bool = Query(False),
+    follow: bool = Query(True),
 ):
-    """Delete a file or directory (recursive required for dirs)."""
+    """Delete a file or directory (recursive required for dirs). `follow=false`: no link in `path` is followed."""
     if not projectId:
         return JSONResponse(content={"error": "projectId required"}, status_code=400)
     try:
-        workspace_fs.delete_for_project(projectId, path, recursive)
+        workspace_fs.delete_for_project(projectId, path, recursive, follow_symlinks=follow)
         return {"projectId": projectId, "path": path, "deleted": True}
     except ImportFailure as e:
         return JSONResponse(content=error_body(e.code, jobId=e.detail), status_code=e.status)
@@ -6258,6 +6268,13 @@ def _kali_job_of_another(job_id: str, user_id: Optional[str], state: Optional[di
     if owner:
         return owner != user_id
     return state is not None and job_runner.owned_by_another(state, user_id)
+
+
+@app.get("/core-hooks/status", tags=["System"], dependencies=[Depends(require_configured_master_auth)])
+async def core_hooks_status():
+    """Which Core plugins this image loaded, by archive hash, and why another was refused. The
+    webapp compares it with its own record before it offers a plugin's features."""
+    return core_plugins.status()
 
 
 # Master key only. require_internal_auth_only also accepts SCANNER_API_KEY, which

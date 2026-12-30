@@ -39,7 +39,12 @@ const ACTIONS = {
   change_llm_endpoint: "changing an LLM provider's endpoint, type or key",
   // White-box: attaching code sends it to the owner's model, and act-as is Read only there.
   use_source_code: "attaching, refreshing, rebuilding or removing a project's source code, or switching a conversation to white-box",
+  manage_core_plugins: 'installing, updating or removing a Core plugin',
+  store_plugin_key: 'storing the access key of a private plugin',
 } as const
+
+/** Whose an action is, when it isn't one of the account that is acted as. */
+const BELONGS_TO: Partial<Record<keyof typeof ACTIONS, string>> = { manage_core_plugins: 'Root', store_plugin_key: 'your own account' }
 
 export type ActingAsAction = keyof typeof ACTIONS
 export const ACTING_AS_ACTIONS: readonly ActingAsAction[] = Object.freeze(Object.keys(ACTIONS) as ActingAsAction[])
@@ -58,14 +63,16 @@ export interface ActingAsContext {
    * administer other accounts); left out, acting as anyone refuses.
    */
   targetUserId?: string
+  /** Refuse with the permissions switch off too: for an action that is never the acted-as account's (BELONGS_TO). */
+  always?: boolean
 }
 
 /**
  * The refusal when the session acts as the account (switch on), after writing its audit row; null
  * otherwise. For a writer that answers through its own error type; a route uses refuseWhileActingAs.
  */
-export async function actingAsRefusal({ session, targetUserId }: ActingAsContext, action: ActingAsAction): Promise<ActingAsRefusal | null> {
-  if (!rbacFlags().permissions) return null
+export async function actingAsRefusal({ session, targetUserId, always }: ActingAsContext, action: ActingAsAction): Promise<ActingAsRefusal | null> {
+  if (!rbacFlags().permissions && !always) return null
   const inForce = await actAsInForce(session)
   if (!inForce || (targetUserId !== undefined && inForce.target.id !== targetUserId)) return null
   const { target } = inForce
@@ -83,7 +90,7 @@ export async function actingAsRefusal({ session, targetUserId }: ActingAsContext
   })
   const who = target.name || target.email
   return {
-    error: `Not available while acting as ${who}: ${ACTIONS[action]} stays with them. Stop acting as them first.`,
+    error: `Not available while acting as ${who}: ${ACTIONS[action]} stays with ${BELONGS_TO[action] ?? 'them'}. Stop acting as them first.`,
     code: NOT_WHILE_ACTING_AS,
     action,
   }

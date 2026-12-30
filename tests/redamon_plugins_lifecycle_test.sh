@@ -352,7 +352,7 @@ for fn in cmd_down cmd_clean cmd_purge; do
        "$(grep -E 'docker compose .*down' <<<"$body" | grep -vc -- '--profile plugins')" "0"
     has "$fn: has a compose down" "down" "$(grep -E 'docker compose .*down' <<<"$body")"
 done
-has "purge removes volumes, so the plugins volume goes too" "--profile plugins down --volumes" \
+has "purge removes volumes, so the plugins volume goes too" "--profile plugins --profile core-updater down --volumes" \
     "$(sed -n '/^cmd_purge()/,/^}/p' "$REPO_ROOT/redamon.sh")"
 
 # =============================================================================
@@ -385,7 +385,7 @@ l="$(grep -n '^ *_update_pull' <<<"$up_body" | cut -d: -f1)"
 [[ "$x" -lt "$p" ]] && ok "update prepares only after the re-exec of the pulled script" || bad "update order" "p=$p exec=$x" "after"
 [[ -n "$e" && -n "$l" && "$e" -lt "$l" ]] && ok "update checks the Engine before the pull" || bad "update order" "engine=$e pull=$l" "before"
 map="$(sed -n '/^_map_core_changes()/,/^}/p' "$REPO_ROOT/redamon.sh")"
-eq "the runner is never in _map_core_changes" "$(grep -c 'plugin' <<<"$map")" "0"
+eq "the runner is never in _map_core_changes" "$(grep -cE 'plugin[-_](runner|gateway)' <<<"$map")" "0"
 eq "the runner is never in the literal rebuild_core list" "$(grep -E 'rebuild_core=\(' <<<"$up_body" | grep -c plugin)" "0"
 
 # =============================================================================

@@ -5,6 +5,47 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.2.1] - 2026-12-30
+
+Update with `./redamon.sh update`: both changes are security fixes in CodeFix, and they need the agent of this release.
+
+### Security
+
+- **CodeFix no longer reads files outside the repository through a link** ([GHSA-8j8h-3c27-m9r2](https://github.com/samugit83/redamon/security/advisories/GHSA-8j8h-3c27-m9r2), CWE-59, CWE-200). CodeFix works on a clone of the repository inside the agent container. Three of its search tools, `github_find_references`, `github_find_definition` and `github_repo_map`, opened every source file they found, also one that was a link to a file somewhere else. From 2.1.0 to 8.2.0, a repository that held such a link, or a build command that created one, could put lines of the agent's own files in front of the model as soon as it searched the code, the keys and database passwords of the instance included. Getting them out of RedAmon took one more step, such as text in the repository that steers the model. The search tools now leave links out, and no CodeFix tool follows one when it opens a file. `github_glob` no longer lists names outside the repository either. Reported and fixed by [@wzacolemak](https://github.com/wzacolemak).
+- **CodeFix no longer writes outside the repository when a folder is swapped for a link.** CodeFix checked where a path leads and used it a moment later. The build sandbox shares the clone, so a process that a build command left running there could put a link in place of a folder in between. At the right instant, an edit, or the undoing of a rejected one, then changed a file of the agent container, where CodeFix runs as root. This too affects every version up to 8.2.0. CodeFix now opens each folder on the way without following a link, for every write and removal, and refuses the change when it meets one. Found while checking the report above.
+
+## [8.2.0] - 2026-12-30
+
+RedAmon now has four types of plugin. A plugin is **Sandboxed** or **Core**, by where its code runs, and **Public** or **Private**, by who can get it ([Plugins](https://github.com/samugit83/redamon/wiki/Plugins#the-four-types-of-plugin)). Skiller, a Sandboxed and Public plugin, installs, updates and runs as before. This release holds the platform only: with no new plugin installed, scans, chats and settings work as in 8.1.1.
+
+Update with `./redamon.sh update`. It adds one container, `redamon-core-updater`, and one folder to back up with the database, `secrets/vault/`. On a server set up with `deploy.sh`, bring your local checkout to 8.2.0 first, then run `./deploy.sh update`. If you installed 8.2.0 in its first hours, on 30 December, run the update once more: it brings the security fix below.
+
+### Security
+
+- **A background job can no longer start another one, which skipped the confirmation.** The agent can run a tool as a background job, and RedAmon checks the tool that the job would start. It looked one step ahead only: when a job started a second job, the second job's tool ran without asking for your confirmation. It also skipped the tools that the Rules of Engagement forbid, the recon budget and, with confirmations off, the check that the person may approve dangerous tools. From 5.0.0, someone who may chat on a project but not approve dangerous tools, or a target's page that steers the model, could use this. The tool still ran only in that person's own Kali sandbox, and only in a phase that allows it. A job that would start another job is now refused.
+
+### Added
+
+- **Core plugins.** A Core plugin is built into RedAmon's own images and works like a part of it: it can add agent tools and skills, scan stages, single-tool runs, graph nodes, project settings, node filters, tabs, tables, Insights cards, report sections and MCP tools. It is trusted like RedAmon itself, which means root on the server, so only Root can install, update or remove one, with the password asked again, and only a catalog signed with the Core key is accepted. Installing rebuilds three images and restarts the services, usually within 20 minutes. It is refused while a scan, a chat or a job runs, and none can start until it is done. When a build fails, nothing changes.
+- **Private plugins and access keys.** A private plugin comes from a repository of its own and opens with an access key, pasted on the Plugins page. RedAmon checks the key with GitHub, stores it encrypted and sends it to `api.github.com` only. Access is checked once a day. When it ends, the plugin works for 14 more days and then starts nothing new: what it found stays, and reading, exporting, deleting and removing always work. GitHub not answering never counts as the end. A new key brings the plugin back with nothing to install again.
+- **Both kinds on one Plugins page.** Each card carries its badges. Everyone signed in sees an installed Core plugin and can read its docs; only Root sees its access and its buttons, and follows an installation through the restart to its end. Whoever manages a private plugin is told on its screens 30 days before its access ends, on every page during the 14 days after it has ended, and once when it locks.
+- **A plugin's own docs inside RedAmon.** The docs of an installed Core plugin open in a viewer of their own, from the header's book icon or the plugin's screens. AI Navigator reads them too, and cites them.
+- **`./redamon.sh core-plugin`** shows, checks, applies and removes Core plugins from the server, also when the webapp does not start. `./redamon.sh status` names each one.
+- **`list_plugins` over MCP** tells an external agent which plugins are installed, and of which type.
+- **For plugin authors:** the contract of Core plugins and how to add a hook to it ([README.CORE_PLUGINS.md](docs/readmes/README.CORE_PLUGINS.md)), its threat model ([STRIDE.CORE_PLUGINS.md](docs/readmes/STRIDE.CORE_PLUGINS.md)), and a gate that tests a plugin with RedAmon's own suite (`./redamon.sh test private`).
+
+### Changed
+
+- **`./redamon.sh update` asks about installed Core plugins first.** Before it merges anything, it checks that each one has a version for the new release, and installs that version with it. When one has none, it stops and says what helps; `--without-core-plugin <id>` removes the plugin, keeps its data and goes on. With no Core plugin installed nothing is asked.
+- **The plugin platform is 1.2.0.** Plugins made for 1.0 and 1.1 keep working.
+- **Going back below 8.2.0** needs the Core plugins removed first: an older RedAmon does not know them. It also deletes the stored access keys, so a private plugin stays locked after you come back, until its key is pasted again. The steps are in [Plugins](https://github.com/samugit83/redamon/wiki/Plugins).
+
+### Fixed
+
+- **Someone else's wrong passwords no longer lock you out of protected actions.** Actions that ask for the password again (deleting an account, changing Root) counted wrong attempts by network address, and believed an address that the request itself had written. Anyone signed in could keep others out of those actions for 15 minutes at a time. The address now counts only when a trusted proxy reports it, as at sign-in; the limit for each account is as before.
+- **On a deployed server, `./redamon.sh` run by hand no longer opens RedAmon's own ports.** On a server set up with `deploy.sh`, a command such as `./redamon.sh up` typed over SSH did not load the server's own Docker settings, so it published ports 3000 and 8090 on every address, past the firewall. It now finds those settings by itself. If you have run such a command, run `./deploy.sh update` once.
+- **Stopping the agent while it waits for a sandbox job always stops it.** When the Stop arrived in the same instant as an answer from the Kali sandbox, it was lost, and the wait went on for ever.
+
 ## [8.1.1] - 2026-12-29
 
 Update with `./redamon.sh update`: three of the fixes below are security fixes, two of them critical, and they need the Docker broker, the orchestrator, the agent and the webapp of this release.

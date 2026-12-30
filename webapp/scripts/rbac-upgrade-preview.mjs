@@ -655,6 +655,9 @@ export const DOWNGRADE_TABLES = [
   { table: 'project_code_sources', step: null, feature: 'White-box mode', lost: "the source code attached to each project: where it comes from, what it leaves out and the snapshot new sessions pin" },
   { table: 'code_snapshots', step: null, feature: 'White-box mode', lost: "the records of each project's source snapshots, with their status and their brief's state" },
   { table: 'agent_session_modes', step: null, feature: 'White-box mode', lost: 'which chat sessions were switched to white-box and the snapshot each pinned: every session is black-box again' },
+  { table: 'plugin_access_keys', step: null, feature: 'Private plugins', lost: 'the access keys pasted for private plugins: each has to be pasted again after a re-upgrade' },
+  { table: 'core_plugin_installs', step: null, feature: 'Core plugins', lost: 'the record of each Core plugin installed here, with the state of its access' },
+  { table: 'core_plugin_user_notices', step: null, feature: 'Core plugins', lost: 'which plugin notices each account has seen or put off' },
 ]
 
 /**
@@ -734,6 +737,19 @@ export const DOWNGRADE_COLUMNS = [
     ['priority', "'normal'", "each tradecraft resource's search priority"],
     ['preset_key', "''", 'the preset each tradecraft resource was added from'],
   ].map(([column, unset, lost]) => ({ table: 'user_tradecraft_resources', column, step: null, feature: 'Tradecraft 2.0', unset, lost })),
+  ...[
+    ['source', "'official'", 'which repository each plugin came from: read again after a re-upgrade, when a private one stays locked until its access key is pasted'],
+    ['access', "'public'", 'which plugins need an access key: the older release never asks for one and never locks a plugin'],
+    ['access_key_id', 'NULL', 'which access key each private plugin uses'],
+    ['end_date', 'NULL', "the end date of each private plugin's access"],
+    ['last_check_at', 'NULL', "when each private plugin's access was last checked"],
+    ['last_check_result', 'NULL', 'what the last access check of each private plugin said'],
+    ['latest_seen_at', 'NULL', 'the latest time each private plugin was seen at, which notices a clock set back'],
+    ['access_ended_at', 'NULL', 'when GitHub first refused the access key of each private plugin'],
+    ['locked_at', 'NULL', 'when each private plugin was locked'],
+    ['access_help', 'NULL', "each private plugin's own words on how its access is renewed"],
+    ['restored_at', 'NULL', 'when access to each private plugin came back'],
+  ].map(([column, unset, lost]) => ({ table: 'plugin_installs', column, step: null, feature: 'Private plugins', unset, lost })),
 ]
 
 /**

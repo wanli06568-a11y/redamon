@@ -45,6 +45,7 @@
 - **Tradecraft libraries** (`user_tradecraft_resources`, `tradecraft_*`): per-account page stores of external knowledge sites whose untrusted text enters the agent's context.
 - **AI Navigator conversations** (`navigator_threads`, `navigator_messages`): private to the author, not exported.
 - **Supply-chain inputs**: uploaded SBOMs and lockfiles, the offline OSV database, the supplychainattack.org incident catalog.
+- **Core plugins**: code built into the images from a package signed with RedAmon's Core key ([STRIDE.CORE_PLUGINS.md](STRIDE.CORE_PLUGINS.md)); access keys of private plugins
 - **Plugin code and plugin data**: third-party plugin archives installed from a signed catalog, each plugin's own rows (`PluginData`), skill-text overrides a plugin proposes (`PluginOverride`) that become part of the agent's instructions once a person approves them, and versions of a person's own skills (`user_skill.text`) that, once approved, are saved as new user skills.
 
 ### Technology Stack
@@ -71,7 +72,7 @@
 | Knowledge Base | Optional (`install --kbase`) NVD / ExploitDB / Nuclei / GTFOBins / LOLBAS / OWASP / curated tool-doc ingestion; local `intfloat/e5-large-v2` embeddings or an OpenAI-compatible embeddings API (`KB_EMBEDDING_*`), `BAAI/bge-reranker-base` reranker, FAISS index on `kb_data` plus Neo4j (`services/knowledge_base/`) |
 | Knowledge libraries (Tradecraft) | Per-account ingestion of external knowledge sites into a Postgres page store the agent writes with raw SQL; guarded plain GET from the agent, sandbox browser fallback (`agentic/tradecraft/`, `webapp/src/lib/tradecraft/`) |
 | AI Navigator | Read-only docs and project-data chat on the person's own model; every project read is a webapp callback (`agentic/navigator/`, `webapp/src/lib/navigator/`) |
-| Code fixing (CodeFix) | LLM CodeFix agent clones a GitHub repo and opens a PR with only the changes a person approved (writes and edits alike); its tools refuse any path inside `.git`; build/test commands run in an ephemeral, secret-free sandbox container on its own bridge (`redamon-codefix-net`, internet egress, no RedAmon service attached) (`agentic/cypherfix_codefix/`, `scanners/codefix_sandbox/`). The Triage agent ranks graph findings for the Priority Board (`agentic/cypherfix_triage/`) |
+| Code fixing (CodeFix) | LLM CodeFix agent clones a GitHub repo and opens a PR with only the changes a person approved (writes and edits alike); its tools refuse any path inside `.git` and follow no link out of the checkout; build/test commands run in an ephemeral, secret-free sandbox container on its own bridge (`redamon-codefix-net`, internet egress, no RedAmon service attached) (`agentic/cypherfix_codefix/`, `scanners/codefix_sandbox/`). The Triage agent ranks graph findings for the Priority Board (`agentic/cypherfix_triage/`) |
 | Plugin platform | **plugin-runner** (Python / FastAPI supervisor on `:7080`; one long-lived worker process per enabled plugin version under its own UID, `python -I -S`) and the **plugin-gateway** proxy (same image, `:7071`/`:7072`), both in the `plugins` compose profile, which only `redamon.sh` starts; the webapp's Plugin Manager and Gateway routes; plugins installed from a signed catalog (`services/plugin_runner/`, `webapp/src/lib/plugins/`, `docker-compose.plugins.yml`, `docs/readmes/README.PLUGINS.md`). Always part of a running install; individual plugins are optional |
 
 ### Deployment Architecture
@@ -234,6 +235,7 @@ graph TD
 | Device sessions (`user_sessions`: IP, user agent, revocation) | Session state | MEDIUM | Personal data; tampering un-revokes a revoked browser session |
 | Tradecraft page store (`tradecraft_entries`, `tradecraft_sections`, `tradecraft_tree_nodes`, `tradecraft_page_ids`, `tradecraft_curations`) | Third-party content | MEDIUM | Untrusted page text the agent reads into its context; written by the agent over `DATABASE_URL`, every statement keyed by owner and resource; integrity (prompt injection) matters more than confidentiality |
 | API usage reports (`api_usage_reports`, one row per user) | Account metadata | MEDIUM | Plan names, usage numbers, last-4 key hints, token expiry dates; never a key, email or raw provider body |
+| Access keys of private plugins (`plugin_access_keys`) and their encryption key (`secrets/vault/redamon_vault.key`) | Credentials | MEDIUM | Read access to the publisher's release repositories until the token ends or is revoked. Encrypted at rest; only the webapp mounts the encryption key |
 | Plugin data (`PluginData`) and pending proposals (`PluginOverride`, status `proposed`) | Plugin state | MEDIUM | Written only through the Gateway, inside the plugin's namespace and quotas; can hold text derived from session transcripts, which carry target data |
 | Plugin worker logs (`redamon-plugin-runner` container logs) | Logs | MEDIUM | May carry target text a plugin printed; rotated at 10 MB × 3 |
 
@@ -254,6 +256,8 @@ graph TD
 | Bridge networks (`redamon-network`, `redamon-orchestrator-net`, `redamon_pentest-net`, `redamon_default`) and runtime bridges (`redamon-codefix-net`, `redamon-supply-chain-net`, `redamon-trufflehog-net`, one `redamon-sbx-<key>` per person and view) | Network segmentation | Trust-zone separation; the runtime bridges are plain NAT bridges with no RedAmon service attached (internet egress, no RedAmon peer), except a sandbox network, which the agent and the capture proxy join as non-forwarding guests |
 | Plugins volume (`plugins`) | Plugin code | Installed plugin versions. Read-write only for the webapp's Plugin Manager (`/data/plugins`), read-only for the runner, so a plugin cannot change its own code or another plugin's |
 | Plugin runner container | Third-party code runtime | `read_only`, `cap_drop: [ALL]` plus `SETUID`/`SETGID`/`KILL` only (to start workers under their own UIDs and stop them), `init`, no setuid binaries; memory, process, file and file-size limits per worker (undumpable, `nice 10`); memory, pids and CPU limits for the container |
+| Core plugin updater (`redamon-core-updater`) and its three volumes | Privileged builder | Holds the Docker socket, so whoever controls it controls the host. `network_mode: none`, `cap_drop: [ALL]`, `read_only`, runs as the checkout's owner, sees the checkout read-only except `core-plugins/`; the webapp writes only `core-staging` and reads only `core-status` |
+| Installed Core plugins (`core-plugins/`, and the images built with them) | First-party code from outside this repository | Runs inside the agent, recon, orchestrator, graph client and webapp. Loaded only when the build record names it with the hash of its files |
 | Plugin networks (`redamon-plugins-net`, `redamon-plugins-edge`) | Network segmentation | `internal`, `gateway_mode_ipv4: isolated`, fixed subnets `10.213.80.0/24` and `10.213.81.0/24`; created on every install, update and up, before any core service is (re)created |
 
 ### 4. Other Assets
@@ -388,7 +392,7 @@ graph LR
 - **Supply-chain feeds**: `redamon.sh supply-chain-sync` and the orchestrator's sidecars download OSV into `redamon-osv-db`; `sca-intel-sync` pulls the supplychainattack.org catalog into `redamon-sca-intel`. Both are mounted read-only into scanners and the ingest worker.
 - **API usage check** (on demand, Settings > API Keys): the webapp itself reads the stored keys and calls each provider's account/usage endpoint, so keys also leave the host from the webapp container, not only from the agent and the scanners. The GitHub Enterprise probe only reaches the saved, validated GHE host; an OpenAI-compatible `baseUrl` is contacted only when it matches a public preset host. The report (`api_usage_reports`) keeps numbers and last-4 hints, never a key or a raw provider body.
 - **Plugin actions**: a person starts an action → the webapp mints a call token and asks the runner (through the proxy on `:7072`, `PLUGIN_RUNNER_KEY`) to dispatch it to the plugin version's running worker → the worker calls the webapp's Gateway routes through the proxy on `:7071` with that token only. The Gateway can return the session's transcript (masked, capped), the plugin's own `PluginData` rows, a model answer (forwarded to the agent's `POST /plugins/llm/invoke`, which uses the provider key of the token's tenant, so the key never leaves the agent), or store an override **proposal**. A proposal changes nothing until a person approves it in core UI; the agent then receives approved `skill.text` overrides as data through `fetch_agent_settings` (`SKILL_TEXT_OVERRIDES`).
-- **Plugin catalog, archives and icons** leave GitHub for the webapp (`PLUGINS_DOWNLOAD_HOSTS`, by default `raw.githubusercontent.com`, `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`; `https` only, at most 5 redirects, the host re-checked on every hop and the connected address required to be public) and land on the plugins volume after the signature, SHA-256 and unpack checks.
+- **Plugin catalog, archives and icons** leave GitHub for the webapp (`PLUGINS_DOWNLOAD_HOSTS`, by default `raw.githubusercontent.com`, `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`; `https` only, at most 5 redirects, the host re-checked on every hop and the connected address required to be public) and land on the plugins volume after the signature, SHA-256 and unpack checks. Those of a release repository are asked for at `api.github.com`, with the plugin's access key when it is private, and the download follows its redirect without the key.
 
 ---
 
@@ -462,8 +466,8 @@ fresh and a step-up password; act-as and the internal key are refused. A token
 minted by an admin would outlive the admin's session, need no further
 authentication, and be indistinguishable from the user's own calls in the audit log.
 
-**The blast radius is bounded by scope, not by prompt.** The surface is 51 tools:
-28 read-only and 23 that change state, each behind its own scope (18 scopes). A
+**The blast radius is bounded by scope, not by prompt.** The surface is 52 tools:
+29 read-only and 23 that change state, each behind its own scope (18 scopes). A
 new token is minted with `recon:read` and `kali:exec`; every other write scope is
 opt-in. A token can start, stop and queue scans, tune settings, write and apply
 presets, record verdicts, reviews and mutes (triage properties on finding nodes,
@@ -742,6 +746,16 @@ single-host deploy's host bootstrap brings Docker up to Engine 28.0.0 in `init`,
 `harden` and `update`, and its secrets gate refuses a weak `PLUGIN_RUNNER_KEY`
 or `PLUGIN_CALL_TOKEN_SECRET` like the other secrets.
 
+### Core plugins are a different kind
+
+A Core plugin is built into RedAmon's images and runs with everything they have, so none of the
+containment above applies to it. What stands in its place is the origin of its code: a separate
+Core signing key that only RedAmon's maintainer holds, checked by the webapp and again by an
+updater without a network; the confirmed Root with the password; and services that load only the
+files the build record names. Its threat model is a document of its own,
+[STRIDE.CORE_PLUGINS.md](STRIDE.CORE_PLUGINS.md). It also covers the access keys of private
+plugins.
+
 ### Residual risks
 
 - **One container for every plugin.** Plugins are separated by process and UID,
@@ -903,7 +917,7 @@ graph TB
 | webapp → plugin runner | `PLUGIN_RUNNER_KEY` through the proxy on `:7072`; auth-only and fail-closed (no key, no request accepted); deliberately not the agent's `require_internal_auth`, which on its own admits every caller while no key is set and is only declared beside a fail-closed master-key gate | Single shared static key, also present in the agent through `env_file` |
 | plugin → agent behaviour | Override proposals are inert until a person holding `plugins:approve_overrides` approves them in core UI; validated on propose and on read; growth capped; Stale when the factory part changes; resettable; not delivered once its plugin is disabled or uninstalled. A `user_skill.text` approval creates a new user skill | An approved override can rewrite the agent's instructions, scope text included; the reviewer is the control; an approved own-skill version outlives the plugin until a catalog revocation quarantines it |
 | plugin → agent LLM | Gateway → agent `POST /plugins/llm/invoke` (`require_master_auth_route_refuses_weak`: master key only, 503 while unset); the agent uses the model chosen for the plugin and the tenant's key; separate per-plugin, per-person budget | A valid token can still spend the plugin budget, and on a shared project the owner's keys |
-| webapp → plugin catalog / archives / icons | `https` on `PLUGINS_DOWNLOAD_HOSTS`, every hop re-checked and the connected address required to be public; catalog signature against the keyring in the base repo; SHA-256 per archive and icon; `serial` never lower; unpack rejects absolute paths, `..`, links and oversize archives; `platform:plugins` only, with the release's permission list accepted exactly | A frozen (old but validly signed) catalog is not detected |
+| webapp → plugin catalog / archives / icons | `https` on `PLUGINS_DOWNLOAD_HOSTS` (and `api.github.com` for release repositories), every hop re-checked and the connected address required to be public; catalog signature against the keyring in the base repo; SHA-256 per archive and icon; `serial` never lower; unpack rejects absolute paths, `..`, links and oversize archives; `platform:plugins` only, with the release's permission list accepted exactly | A frozen (old but validly signed) catalog is not detected |
 | plugin worker ↔ plugin worker | Separate process and UID; volume read-only to all workers; undumpable workers, private temp directories, a reused UID's leftovers scrubbed | One shared container, not one per plugin |
 
 **Public-internet posture adds a boundary in front of the browser→webapp crossing:** nginx on `HTTPS_PORT` becomes the outermost trust boundary. It adds a per-IP login rate limit (`limit_req zone=login`, 5 r/m) in front of the app's own per-account lockout, an operator-IP allowlist (`allow`/`deny`) or basic-auth gate, TLS + HSTS, and slowloris/DoS timeouts; a deploy-time secrets-strength gate (11 secrets, at least 24 characters) refuses to boot with `changeme`/unset/short secrets. The agent's REST endpoints stay behind the boundary because nginx proxies only the four `/ws/*` paths. Every agent REST route except eight read-only catalog routes takes the master key, a scan's job credential beside the scanner key, or a sandbox run credential, and answers `503` while `INTERNAL_API_KEY` is unset or `changeme`. A master-key route (`/workspace/*`, `/files`, `/graph/triage`, `/kali/exec`, …) acts on the project the webapp names after its own permission check. All four `/ws/*` paths refuse every connection while `AGENT_WS_TICKET_SECRET` is unset, so the secrets gate is defense-in-depth rather than the sole control.
@@ -1166,7 +1180,7 @@ Outbound connections leave the host to:
 - **OSINT/recon APIs** (the services behind the 27 recon/OSINT keys) from the scanners; and the webapp, which calls provider account/usage endpoints on demand for the API usage report (off with `API_USAGE_CHECK_ENABLED=false`).
 - **Orchestrator-spawned containers**: the OSV offline database from the OSV bucket and the incident catalog `https://supplychainattack.org/incidents.json` (default `bridge`, `OSV_DB_AUTO_REFRESH` / `SCA_INTEL_AUTO_REFRESH`); TruffleHog scans to GitHub, registries and Hugging Face over `redamon-trufflehog-net`; CodeFix builds fetching dependencies over `redamon-codefix-net`; GuardDog registry lookups over `redamon-supply-chain-net`; the Ollama image and model pull on the first AI-attack-surface scan.
 - **Upstream feeds**: KB ingestion, MSF/Nuclei updates, image pulls.
-- **Webapp**: `/api/version/check` reads the project's `VERSION` from `raw.githubusercontent.com`; the plugin catalog, archives and icons from `PLUGINS_DOWNLOAD_HOSTS` (`raw.githubusercontent.com`, `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com` by default; `https` only, the host re-checked on every redirect and the connected address required to be public).
+- **Webapp**: `/api/version/check` reads the project's `VERSION` from `raw.githubusercontent.com`; the plugin catalog, archives and icons from `PLUGINS_DOWNLOAD_HOSTS` (`raw.githubusercontent.com`, `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com` by default; `https` only, the host re-checked on every redirect and the connected address required to be public). Release repositories of plugins, and the daily check of an access key, go to `api.github.com`.
 - **Tunnel edges** (ngrok cloud / chisel server) from the sandbox of each person who turned their own tunnel on (`platform:tunnels`, never under act-as; a sandbox starts with none). A sandbox's reverse-shell listener accepts inbound from engagement targets only through its person's tunnel or, with a port pool, while a deploy has it opened per engagement (`./deploy.sh revshell-open`).
 - **DNS**: every Kali sandbox resolves through `8.8.8.8`/`8.8.4.4` (the contract's `DNS`) unless `KALI_SANDBOX_DNS` names other resolvers or `host` (the Docker daemon's, following the host's network); puredns through its bundled public list, or `REDAMON_RECON_RESOLVERS` when set; nginx's OCSP stapling through `1.1.1.1`/`8.8.8.8`.
 

@@ -1,4 +1,5 @@
-import { createPublicKey, type KeyObject } from 'crypto'
+import { createHash, createPublicKey, type KeyObject } from 'crypto'
+import { CORE_KEYS, FIXTURE_KEY_IDS } from '@/lib/corePlugins/coreKeyring'
 import { now } from './clock'
 
 /**
@@ -14,22 +15,34 @@ export interface TrustedKey {
   publicKey: string
   /** ISO 8601; a signature checked at or after this moment is not trusted. */
   notAfter?: string
+  /** The plugins this key may sign. The key decides a plugin's type, never a field of the plugin. */
+  trust: 'sandboxed' | 'core'
 }
 
 export const OFFICIAL_KEYS: readonly TrustedKey[] = [
   // The `release` environment key of samugit83/redamon-plugins, made by its tools/gen_key.py on
   // 2026-10-11; the id is the first 16 hex digits of the key's sha256. Rotation: README.PLUGINS.md §6.4.
-  { keyId: 'ee4a2df9065d36b1', publicKey: 'RfUjPbeO+6ftsMNGkM5CnM46XIwQs+yRcPy4m5msyFg=' },
+  { keyId: 'ee4a2df9065d36b1', publicKey: 'RfUjPbeO+6ftsMNGkM5CnM46XIwQs+yRcPy4m5msyFg=', trust: 'sandboxed' },
 ]
 
-const KEY_ID_RE = /^[A-Za-z0-9._-]{1,64}$/
+/**
+ * The keys that sign the catalog of a Sandboxed plugin's own dist repository. Never part of
+ * OFFICIAL_KEYS: official keys share one replay mark, so another catalog's serial would hide
+ * the official one's.
+ */
+export const PRIVATE_CATALOG_KEYS: readonly TrustedKey[] = [
+  { keyId: 'ed581eea42127faa', publicKey: 'xL7cA25iDvpIAUSGUH9TA1dyIVvNMVjoatgID9ioLhg=', trust: 'sandboxed' },
+]
+
+export const KEY_ID_RE = /^[A-Za-z0-9._-]{1,64}$/
 const ENTRY_FIELDS = new Set(['keyId', 'publicKey', 'notAfter'])
 
 function warn(message: string) {
   console.warn(`[plugins] PLUGINS_EXTRA_TRUSTED_KEYS: ${message}`)
 }
 
-function rawKey(b64: unknown): Buffer | null {
+/** The 32 raw bytes of a base64 Ed25519 public key, or null. */
+export function rawKey(b64: unknown): Buffer | null {
   if (typeof b64 !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) return null
   const bytes = Buffer.from(b64, 'base64')
   return bytes.length === 32 ? bytes : null
@@ -58,12 +71,33 @@ function validEntry(e: unknown, index: number): TrustedKey | null {
     warn(`key ${o.keyId} has an invalid notAfter; ignored`)
     return null
   }
-  const out: TrustedKey = { keyId: o.keyId, publicKey: o.publicKey as string }
+  const out: TrustedKey = { keyId: o.keyId, publicKey: o.publicKey as string, trust: 'sandboxed' }
   if (o.notAfter !== undefined) out.notAfter = o.notAfter as string
   return out
 }
 
-/** The admin's extra keys; a value that cannot be read adds nothing. */
+/**
+ * Why an environment variable may not name this key, or null. Its id would shadow a shipped key;
+ * its bytes, under any id, would give a shipped key a second trust or bring in a test key whose
+ * private half is public.
+ */
+export function reservedKey(
+  key: Pick<TrustedKey, 'keyId' | 'publicKey'>,
+  official: readonly TrustedKey[] = OFFICIAL_KEYS,
+): string | null {
+  const raw = rawKey(key.publicKey)
+  const is = (keys: readonly TrustedKey[]) =>
+    keys.some((k) => k.keyId === key.keyId || (raw !== null && rawKey(k.publicKey)?.equals(raw)))
+  if (is(official) || is(OFFICIAL_KEYS)) return 'is an official key or has its id'
+  if (is(PRIVATE_CATALOG_KEYS)) return 'is the private-catalog key or has its id'
+  if (is(CORE_KEYS)) return 'is a Core key or has its id'
+  // A fixture key's id is derived from its bytes, so its id is all this needs to know it by.
+  const derived = raw && createHash('sha256').update(raw).digest('hex').slice(0, 16)
+  if (FIXTURE_KEY_IDS.some((id) => id === key.keyId || id === derived)) return 'is a test fixture key'
+  return null
+}
+
+/** The admin's extra keys, Sandboxed trust only; a value that cannot be read adds nothing. */
 export function extraKeys(official: readonly TrustedKey[] = OFFICIAL_KEYS): TrustedKey[] {
   const raw = (process.env.PLUGINS_EXTRA_TRUSTED_KEYS ?? '').trim()
   if (!raw) return []
@@ -78,13 +112,13 @@ export function extraKeys(official: readonly TrustedKey[] = OFFICIAL_KEYS): Trus
     warn('must be a JSON array of {keyId, publicKey, notAfter?}; no extra key is trusted')
     return []
   }
-  const officialIds = new Set(official.map((k) => k.keyId))
   const out: TrustedKey[] = []
   parsed.forEach((e, i) => {
     const k = validEntry(e, i)
     if (!k) return
-    if (officialIds.has(k.keyId)) {
-      warn(`key ${k.keyId} has the id of an official key; ignored`)
+    const reserved = reservedKey(k, official)
+    if (reserved) {
+      warn(`key ${k.keyId} ${reserved}; ignored`)
       return
     }
     if (out.some((x) => x.keyId === k.keyId)) {
@@ -110,17 +144,22 @@ function toKeyObject(k: TrustedKey): KeyObject | null {
   }
 }
 
+/**
+ * The key `keyId` names, among `official` and then the admin's extra keys. The extra keys count
+ * only beside Sandboxed keyrings: they never give Core trust, whichever keyring is passed.
+ */
 export function findTrustedKey(
   keyId: string,
   official: readonly TrustedKey[] = OFFICIAL_KEYS,
-): { key: KeyObject; official: boolean } | null {
+): { key: KeyObject; official: boolean; trust: TrustedKey['trust'] } | null {
   const o = official.find((k) => k.keyId === keyId)
   if (o) {
     const key = usable(o) ? toKeyObject(o) : null
-    return key ? { key, official: true } : null
+    return key ? { key, official: true, trust: o.trust } : null
   }
+  if (official.some((k) => k.trust !== 'sandboxed')) return null
   const e = extraKeys(official).find((k) => k.keyId === keyId)
   if (!e || !usable(e)) return null
   const key = toKeyObject(e)
-  return key ? { key, official: false } : null
+  return key ? { key, official: false, trust: e.trust } : null
 }

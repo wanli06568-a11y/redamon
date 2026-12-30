@@ -1,0 +1,29 @@
+{
+  "id": "example-core-plugin",
+  "version": "1.0.0",
+  "displayName": "Example Core plugin",
+  "coreHooks": ">=1.0.0 <2.0.0",
+  "redamon": ">=8.2.0 <9.0.0",
+  "features": ["example_feature"],
+  "services": {
+    "agent": "python/agent",
+    "recon": "python/recon",
+    "orchestrator": "python/orchestrator",
+    "graph_db": "python/graph_db"
+  },
+  "webapp": "webapp",
+  "images": ["images/example-job"],
+  "generatorInputs": {
+    "recon_settings": "registry.private.yaml",
+    "node_filters": "catalogs/node_filters.yaml",
+    "schema_catalog": "catalogs/schema_sections.md"
+  },
+  "alwaysAvailable": ["stop_job"],
+  "removalRefusedWhile": [],
+  "owns": {
+    "paths": ["workspace/{project}/example-core-plugin/"],
+    "graphLabels": ["ExampleNote"],
+    "logGroups": ["example_core_plugin"]
+  },
+  "docs": { "path": "docs", "home": "Home", "gettingStarted": "Getting-Started" }
+}

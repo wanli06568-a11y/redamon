@@ -40,6 +40,20 @@ LOGS_ROOT: Optional[str] = LOGS_MOUNT if os.path.isdir(LOGS_MOUNT) else None
 SCAN_GROUPS = ("recon", "partial_recon", "gvm", "github_hunt", "trufflehog",
                "supply_chain", "ai_attack")
 GROUPS = SCAN_GROUPS + ("agent", "triage", "codefix")
+#: Without those a Core plugin adds below.
+CORE_GROUPS = GROUPS
+_PLUGIN_GROUP_RE = re.compile(r"[a-z][a-z0-9_]{1,39}")
+
+
+def register_scan_group(group: str) -> None:
+    """Add a Core plugin's group, before the archive starts. Read both tuples from this module:
+    a copy imported by value misses it."""
+    global SCAN_GROUPS, GROUPS
+    if group in GROUPS:
+        raise ValueError(f"the log group {group} exists")
+    SCAN_GROUPS += (group,)
+    GROUPS += (group,)
+
 
 PID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 STEM_RE = re.compile(r"^[A-Za-z0-9_-]{1,160}$")
@@ -92,6 +106,11 @@ def valid_pid(project_id) -> bool:
 
 def valid_group(group) -> bool:
     return isinstance(group, str) and group in GROUPS
+
+
+def valid_plugin_group(group) -> bool:
+    """A Core plugin's group, also of one that is no longer installed."""
+    return isinstance(group, str) and _PLUGIN_GROUP_RE.fullmatch(group) is not None and group not in CORE_GROUPS
 
 
 def valid_stem(stem) -> bool:

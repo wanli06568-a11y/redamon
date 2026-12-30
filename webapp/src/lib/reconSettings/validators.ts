@@ -25,6 +25,7 @@
  *                         same values early as a courtesy, not as the control.
  */
 import type { RegistryField } from './registry'
+import { CORE_PLUGIN_REGISTRY } from '@/lib/corePlugins/runtime'
 import { attackSkillConfigShapeError } from '@/lib/userSkills'
 import { roeExclusionProblem } from '@/lib/roeScope'
 
@@ -296,6 +297,12 @@ function checkScalar(validator: string, value: unknown, ctx: ValidationContext):
   }
 }
 
+/** A closed list's values. The tools a person can forbid include the installed Core plugins'. */
+export function valuesOf(key: string, spec: RegistryField): string[] | undefined {
+  if (key !== 'roeForbiddenTools' || !spec.values) return spec.values
+  return [...spec.values, ...CORE_PLUGIN_REGISTRY.agentTools.map(t => t.name)]
+}
+
 /**
  * Validate one caller-supplied value against its registry entry.
  *
@@ -356,8 +363,9 @@ export function validateValue(
           continue
         }
         if (spec.values) {
-          if (typeof item !== 'string' || !spec.values.includes(item)) {
-            return `contains an unknown value. Allowed: ${spec.values.join(', ')}`
+          const allowed = valuesOf(key, spec)!
+          if (typeof item !== 'string' || !allowed.includes(item)) {
+            return `contains an unknown value. Allowed: ${allowed.join(', ')}`
           }
           continue
         }

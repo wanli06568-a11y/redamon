@@ -1,7 +1,7 @@
 """FindDefinition tool: locate where a symbol is defined."""
 
 import logging
-from .repo_paths import RepoPathError, resolve_in_repo
+from .repo_paths import RepoPathError, read_repo_file_bytes, repo_files, resolve_in_repo
 from .symbols_tool import EXT_TO_LANG, _get_parser, DEFINITION_TYPES, _extract_name
 
 logger = logging.getLogger(__name__)
@@ -12,7 +12,8 @@ SKIP_DIRS = {'.git', 'node_modules', 'vendor', '__pycache__', '.tox', 'venv', '.
 async def github_find_definition(state, symbol: str, scope: str = None) -> str:
     """Find where a symbol is defined across the repo."""
     try:
-        base = resolve_in_repo(state.repo_path, scope)
+        repo_root = resolve_in_repo(state.repo_path, None)
+        base = resolve_in_repo(repo_root, scope)
     except RepoPathError as exc:
         return f"Error: {exc}"
 
@@ -26,15 +27,15 @@ async def github_find_definition(state, symbol: str, scope: str = None) -> str:
             continue
 
         def_types = DEFINITION_TYPES.get(lang, [])
-        for file_path in base.rglob(f"*{ext}"):
-            if any(skip in file_path.parts for skip in SKIP_DIRS):
+        for file_path in repo_files(repo_root, base, f"*{ext}", SKIP_DIRS):
+            content = read_repo_file_bytes(repo_root, file_path)
+            if content is None:
                 continue
             try:
-                content = file_path.read_bytes()
                 tree = parser.parse(content)
                 _find_defs_in_tree(
                     tree.root_node, symbol, def_types,
-                    file_path, state.repo_path, results,
+                    file_path, repo_root, results,
                 )
             except Exception:
                 continue

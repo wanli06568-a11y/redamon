@@ -22,6 +22,7 @@ from langchain_core.tools import tool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_neo4j import Neo4jGraph
 
+import core_plugins
 from project_settings import get_setting, is_tool_allowed_in_phase
 from graph_db.tenant_filter import (
     find_disallowed_write_operation as _shared_find_disallowed_write_operation,
@@ -2550,6 +2551,8 @@ class PhaseAwareToolExecutor:
         except Exception as _sc_err:  # noqa: BLE001
             logger.warning(f"Failed to register supply-chain tools: {_sc_err}")
 
+        self._all_tools.update(core_plugins.executor_tools())
+
         self._in_process_tool_names = type(self)._in_process_tool_names | frozenset(self._all_tools)
 
     def register_mcp_tools(
@@ -2794,6 +2797,12 @@ class PhaseAwareToolExecutor:
             if not target_tool:
                 return {"success": False, "output": None,
                         "error": "job_spawn requires `tool_name`"}
+            # A job runs its tool with no executor node in front of it, so the tool of a
+            # nested spawn would meet neither the confirmation nor the RoE gate.
+            if target_tool == "job_spawn":
+                return {"success": False, "output": None,
+                        "error": "job_spawn cannot start another job_spawn: name the tool "
+                                 "to run in `tool_name`"}
             # Validate/coerce the inner args before spawning: a string-shaped
             # `args` must fail here with an actionable error, not crash the
             # background job silently in the runner's dict(a) (#282).
@@ -3452,7 +3461,8 @@ class PhaseAwareToolExecutor:
 
 def get_phase_for_tool(tool_name: str) -> str:
     """Get the minimum phase required for a tool."""
-    allowed_phases = get_setting('TOOL_PHASE_MAP', {}).get(tool_name, [])
+    allowed_phases = get_setting('TOOL_PHASE_MAP', {}).get(
+        tool_name, core_plugins.default_phases().get(tool_name, ()))
     if "informational" in allowed_phases:
         return "informational"
     elif "exploitation" in allowed_phases:

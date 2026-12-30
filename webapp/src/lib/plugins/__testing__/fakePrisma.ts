@@ -1,5 +1,5 @@
 /**
- * An in-memory stand-in for the Prisma client, covering the four plugin tables and the
+ * An in-memory stand-in for the Prisma client, covering the plugin tables and the
  * core rows the plugin platform reads (`project`, `user`, `userSettings`,
  * `conversation`, `chatMessage`), with the semantics the plugin stores rely on:
  *
@@ -42,6 +42,9 @@ export type TableName =
   | 'pluginData'
   | 'pluginOverride'
   | 'pluginPlatformState'
+  | 'pluginAccessKey'
+  | 'corePluginInstall'
+  | 'corePluginUserNotice'
   | 'project'
   | 'user'
   | 'userSettings'
@@ -82,7 +85,19 @@ const TABLES: Record<TableName, TableSpec> = {
       leaseExpiresAt: null,
       lastError: null,
       revokedReason: null,
+      source: 'official',
+      access: 'public',
+      accessKeyId: null,
+      endDate: null,
+      lastCheckAt: null,
+      lastCheckResult: null,
+      latestSeenAt: null,
+      accessEndedAt: null,
+      lockedAt: null,
+      restoredAt: null,
+      accessHelp: null,
     }),
+    relations: { accessKey: { table: 'pluginAccessKey', from: 'accessKeyId', to: 'id' } },
   },
   pluginData: {
     pk: 'id',
@@ -109,6 +124,45 @@ const TABLES: Record<TableName, TableSpec> = {
     relations: { plugin: { table: 'pluginInstall', from: 'pluginId', to: 'pluginId' } },
   },
   pluginPlatformState: { pk: 'key', uniques: {}, defaults: () => ({}) },
+  pluginAccessKey: { pk: 'id', uniques: {}, defaults: () => ({ createdByUserId: null, refused: {} }) },
+  corePluginInstall: {
+    pk: 'pluginId',
+    uniques: {},
+    defaults: () => ({
+      version: null,
+      archiveSha256: null,
+      treeSha256: null,
+      signer: null,
+      runtime: 'core',
+      installedAt: null,
+      installedByUserId: null,
+      removedByUserId: null,
+      dataDeletedAt: null,
+      owns: null,
+      operation: null,
+      operationId: null,
+      operationStartedAt: null,
+      operationArgs: null,
+      source: null,
+      removedAt: null,
+      accessKeyId: null,
+      endDate: null,
+      lastCheckAt: null,
+      lastCheckResult: null,
+      latestSeenAt: null,
+      accessEndedAt: null,
+      lockedAt: null,
+      restoredAt: null,
+      gettingStartedShownAt: null,
+      accessHelp: null,
+    }),
+    relations: { accessKey: { table: 'pluginAccessKey', from: 'accessKeyId', to: 'id' } },
+  },
+  corePluginUserNotice: {
+    pk: 'id',
+    uniques: { userId_pluginId: ['userId', 'pluginId'] },
+    defaults: () => ({ bannerSnoozedUntil: null, lockedDialogSeenAt: null, restoredSeenAt: null, firstUseHintAt: null }),
+  },
   project: { pk: 'id', uniques: {}, defaults: () => ({}) },
   user: { pk: 'id', uniques: { email: ['email'] }, defaults: () => ({ name: '', password: '', role: 'standard' }) },
   userSettings: { pk: 'id', uniques: { userId: ['userId'] }, defaults: () => ({ featureModels: {} }) },
@@ -148,10 +202,11 @@ const TABLES: Record<TableName, TableSpec> = {
   auditLog: { pk: 'id', uniques: {}, defaults: () => ({ actorId: null, targetId: null, before: null, after: null, source: 'api' }) },
 }
 const HAS_UPDATED_AT: TableName[] = [
-  'pluginInstall', 'pluginData', 'pluginOverride', 'pluginPlatformState', 'conversation', 'userSettings', 'userAttackSkill',
+  'pluginInstall', 'pluginData', 'pluginOverride', 'pluginPlatformState', 'corePluginInstall', 'conversation', 'userSettings', 'userAttackSkill',
 ]
 const HAS_CREATED_AT: TableName[] = [
-  'pluginInstall', 'pluginData', 'pluginOverride', 'conversation', 'chatMessage', 'userAttackSkill', 'userLlmProvider', 'auditLog',
+  'pluginInstall', 'pluginData', 'pluginOverride', 'pluginAccessKey', 'conversation', 'chatMessage', 'userAttackSkill', 'userLlmProvider',
+  'auditLog',
 ]
 
 /** The name key of userSkillNames.ts (NFC, JavaScript's whitespace set), for tests. */
@@ -307,7 +362,8 @@ type UndoEntry = { table: TableName; pk: unknown; before: Row | null }
 
 interface Context {
   undo: UndoEntry[] | null
-  locks: (() => void)[] | null
+  /** The advisory locks this transaction holds, by key: taking one again is no wait, as in Postgres. */
+  locks: Map<string, () => void> | null
 }
 
 type Args = {
@@ -391,9 +447,11 @@ export function createFakePrisma(): FakePrisma {
   function applyData(row: Row, data: Row) {
     for (const [k, v] of Object.entries(data)) {
       if (v === undefined) continue
-      if (v && typeof v === 'object' && !(v instanceof Date) && 'increment' in (v as Row)) {
+      // Bytes are a value, though a typed array has a `set` of its own.
+      const operation = v && typeof v === 'object' && !(v instanceof Date) && !ArrayBuffer.isView(v)
+      if (operation && 'increment' in (v as Row)) {
         row[k] = (row[k] as number) + ((v as Row).increment as number)
-      } else if (v && typeof v === 'object' && !(v instanceof Date) && 'set' in (v as Row)) {
+      } else if (operation && 'set' in (v as Row)) {
         row[k] = storable((v as Row).set)
       } else {
         row[k] = storable(v)
@@ -528,7 +586,8 @@ export function createFakePrisma(): FakePrisma {
       rawCalls.push({ sql, values })
       if (/pg_advisory_xact_lock\(hashtext\(\?\)\)/.test(sql)) {
         // Outside a transaction the lock would end with its own statement.
-        if (ctx.locks) ctx.locks.push(await mutex.acquire(String(values[0])))
+        const key = String(values[0])
+        if (ctx.locks && !ctx.locks.has(key)) ctx.locks.set(key, await mutex.acquire(key))
         return 1
       }
       // The purge's removal of one plugin's model choice from every user (TD-10).
@@ -584,7 +643,7 @@ export function createFakePrisma(): FakePrisma {
     c.$transaction = async (arg: unknown) => {
       if (Array.isArray(arg)) return Promise.all(arg)
       transactions++
-      const tx: Context = { undo: [], locks: [] }
+      const tx: Context = { undo: [], locks: new Map() }
       try {
         return await (arg as (t: FakePrisma) => Promise<unknown>)(client(tx))
       } catch (e) {
@@ -594,7 +653,7 @@ export function createFakePrisma(): FakePrisma {
         }
         throw e
       } finally {
-        for (const release of tx.locks!) release()
+        for (const release of tx.locks!.values()) release()
       }
     }
     c.rawCalls = rawCalls

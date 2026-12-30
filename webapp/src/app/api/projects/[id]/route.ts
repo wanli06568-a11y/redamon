@@ -7,7 +7,7 @@ import { Prisma } from '@prisma/client'
 import { isInternalRequest, isScannerRequest } from '@/lib/session'
 import { teardownProject } from '@/lib/projectTeardown'
 import { toAuthProfileMetadata } from '@/lib/authProfile'
-import { pickProjectColumns } from '@/lib/projectColumns'
+import { pickProjectColumns, PROJECT_SCALAR_COLUMNS } from '@/lib/projectColumns'
 import { internalKeyHeaders } from '@/lib/agentAuth'
 import { writeAudit } from '@/lib/audit'
 import { canonicalJson } from '@/lib/fingerprint'
@@ -37,6 +37,7 @@ import { rbacFlags } from '@/lib/authz/flags'
 import { classifyChange, riskSelect, settingsRefusal } from '@/lib/authz/settingsRisk'
 import { offIdsForProject, parseTradecraftOff, writeProjectChoices } from '@/lib/tradecraft/projectChoices'
 import { conditionalJson } from '@/lib/conditionalJson'
+import { coreRunFields } from '@/lib/corePlugins/runFields'
 import { parseFieldsParam, selectFields } from '@/lib/projectFields'
 
 // Agent API, for the soft (LLM) guardrail on a scope edit. Mirrors the POST route.
@@ -77,10 +78,14 @@ const RESCOPE_ONLY_FIELDS: readonly string[] = rescopableFields().map(f => f.key
  */
 const WITHOUT_ROE_DOCUMENT = { roeDocumentData: true } as const
 
-/** Audited by name only: the value is a credential or a whole document. */
+/**
+ * Audited by name only: a credential, a whole document, or a column the registry does not describe, as
+ * a plugin's is while the plugin is not installed: nobody can say what it holds.
+ */
 function auditsValue(key: string): boolean {
-  const reason = field(key)?.read_deny_reason
-  return reason !== 'credential' && reason !== 'document_blob'
+  const entry = field(key)
+  if (!entry) return !PROJECT_SCALAR_COLUMNS.has(key)
+  return entry.read_deny_reason !== 'credential' && entry.read_deny_reason !== 'document_blob'
 }
 
 /** canonicalJson renders every Date as `{}`, which would hide a changed timestamp. */
@@ -221,6 +226,8 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
       chatModelField = { chatAgentModel: chat?.agentModel ?? null }
     }
 
+    const coreFields = isServiceCaller ? await coreRunFields(!isInternalRequest(request)) : {}
+
     // If ?includeSkillContent=true, the enabled user skills' texts for agent consumption:
     // only those set to true (a missing toggle is OFF, as the form shows it), at most 20,
     // never a quarantined one (lib/userSkillAgentPayload.ts). The master key only (NF-15):
@@ -248,6 +255,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
         userMcpServers,
         ...skillOverridesField,
         ...chatModelField,
+        ...coreFields,
       })
     }
 
@@ -259,7 +267,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
       : isServiceCaller ? scanReadView(projectForCaller) : projectReadView(projectForCaller, access)
     const mine = access && rbacFlags().sharing ? { myAccess: myAccessView(access, project.user) } : {}
     const tradecraft = isServiceCaller ? {} : { tradecraftOff: (tradecraftChoices ?? []).map(c => c.resourceId).sort() }
-    const answer = { ...body, ...mine, ...tradecraft, ...skillOverridesField, ...chatModelField }
+    const answer = { ...body, ...mine, ...tradecraft, ...skillOverridesField, ...chatModelField, ...coreFields }
     if (isServiceCaller) return NextResponse.json(answer)
     // The selection narrows the reader's own view, and the ETag hashes the bytes this reader gets,
     // so neither can hand one reader's view to another (R#10). An answer that holds the owner's

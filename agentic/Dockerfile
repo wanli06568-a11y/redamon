@@ -1,6 +1,17 @@
 # RedAmon Agent Dockerfile
 # Python-based LangGraph agent with MCP and Neo4j integration
 
+# The installed Core plugins: every one the build record names, or the build fails. Checked in
+# a stage of its own, so that a folder the record does not name is in no layer of the image.
+# The Core updater gives this name another folder: the plugins as they will be.
+FROM scratch AS core_plugins
+COPY core-plugins/ /
+
+FROM python:3.11-slim@sha256:db3ff2e1800a8581e2c48a27c3995339d47bdf046da21c7627accd3d51053a93 AS core_plugins_checked
+COPY core_hooks/ /check/core_hooks/
+COPY --from=core_plugins / /in/
+RUN cd /check && python -m core_hooks._runtime.build_check stage /in /out
+
 FROM python:3.11-slim@sha256:db3ff2e1800a8581e2c48a27c3995339d47bdf046da21c7627accd3d51053a93
 
 # Set working directory
@@ -263,10 +274,16 @@ COPY services/knowledge_base/ ./knowledge_base/
 # - recon_settings/ : the recon settings registry (bounds, units, meanings). The
 #   agent serves it to describe_recon_settings and reads it to validate a write.
 COPY recon_settings/ ./recon_settings/
+# - core_hooks/ : the Core plugin contract and its loader
+COPY core_hooks/ ./core_hooks/
 COPY agentic/ ./
 
 # Make knowledge_base and graph_db importable as top-level packages
 ENV PYTHONPATH="/app:${PYTHONPATH}"
+
+# The installed Core plugins, loaded once here: one that does not load fails the build.
+COPY --from=core_plugins_checked /out/ /opt/redamon/core-plugins/
+RUN python -m core_hooks._runtime.build_check load core_plugins graph_db.core_plugin_mixins
 
 # Ensure KB data + cache directories exist (mounted as a volume at runtime).
 # Created BEFORE the chmod -R a-w below so the volume mountpoint exists when

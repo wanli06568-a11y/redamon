@@ -26,7 +26,7 @@ import { upstreamFailure, upstreamFailureResponse } from '@/lib/routeErrors'
 import { logId, type ContentRange } from './ids'
 import { LOG_REFUSAL_REASONS, type LogDetail, type LogGroup, type LogRefusal, type LogsDeleteResult } from './types'
 
-const CONTRACT_CODES: ReadonlySet<string> = new Set(['invalid_id', 'not_found', 'logs_unavailable'])
+const CONTRACT_CODES: ReadonlySet<string> = new Set(['invalid_id', 'not_found', 'log_in_use', 'logs_unavailable'])
 export const ORCHESTRATOR_ERROR = 'orchestrator_error'
 export const BAD_ANSWER = 'orchestrator_bad_answer'
 
@@ -97,6 +97,14 @@ export async function deleteSessionLogs(projectId: string, sessionId: string): P
   return { removed: body.removed }
 }
 
+/** DELETE /logs/projects/{pid}/plugin-groups/{group}: a Core plugin's log group, also of one no longer installed. */
+export async function deletePluginLogGroup(projectId: string, group: string): Promise<{ removed: boolean }> {
+  const res = await orchestratorFetch(projectUrl(projectId, 'plugin-groups', group), request('DELETE'))
+  const body = await answer(res)
+  if (body.success !== true || typeof body.removed !== 'boolean') throw new OrchestratorLogsError(res.status, BAD_ANSWER)
+  return { removed: body.removed }
+}
+
 /** What a caller reports for a failed call: the contract's code and status, or `orchestrator_unreachable` / `orchestrator_timeout`. */
 export function logsFailure(err: unknown): { code: string; status?: number } {
   if (err instanceof OrchestratorLogsError) return err.status === null ? { code: err.code } : { code: err.code, status: err.status }
@@ -126,7 +134,7 @@ const REFUSAL_REASONS: ReadonlySet<string> = new Set(LOG_REFUSAL_REASONS)
 const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0
 const isObject = (v: unknown): v is Json => !!v && typeof v === 'object' && !Array.isArray(v)
 
-// An entry the contract would not name (a bad id, a group outside the ten) can be neither read nor
+// An entry the contract would not name (a bad id, a group this instance does not have) can be neither read nor
 // deleted, so it is left out rather than failing the whole list.
 function listedEntry(raw: unknown): OrchestratorLogEntry | null {
   if (!isObject(raw)) return null
@@ -141,7 +149,7 @@ function listedEntry(raw: unknown): OrchestratorLogEntry | null {
   }
 }
 
-/** GET /logs/projects/{pid}: every entry of the project, all ten groups, and its usage. */
+/** GET /logs/projects/{pid}: every entry of the project, all groups, and its usage. */
 export async function listProjectLogs(projectId: string): Promise<OrchestratorLogList> {
   const res = await orchestratorFetch(projectUrl(projectId), request('GET'))
   const body = await answer(res)

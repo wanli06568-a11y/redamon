@@ -44,6 +44,7 @@ sys.modules["graph_db.cpe_resolver"] = _cpe
 # with graph_db mocked it resolves only when the real module is pre-registered.
 sys.modules.setdefault("graph_db.node_filters", MagicMock())
 _load("graph_db.node_filters.guards", "graph_db/node_filters/guards.py")
+_load("graph_db.core_plugin_mixins", "graph_db/core_plugin_mixins.py")
 _base = _load("graph_db.mixins.base_mixin",   "graph_db/mixins/base_mixin.py")
 
 
@@ -250,7 +251,10 @@ class TestNeo4jClientOrchestrator(unittest.TestCase):
         tree = ast.parse(self._src())
         cls = next(n for n in ast.walk(tree)
                    if isinstance(n, ast.ClassDef) and n.name == "Neo4jClient")
-        bases = [b.id if isinstance(b, ast.Name) else b.attr for b in cls.bases]
+        *core, plugins = cls.bases
+        # The installed Core plugins' mixins come after every core one, so none replaces it.
+        self.assertIsInstance(plugins, ast.Starred)
+        bases = [b.id if isinstance(b, ast.Name) else b.attr for b in core]
         self.assertEqual(bases,
                          ["BaseMixin", "ReconMixin", "GvmMixin", "SecretMixin", "OsintMixin",
                           "GraphQLMixin", "CacheMixin", "SupplyChainMixin", "NodeFilterMixin",

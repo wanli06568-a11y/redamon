@@ -14,6 +14,7 @@ vi.stubEnv('AUTH_SECRET', 'b'.repeat(64))
 vi.stubEnv('INTERNAL_API_KEY', 'internal-secret-abc')
 
 import { middleware, internalKeyRouteAllowed } from './middleware'
+import { ROUTE_MANIFEST } from '@/lib/authz/routeManifest'
 import { SignJWT } from 'jose'
 
 /* ------------------------------------------------------------------ */
@@ -264,6 +265,15 @@ describe('plugin token-auth prefixes (RV-33)', () => {
     expect(res.headers.get('location')).toBeNull()
   })
 
+  test('the internal key opens every route it is the only guard of, for Core plugins', () => {
+    const own = ROUTE_MANIFEST.filter((r) => r.path.startsWith('/api/internal/core-'))
+    expect(own.length).toBeGreaterThan(3)
+    for (const { path, guard, methods } of own) {
+      expect(guard).toBe('internal')
+      for (const method of methods) expect([path, method, internalKeyRouteAllowed(method, path)]).toEqual([path, method, true])
+    }
+  })
+
   test.each([
     '/api/plugin-gateway/v10/data/get',
     '/api/plugin-gateway/v1',
@@ -274,6 +284,9 @@ describe('plugin token-auth prefixes (RV-33)', () => {
     '/api/plugins/status',
     '/api/plugins',
     '/api/internal/plugins/reconcile',
+    '/api/internal/core-plugins/delete-data',
+    '/api/internal/core-plugins/settle',
+    '/api/internal/core-plugins/update-check',
   ])('%s still needs a session', async (path) => {
     const res = await middleware(makeRequest(path))
     expect(res.status).toBe(401)

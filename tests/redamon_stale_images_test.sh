@@ -78,12 +78,17 @@ for fn in _warn_root_owned_runtime_files _migrate_reorg_layout \
 done
 preflight_ram_gate()  { record "RAM_GATE"; return "${STUB_RAM_RC:-0}"; }
 preflight_disk_gate() { record "DISK_GATE"; return "${STUB_DISK_RC:-0}"; }
+# `up` warns on a nearly full disk, and this suite reads its warnings.
+_disk_free_gb() { echo 9999; }
 # Both are called bare: a non-zero return ends the update under `set -e`, as the real
 # `exit 1` and the real `touch` on an unwritable .env do.
 _assert_checkout_writable() { record "WRITABLE_CHECK"; return "${STUB_WRITABLE_RC:-0}"; }
 ensure_auth_secrets() { record "AUTH_SECRETS"; return "${STUB_SECRETS_RC:-0}"; }
 _plugins_build_runner() { record "PLUGINS_BUILD"; }
 _plugins_prepare() { record "PLUGINS_PREPARE"; }
+_core_updater_build() { record "CORE_UPDATER_BUILD"; }
+_core_updater_prepare() { record "CORE_UPDATER_PREPARE"; }
+_core_updater_converge() { record "CORE_UPDATER_CONVERGE"; }
 plugins_converge() { record "PLUGINS_CONVERGE"; return "${STUB_CONVERGE_RC:-0}"; }
 _update_preview() { record "PREVIEW"; return "${STUB_PREVIEW_RC:-0}"; }
 _update_apply_env() { record "APPLY_ENV"; }
@@ -537,6 +542,7 @@ reset_baked() {
     put "$W/img/cid-redamon-recon/app/.image-inputs/requirements.lock" lock-v2
     put "$W/img/cid-redamon-docker-broker/app/broker.py" broker-v2
     put "$W/img/redamon-docker-broker/app/broker.py" broker-v2
+    mkdir -p "$W/img/cid-redamon-agent"
 }
 reset_baked; baked
 eq "every file matches: nothing named" "$OUT" ""
@@ -563,6 +569,30 @@ eq "no broker at all: nothing" "$OUT" ""
 reset_baked; put "$W/img/cid-redamon-recon/app/entrypoint.sh" entry-v1
 put "$W/img/redamon-docker-broker/app/broker.py" broker-v1; baked
 eq "both: both, recon first" "$OUT" "recon docker-broker"
+
+# The Core plugins an image was built with: an update that stopped after it put a newer
+# one in place leaves images with the older one, and nothing in its diff says so.
+RECORD=opt/redamon/core-plugins/installed.json
+record_of() { printf '{\n  "plugins": [\n    {\n      "id": "example-core-plugin",\n      "version": "%s"\n    }\n  ]\n}' "$1"; }
+with_plugin() {   # <in the checkout> <in recon> <in the agent>
+    reset_baked
+    put "$W/co/core-plugins/installed.json" "$(record_of "$1")"
+    put "$W/img/cid-redamon-recon/$RECORD" "$(record_of "$2")"
+    put "$W/img/cid-redamon-agent/$RECORD" "$(record_of "$3")"
+}
+with_plugin 1.1.0 1.1.0 1.1.0; baked
+eq "the images have the plugin of the checkout: nothing" "$OUT" ""
+with_plugin 1.1.0 1.0.0 1.0.0; baked
+eq "both have an older one: both" "$OUT" "recon agent"
+with_plugin 1.1.0 1.1.0 1.0.0; baked
+eq "only the agent has: the agent" "$OUT" "agent"
+with_plugin 1.1.0 1.0.0 1.1.0; put "$W/img/cid-redamon-recon/app/entrypoint.sh" entry-v1; baked
+eq "recon for two reasons: named once" "$OUT" "recon"
+with_plugin 1.1.0 1.1.0 1.1.0; rm "$W/co/core-plugins/installed.json"; baked
+eq "the last plugin is gone from the checkout: both" "$OUT" "recon agent"
+with_plugin 1.1.0 1.1.0 1.1.0; rm -r "$W/img/cid-redamon-agent/opt"; baked
+eq "an image without the plugin that the checkout has" "$OUT" "agent"
+eq "and every container it created is removed" "$(count '^docker create')" "$(count '^docker rm -v cid-')"
 rm -rf "$W/img" "$W/co"
 
 # =============================================================================
@@ -583,6 +613,10 @@ has "and the broker" "compose_build build docker-broker" "$(calls)"
 has "and recreates the broker" "docker compose up -d --no-deps docker-broker" "$(calls)"
 STUB_STALE_BAKED=recon STUB_CHANGED="recon/main.py" update --pulled
 eq "named once when the diff names it too" "$(grep -c 'build recon' "$W/calls.log")" "1"
+
+STUB_STALE_BAKED="recon agent" update --pulled
+eq "an agent image with another plugin: the rebuild exits 0" "$RC" "0"
+has "it builds the agent" "agent" "$(grep '^compose_build' "$W/calls.log")"
 
 STUB_STALE_BAKED=recon run _status_update_report 9.9.9
 has "status names it" "WARN These images were built from other code than this checkout: recon." "$OUT"

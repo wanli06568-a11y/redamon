@@ -788,6 +788,9 @@ class ContainerManager:
         # reaper for the seconds-to-minutes they run.
         self.guarddog_jobs: set = set()
 
+    # The Core plugins' jobs (core_plugin_jobs.PluginJobs), set at start.
+    plugin_jobs = None
+
     def _scan_key(self, kind: str, project_id: str, run_id: Optional[str] = None) -> str:
         """Stable reservation key for a scan job."""
         base = f"{kind}:{project_id}"
@@ -893,6 +896,8 @@ class ContainerManager:
         # until the sandbox is stopped/reaped, or the reaper would free live bytes.
         for job_id in self.codefix_sandboxes:
             keys.add(self._scan_key("codefix", job_id))
+        if self.plugin_jobs is not None:
+            keys |= self.plugin_jobs.active_keys()
         try:
             keys |= self._sandbox_reservation_keys()
         except Exception as e:  # noqa: BLE001
@@ -932,6 +937,8 @@ class ContainerManager:
         for pid, st in self.supply_chain_states.items():
             if st.status in (SupplyChainStatus.RUNNING, SupplyChainStatus.STARTING, SupplyChainStatus.PAUSED):
                 projects.add(pid)
+        if self.plugin_jobs is not None:
+            projects |= self.plugin_jobs.active_projects()
         return projects
 
     async def refresh_all_scan_states(self) -> None:
@@ -978,6 +985,8 @@ class ContainerManager:
                 await self.get_supply_chain_status(pid)
             except Exception:
                 pass
+        if self.plugin_jobs is not None:
+            await self.plugin_jobs.refresh_all()
 
     def _container_mem_limit(self, kind: str) -> Optional[int]:
         """Hard per-container memory ceiling (bytes) for a spawned SCAN, sized from
@@ -1193,6 +1202,13 @@ class ContainerManager:
         if not source:
             return {}
         return {source: {"bind": "/app/recon_settings", "mode": "ro"}}
+
+    def _core_hooks_mount(self) -> dict:
+        """The ``/app/core_hooks`` bind for a spawned recon container: the recon source it runs
+        is the host's, and must meet the Core plugin contract of the same checkout. Nothing is
+        bound when the host path is unknown: the image bakes a copy."""
+        source = (getattr(self, "core_hooks_host_path", "") or "").strip()
+        return {source: {"bind": "/app/core_hooks", "mode": "ro"}} if source else {}
 
     def _graph_db_mount(self, derived: str, *, baked_into_image: bool) -> dict:
         """The ``/app/graph_db`` bind for a spawned scan container.
@@ -1468,16 +1484,7 @@ class ContainerManager:
         (getattr(self, "_phase_cursors", None) or {}).pop(project_id, None)
 
         try:
-            # Ensure recon image exists
-            try:
-                self.client.images.get(self.recon_image)
-            except NotFound:
-                logger.info(f"Building recon image from {recon_path}")
-                self.client.images.build(
-                    path=recon_path,
-                    tag=self.recon_image,
-                    rm=True,
-                )
+            await self._run_blocking(self._require_recon_image)
 
             capture_env = await self._run_blocking(self._capture_recon_env)
             log_plan = self._log_plan("full_recon", project_id, recon_run_id)
@@ -1559,6 +1566,7 @@ class ContainerManager:
                     # and the graph_db module.
                     **self._recon_settings_mount(),
                     **self._graph_db_mount(sibling_host_path(recon_path, "graph_db"), baked_into_image=True),
+                    **self._core_hooks_mount(),
                     # Supply-Chain recon (L2): shared runners + offline OSV DB.
                     join_host_path(parent_host_path(recon_path), "scanners", "supply_chain_common"): {"bind": "/app/supply_chain_common", "mode": "ro"},
                     self.supply_chain_osv_db_volume: {"bind": "/osv-db", "mode": "ro"},
@@ -2203,6 +2211,15 @@ class ContainerManager:
         except Exception:  # noqa: BLE001 - absent or malformed: the compose value
             return None
 
+    def _require_recon_image(self) -> None:
+        # Never built here: its Dockerfile takes the repository root, which is not mounted, and an
+        # image made from recon/ alone would run without the graph client or the Core plugins.
+        try:
+            self.client.images.get(self.recon_image)
+        except NotFound:
+            raise RuntimeError(f"The recon image ({self.recon_image}) is not built. "
+                               "Run ./redamon.sh up, which builds it, then start the scan again.") from None
+
     def _capture_recon_env(self) -> dict:
         """CAPTURE_PROXY_PORT and CAPTURE_PROXY_MAX_BODY_KB for a recon container.
 
@@ -2735,6 +2752,8 @@ class ContainerManager:
                     await self.stop_ai_attack_surface(project_id, run_id, timeout=5)
                 except Exception as e:
                     logger.error(f"Error cleaning up AI attack {project_id}/{run_id}: {e}")
+        if self.plugin_jobs is not None:
+            await self.plugin_jobs.stop_all(timeout=5)
         # CodeFix build sandboxes (T6/E10) — ephemeral; remove any still tracked.
         for job_id in list(self.codefix_sandboxes.keys()):
             try:
@@ -2898,16 +2917,7 @@ class ContainerManager:
         self.partial_recon_states.setdefault(project_id, {})[run_id] = state
 
         try:
-            # Ensure recon image exists. images.build (cold-image case) is a
-            # long blocking docker-py call -- run it off the event loop so a build
-            # can't stall every other request while this POST is in flight.
-            def _ensure_image():
-                try:
-                    self.client.images.get(self.recon_image)
-                except NotFound:
-                    logger.info(f"Building recon image from {recon_path}")
-                    self.client.images.build(path=recon_path, tag=self.recon_image, rm=True)
-            await self._run_blocking(_ensure_image)
+            await self._run_blocking(self._require_recon_image)
 
             # Write config JSON to /tmp/redamon/ (shared volume)
             import json
@@ -2991,6 +3001,7 @@ class ContainerManager:
                     **log_plan.volumes,
                     **self._recon_settings_mount(),
                     **self._graph_db_mount(sibling_host_path(recon_path, "graph_db"), baked_into_image=True),
+                    **self._core_hooks_mount(),
                     # Supply-Chain recon (L2): shared runners + offline OSV DB.
                     join_host_path(parent_host_path(recon_path), "scanners", "supply_chain_common"): {"bind": "/app/supply_chain_common", "mode": "ro"},
                     self.supply_chain_osv_db_volume: {"bind": "/osv-db", "mode": "ro"},

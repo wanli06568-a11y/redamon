@@ -10,6 +10,7 @@ import { ModelPicker } from '@/components/shared/ModelPicker'
 import { REGEX_IPV4 } from '@/lib/validation'
 import { RegistryFields } from '../RegistryFields'
 import { field } from '@/lib/reconSettings/registry'
+import { valuesOf } from '@/lib/reconSettings/validators'
 import { numericDefault } from '../formDefaults'
 
 type FormData = Omit<Project, 'id' | 'userId' | 'createdAt' | 'updatedAt' | 'user'>
@@ -36,7 +37,7 @@ const FORBIDDEN_CATEGORIES = (field('roeForbiddenCategories')?.values ?? []).map
 }))
 
 /** The agent's real tool names. A near-miss never matches the gate. */
-const FORBIDDEN_TOOLS = field('roeForbiddenTools')?.values ?? []
+const FORBIDDEN_TOOLS = valuesOf('roeForbiddenTools', field('roeForbiddenTools')!) ?? []
 
 /**
  * The agent's runtime default, `FIRETEAM_TIMEOUT_SEC` in
